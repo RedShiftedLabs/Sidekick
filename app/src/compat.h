@@ -8,13 +8,8 @@
 #include <libavutil/version.h>
 #include <SDL3/SDL_version.h>
 
-#ifndef _WIN32
-# define PRIu64_ PRIu64
-# define SC_PRIsizet "zu"
-#else
-# define PRIu64_ "I64u"  // Windows...
-# define SC_PRIsizet "Iu"
-#endif
+#define PRIu64_ PRIu64
+#define SC_PRIsizet "zu"
 
 // In ffmpeg/doc/APIchanges:
 // 2023-10-06 - 5432d2aacad - lavc 60.15.100 - avformat.h

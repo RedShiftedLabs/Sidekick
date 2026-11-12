@@ -395,9 +395,7 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
     }
 }
 
-#if defined(__APPLE__) || defined(_WIN32)
-# define CONTINUOUS_RESIZING_WORKAROUND
-#endif
+#define CONTINUOUS_RESIZING_WORKAROUND
 
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
 // On Windows and MacOS, resizing blocks the event loop, so resizing events are

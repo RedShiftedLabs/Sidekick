@@ -7,6 +7,10 @@ project('scrcpy', 'c',
             'b_ndebug=if-release',
         ])
 
+if host_machine.system() != 'darwin'
+    error('ProjectMirror client only supports macOS (darwin)')
+endif
+
 add_project_arguments('-Wmissing-prototypes', language: 'c')
 
 if get_option('compile_app')

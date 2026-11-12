@@ -4,52 +4,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef _WIN32
-# include <ws2tcpip.h>
-  typedef int socklen_t;
-#else
-# include <arpa/inet.h>
-# include <fcntl.h>
-# include <netinet/in.h>
-# include <netinet/tcp.h>
-# include <unistd.h>
-# include <sys/socket.h>
-# include <sys/types.h>
-# define SOCKET_ERROR -1
-  typedef struct sockaddr_in SOCKADDR_IN;
-  typedef struct sockaddr SOCKADDR;
-  typedef struct in_addr IN_ADDR;
-#endif
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#define SOCKET_ERROR -1
+typedef struct sockaddr_in SOCKADDR_IN;
+typedef struct sockaddr SOCKADDR;
+typedef struct in_addr IN_ADDR;
 
 #include "util/log.h"
 
 bool
 net_init(void) {
-#ifdef _WIN32
-    WSADATA wsa;
-    int res = WSAStartup(MAKEWORD(1, 1), &wsa);
-    if (res) {
-        LOGE("WSAStartup failed with error %d", res);
-        return false;
-    }
-#endif
     return true;
 }
 
 void
 net_cleanup(void) {
-#ifdef _WIN32
-    WSACleanup();
-#endif
 }
 
 static inline bool
 sc_raw_socket_close(sc_raw_socket raw_sock) {
-#ifndef _WIN32
     return !close(raw_sock);
-#else
-    return !closesocket(raw_sock);
-#endif
 }
 
 static inline sc_socket
@@ -93,28 +73,17 @@ unwrap(sc_socket socket) {
 // socket is created
 static bool
 set_cloexec_flag(sc_raw_socket raw_sock) {
-#ifndef _WIN32
     if (fcntl(raw_sock, F_SETFD, FD_CLOEXEC) == -1) {
         perror("fcntl F_SETFD");
         return false;
     }
-#else
-    if (!SetHandleInformation((HANDLE) raw_sock, HANDLE_FLAG_INHERIT, 0)) {
-        LOGE("SetHandleInformation socket failed");
-        return false;
-    }
-#endif
     return true;
 }
 #endif
 
 static void
 net_perror(const char *s) {
-#ifdef _WIN32
-    sc_log_windows_error(s, WSAGetLastError());
-#else
     perror(s);
-#endif
 }
 
 sc_socket

@@ -29,12 +29,6 @@ void
 sc_log(enum sc_log_level level, const char *fmt, ...);
 #define LOG(LEVEL, ...) sc_log((LEVEL), __VA_ARGS__)
 
-#ifdef _WIN32
-// Log system error (typically returned by GetLastError() or similar)
-bool
-sc_log_windows_error(const char *prefix, int error);
-#endif
-
 void
 sc_log_configure(void);
 

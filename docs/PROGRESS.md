@@ -11,4 +11,14 @@
   - Measured baseline streaming performance, startup latency, and network RTT; saved to `docs/BASELINE.md`.
   - Created `NOTICE` acknowledging upstream scrcpy copyright and Apache-2.0 license.
 - **Tag**: `phase-0-baseline`
-- **Next**: Phase 1 — Delete Windows & Linux platform branches and files.
+
+## Phase 1 — Delete Windows & Linux (macOS-only transition)
+- **Completed**:
+  - Removed all Windows and Linux build scripts, documentation, and metadata files (`cross_win*`, `install_release.sh`, Windows resources, desktop shortcuts, completions).
+  - Removed V4L2 virtual webcam, VA-API Linux HW decoding, D3D11VA Windows HW decoding, Windows command execution, and Windows console helpers.
+  - Added hard check in root `meson.build` requiring `host_machine.system() == 'darwin'`.
+  - Stripped `_WIN32`, `__linux__`, `HAVE_V4L2`, `HAVE_VAAPI`, `HAVE_D3D11VA` preprocessor macros from all client source files.
+  - Rebuilt project with Meson + Ninja on macOS and tested streaming over USB and Wi-Fi on Pixel 6a.
+  - Verified performance matches baseline (55–60 fps on motion, Metal renderer, VideoToolbox zero-copy decoder).
+- **Tag**: `phase-1-mac-only`
+- **Next**: Phase 2 — Transport: Replace ADB tunnel with direct, secured loopback TCP and authentication token on server.

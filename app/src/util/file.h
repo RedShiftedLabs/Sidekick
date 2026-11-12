@@ -5,22 +5,13 @@
 
 #include <stdbool.h>
 
-#ifdef _WIN32
-# define SC_PATH_SEPARATOR '\\'
-#else
-# define SC_PATH_SEPARATOR '/'
-#endif
+#define SC_PATH_SEPARATOR '/'
 
-#ifndef _WIN32
 /**
  * Indicate if an executable exists using $PATH
- *
- * In practice, it is only used to know if a package manager is available on
- * the system. It is only implemented on Linux.
  */
 bool
 sc_file_executable_exists(const char *file);
-#endif
 
 /**
  * Return the absolute path of the executable (the scrcpy binary)

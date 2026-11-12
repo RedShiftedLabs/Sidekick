@@ -8,32 +8,16 @@
 #include "util/thread.h"
 #include "util/tick.h"
 
-#ifdef _WIN32
-
- // not needed here, but winsock2.h must never be included AFTER windows.h
-# include <winsock2.h>
-# include <windows.h>
-# define SC_PRIexitcode "lu"
-# define SC_PROCESS_NONE NULL
-# define SC_EXIT_CODE_NONE -1UL // max value as unsigned long
-  typedef HANDLE sc_pid;
-  typedef DWORD sc_exit_code;
-  typedef HANDLE sc_pipe;
-
-#else
-
-# include <sys/types.h>
-# define SC_PRIexitcode "d"
-# define SC_PROCESS_NONE -1
-# define SC_EXIT_CODE_NONE -1
-  typedef pid_t sc_pid;
-  typedef int sc_exit_code;
-  typedef int sc_pipe;
-
-#endif
+#include <sys/types.h>
+#define SC_PRIexitcode "d"
+#define SC_PROCESS_NONE -1
+#define SC_EXIT_CODE_NONE -1
+typedef pid_t sc_pid;
+typedef int sc_exit_code;
+typedef int sc_pipe;
 
 struct sc_process_listener {
-    void (*on_terminated)(void *userdata);
+  void (*on_terminated)(void *userdata);
 };
 
 /**
@@ -49,21 +33,21 @@ struct sc_process_listener {
  * The process is not owned by the observer (the observer will never close it).
  */
 struct sc_process_observer {
-    sc_pid pid;
+  sc_pid pid;
 
-    sc_mutex mutex;
-    sc_cond cond_terminated;
-    bool terminated;
+  sc_mutex mutex;
+  sc_cond cond_terminated;
+  bool terminated;
 
-    sc_thread thread;
-    const struct sc_process_listener *listener;
-    void *listener_userdata;
+  sc_thread thread;
+  const struct sc_process_listener *listener;
+  void *listener_userdata;
 };
 
 enum sc_process_result {
-    SC_PROCESS_SUCCESS,
-    SC_PROCESS_ERROR_GENERIC,
-    SC_PROCESS_ERROR_MISSING_BINARY,
+  SC_PROCESS_SUCCESS,
+  SC_PROCESS_ERROR_GENERIC,
+  SC_PROCESS_ERROR_MISSING_BINARY,
 };
 
 #define SC_PROCESS_NO_STDOUT (1 << 0)

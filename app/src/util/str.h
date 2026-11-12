@@ -83,24 +83,6 @@ sc_str_list_contains(const char *list, char sep, const char *s);
 size_t
 sc_str_utf8_truncation_index(const char *utf8, size_t max_len);
 
-#ifdef _WIN32
-/**
- * Convert a UTF-8 string to a wchar_t string
- *
- * Return the new allocated string, to be freed by the caller.
- */
-wchar_t *
-sc_str_to_wchars(const char *utf8);
-
-/**
- * Convert a wchar_t string to a UTF-8 string
- *
- * Return the new allocated string, to be freed by the caller.
- */
-char *
-sc_str_from_wchars(const wchar_t *s);
-#endif
-
 /**
  * Wrap input lines to fit in `columns` columns
  *

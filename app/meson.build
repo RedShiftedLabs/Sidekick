@@ -115,6 +115,7 @@ dependencies = [
     dependency('libavutil', version: '>= 58.2', static: static),
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
+    cc.find_library('objc'),
 ]
 
 if usb_support

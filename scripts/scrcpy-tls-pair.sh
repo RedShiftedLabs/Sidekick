@@ -267,17 +267,15 @@ case "$CMD" in
         chmod 700 "$LOCAL_DIR"
 
         # 1. Mac client EC P-256 keypair (permissions 0600; Touch ID gates session unlock via LAContext)
-        if [[ ! -f "$LOCAL_DIR/client.key" || ! -f "$LOCAL_DIR/client.crt" ]]; then
-            openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/client-plain.key"
-            openssl req -new -x509 -key "$TMPDIR_WORK/client-plain.key" \
-                -out "$LOCAL_DIR/client.crt" -days 3650 \
-                -subj "/CN=scrcpy-client-$(hostname -s)"
-            openssl pkcs8 -topk8 -nocrypt \
-                -in "$TMPDIR_WORK/client-plain.key" \
-                -out "$LOCAL_DIR/client.key"
-            chmod 600 "$LOCAL_DIR/client.key"
-            chmod 644 "$LOCAL_DIR/client.crt"
-        fi
+        openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/client-plain.key"
+        openssl req -new -x509 -key "$TMPDIR_WORK/client-plain.key" \
+            -out "$LOCAL_DIR/client.crt" -days 3650 \
+            -subj "/CN=scrcpy-client-$(hostname -s)"
+        openssl pkcs8 -topk8 -nocrypt \
+            -in "$TMPDIR_WORK/client-plain.key" \
+            -out "$LOCAL_DIR/client.key"
+        chmod 600 "$LOCAL_DIR/client.key"
+        chmod 644 "$LOCAL_DIR/client.crt"
         CLIENT_FP="$(spki_sha256 "$LOCAL_DIR/client.crt")"
 
         # 2. Generate Phone daemon EC P-256 keypair + PKCS12 keystore

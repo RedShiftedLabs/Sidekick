@@ -45,6 +45,8 @@ cat << 'EOF' > "${BUNDLE_DIR}/Contents/Info.plist"
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

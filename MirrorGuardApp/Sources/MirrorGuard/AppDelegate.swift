@@ -27,8 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func didFinishLaunching() {
-        log.info("MirrorGuard launched")
-        NSApp.activate(ignoringOtherApps: true)
+        log.info("MirrorGuard launched as menubar-only agent")
+        NSApp.setActivationPolicy(.accessory)
         // Activate menu bar extra.
         menuBarController = MenuBarController(deviceStore: deviceStore)
         // Initial device scan.

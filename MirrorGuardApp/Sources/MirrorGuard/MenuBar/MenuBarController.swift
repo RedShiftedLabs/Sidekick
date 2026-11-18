@@ -13,6 +13,7 @@ final class MenuBarController {
     private var menu: NSMenu
     private var activeSession: ConnectionSession?
     private var observationTask: Task<Void, Never>?
+    private var mainWindow: NSWindow?
 
     init(deviceStore: DeviceStore) {
         self.deviceStore = deviceStore
@@ -156,11 +157,21 @@ final class MenuBarController {
 
     @objc private func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        for window in NSApp.windows where window.contentViewController is NSHostingController<ContentView> {
+        if let window = mainWindow {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        // Open a new window via SwiftUI lifecycle (activating the app does this).
+        let view = ContentView()
+            .environment(deviceStore)
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "MirrorGuard"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable] as NSWindow.StyleMask
+        window.setContentSize(NSSize(width: 820, height: 560))
+        window.center()
+        window.isReleasedWhenClosed = false
+        self.mainWindow = window
+        window.makeKeyAndOrderFront(nil)
     }
 
     // MARK: - Helpers

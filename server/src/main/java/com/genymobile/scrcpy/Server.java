@@ -8,12 +8,14 @@ import com.genymobile.scrcpy.audio.AudioPlaybackCapture;
 import com.genymobile.scrcpy.audio.AudioRawRecorder;
 import com.genymobile.scrcpy.audio.AudioSource;
 import com.genymobile.scrcpy.control.ControlChannel;
+import com.genymobile.scrcpy.control.ControlPolicy;
 import com.genymobile.scrcpy.control.Controller;
 import com.genymobile.scrcpy.device.DesktopConnection;
 import com.genymobile.scrcpy.device.Device;
 import com.genymobile.scrcpy.device.Streamer;
 import com.genymobile.scrcpy.model.ConfigurationException;
 import com.genymobile.scrcpy.model.NewDisplay;
+import com.genymobile.scrcpy.net.TlsGate;
 import com.genymobile.scrcpy.opengl.OpenGLRunner;
 import com.genymobile.scrcpy.util.Ln;
 import com.genymobile.scrcpy.util.LogUtils;
@@ -23,17 +25,23 @@ import com.genymobile.scrcpy.video.ScreenCapture;
 import com.genymobile.scrcpy.video.SurfaceCapture;
 import com.genymobile.scrcpy.video.SurfaceEncoder;
 import com.genymobile.scrcpy.video.VideoSource;
+import com.genymobile.scrcpy.wrappers.ServiceManager;
 
 import android.annotation.SuppressLint;
 import android.os.Build;
 import android.os.Looper;
 import android.system.Os;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 public final class Server {
 
@@ -48,9 +56,11 @@ public final class Server {
     private static class Completion {
         private int running;
         private boolean fatalError;
+        private final CountDownLatch latch;
 
-        Completion(int running) {
+        Completion(int running, CountDownLatch latch) {
             this.running = running;
+            this.latch = latch;
         }
 
         synchronized void addCompleted(boolean fatalError) {
@@ -59,7 +69,11 @@ public final class Server {
                 this.fatalError = true;
             }
             if (running == 0 || this.fatalError) {
-                Looper.getMainLooper().quitSafely();
+                if (latch != null) {
+                    latch.countDown();
+                } else {
+                    Looper.getMainLooper().quitSafely();
+                }
             }
         }
     }
@@ -68,7 +82,7 @@ public final class Server {
         // not instantiable
     }
 
-    private static void scrcpy(Options options) throws IOException, ConfigurationException {
+    private static void validatePlatformOptions(Options options) throws ConfigurationException {
         if (Build.VERSION.SDK_INT < AndroidVersions.API_31_ANDROID_12 && options.getVideoSource() == VideoSource.CAMERA) {
             Ln.e("Camera mirroring is not supported before Android 12");
             throw new ConfigurationException("Camera mirroring is not supported");
@@ -84,31 +98,21 @@ public final class Server {
                 throw new ConfigurationException("Display IME policy is not supported");
             }
         }
+    }
 
-        CleanUp cleanUp = null;
-
-        if (options.getCleanup()) {
-            cleanUp = CleanUp.start(options);
-        }
-
-        int scid = options.getScid();
-        boolean tunnelForward = options.isTunnelForward();
+    private static void runSession(DesktopConnection connection, Options options, CleanUp cleanUp, boolean daemonMode)
+            throws IOException {
         boolean control = options.getControl();
         boolean video = options.getVideo();
         boolean audio = options.getAudio();
-        boolean sendDummyByte = options.getSendDummyByte();
-
-        Workarounds.apply();
 
         List<AsyncProcessor> asyncProcessors = new ArrayList<>();
+        Controller controller = null;
 
-        DesktopConnection connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte);
         try {
             if (options.getSendDeviceMeta()) {
                 connection.sendDeviceMeta(Device.getDeviceName());
             }
-
-            Controller controller = null;
 
             if (control) {
                 ControlChannel controlChannel = connection.getControlChannel();
@@ -126,7 +130,8 @@ public final class Server {
                     audioCapture = new AudioPlaybackCapture(options.getAudioDup());
                 }
 
-                Streamer audioStreamer = new Streamer(connection.getAudioFd(), audioCodec, options.getSendStreamMeta(), options.getSendFrameMeta());
+                Streamer audioStreamer = new Streamer(connection.getAudioWriter(), audioCodec, options.getSendStreamMeta(),
+                        options.getSendFrameMeta());
                 AsyncProcessor audioRecorder;
                 if (audioCodec == AudioCodec.RAW) {
                     audioRecorder = new AudioRawRecorder(audioCapture, audioStreamer);
@@ -137,7 +142,7 @@ public final class Server {
             }
 
             if (video) {
-                Streamer videoStreamer = new Streamer(connection.getVideoFd(), options.getVideoCodec(), options.getSendStreamMeta(),
+                Streamer videoStreamer = new Streamer(connection.getVideoWriter(), options.getVideoCodec(), options.getSendStreamMeta(),
                         options.getSendFrameMeta());
                 SurfaceCapture surfaceCapture;
                 if (options.getVideoSource() == VideoSource.DISPLAY) {
@@ -159,14 +164,23 @@ public final class Server {
                 }
             }
 
-            Completion completion = new Completion(asyncProcessors.size());
+            CountDownLatch latch = daemonMode ? new CountDownLatch(1) : null;
+            Completion completion = new Completion(asyncProcessors.size(), latch);
             for (AsyncProcessor asyncProcessor : asyncProcessors) {
                 asyncProcessor.start((fatalError) -> {
                     completion.addCompleted(fatalError);
                 });
             }
 
-            Looper.loop(); // interrupted by the Completion implementation
+            if (daemonMode) {
+                try {
+                    latch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                Looper.loop(); // interrupted by the Completion implementation
+            }
         } finally {
             if (cleanUp != null) {
                 cleanUp.interrupt();
@@ -175,7 +189,11 @@ public final class Server {
                 asyncProcessor.stop();
             }
 
-            connection.shutdown();
+            try {
+                connection.shutdown();
+            } catch (IOException e) {
+                // ignore on shutdown
+            }
 
             try {
                 if (cleanUp != null) {
@@ -185,12 +203,168 @@ public final class Server {
                     asyncProcessor.join();
                 }
 
-                OpenGLRunner.shutdown();
+                if (!daemonMode) {
+                    OpenGLRunner.shutdown();
+                }
             } catch (InterruptedException e) {
                 // ignore
             }
 
-            connection.close();
+            if (daemonMode && options.getVideoSource() != VideoSource.CAMERA) {
+                int targetDisplayId = options.getDisplayId() != Device.DISPLAY_ID_NONE ? options.getDisplayId() : 0;
+                if (Device.isScreenOn(targetDisplayId)) {
+                    if (options.getPowerOffScreenOnClose()) {
+                        Device.powerOffScreen(targetDisplayId);
+                    } else if (controller != null && controller.isKeepDisplayPowerOff()) {
+                        Device.setDisplayPower(targetDisplayId, true);
+                    }
+                }
+            }
+
+            try {
+                connection.close();
+            } catch (IOException e) {
+                // ignore on close
+            }
+        }
+    }
+
+    private static void scrcpy(Options options) throws IOException, ConfigurationException {
+        validatePlatformOptions(options);
+
+        CleanUp cleanUp = null;
+        if (options.getCleanup()) {
+            cleanUp = CleanUp.start(options);
+        }
+
+        int scid = options.getScid();
+        boolean tunnelForward = options.isTunnelForward();
+        boolean control = options.getControl();
+        boolean video = options.getVideo();
+        boolean audio = options.getAudio();
+        boolean sendDummyByte = options.getSendDummyByte();
+        boolean camera = options.getVideoSource() == VideoSource.CAMERA;
+
+        Workarounds.apply();
+
+        DesktopConnection connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte,
+                ControlPolicy.allowAll(camera));
+        runSession(connection, options, cleanUp, false);
+    }
+
+    private static char[] readPasswordFile(String path) throws IOException {
+        if (path == null || path.isEmpty()) {
+            return new char[0];
+        }
+        try (BufferedReader br = new BufferedReader(new FileReader(path))) {
+            String line = br.readLine();
+            return line != null ? line.trim().toCharArray() : new char[0];
+        }
+    }
+
+    private static void scrcpyTlsDaemon(Options options) throws IOException, GeneralSecurityException, ConfigurationException {
+        validatePlatformOptions(options);
+
+        String keystorePath = options.getTlsKeystore();
+        String clientsPath = options.getTlsClients();
+        if (keystorePath == null || clientsPath == null) {
+            throw new ConfigurationException("TLS daemon requires tls_keystore and tls_clients options");
+        }
+
+        File keystoreFile = new File(keystorePath);
+        File clientsFile = new File(clientsPath);
+        File armedFile = options.getTlsArmedFile() != null ? new File(options.getTlsArmedFile()) : null;
+
+        Workarounds.apply();
+        // Initialize clipboard manager on the main thread before starting the daemon loop
+        ServiceManager.getClipboardManager();
+
+        TlsGate.Log tlsLog = new TlsGate.Log() {
+            @Override
+            public void info(String message) {
+                Ln.i("[TLS] " + message);
+            }
+
+            @Override
+            public void warn(String message) {
+                Ln.w("[TLS] " + message);
+            }
+
+            @Override
+            public void error(String message, Throwable t) {
+                Ln.e("[TLS] " + message, t);
+            }
+        };
+
+        char[] password = readPasswordFile(options.getTlsKeystorePassFile());
+        TlsGate gate;
+        try {
+            gate = new TlsGate(options.getTlsBind(), options.getTlsPort(), keystoreFile, password, clientsFile, armedFile, tlsLog);
+        } finally {
+            Arrays.fill(password, '\0');
+        }
+
+        boolean camera = options.getVideoSource() == VideoSource.CAMERA;
+        ControlPolicy policy = new ControlPolicy(options.getControlGroups(), camera);
+
+        Ln.i("Persistent TLS 1.3 daemon listening on "
+                + (options.getTlsBind() != null ? options.getTlsBind() : "0.0.0.0")
+                + ":" + gate.getLocalPort());
+
+        Thread daemonThread = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    DesktopConnection connection = null;
+                    try {
+                        connection = DesktopConnection.openTls(gate, options.getVideo(), options.getAudio(), options.getControl(),
+                                options.getSendDummyByte(), policy, tlsLog);
+                        if (connection == null) {
+                            continue;
+                        }
+                        Ln.i("TLS session started");
+                        runSession(connection, options, null, true);
+                        Ln.i("TLS session ended, returning to idle");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    } catch (Throwable t) {
+                        Ln.e("TLS session error", t);
+                        if (connection != null) {
+                            try {
+                                connection.close();
+                            } catch (IOException ignored) {
+                                // ignore
+                            }
+                        }
+                    } finally {
+                        gate.setAccepting(true);
+                    }
+                }
+            } finally {
+                try {
+                    gate.close();
+                } catch (IOException e) {
+                    // ignore
+                }
+                Looper.getMainLooper().quitSafely();
+            }
+        }, "tls-daemon");
+        daemonThread.start();
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            daemonThread.interrupt();
+            try {
+                gate.close();
+            } catch (IOException e) {
+                // ignore
+            }
+        }, "tls-shutdown"));
+
+        Looper.loop();
+        try {
+            OpenGLRunner.shutdown();
+        } catch (InterruptedException e) {
+            // ignore
         }
     }
 
@@ -270,7 +444,11 @@ public final class Server {
         }
 
         try {
-            scrcpy(options);
+            if (options.getTlsPort() > 0) {
+                scrcpyTlsDaemon(options);
+            } else {
+                scrcpy(options);
+            }
         } catch (ConfigurationException e) {
             // Do not print stack trace, a user-friendly error-message has already been logged
         }

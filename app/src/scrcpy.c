@@ -436,6 +436,11 @@ scrcpy(struct scrcpy_options *options) {
         .downsize_on_error = options->downsize_on_error,
         .tcpip = options->tcpip,
         .tcpip_dst = options->tcpip_dst,
+        .tls = options->tls,
+        .tls_dst = options->tls_dst,
+        .tls_pin = options->tls_pin,
+        .tls_cert = options->tls_cert,
+        .tls_key = options->tls_key,
         .cleanup = options->cleanup,
         .power_on = options->power_on,
         .kill_adb_on_close = options->kill_adb_on_close,
@@ -543,7 +548,7 @@ scrcpy(struct scrcpy_options *options) {
 
     struct sc_file_pusher *fp = NULL;
 
-    if (options->window && options->control) {
+    if (options->window && options->control && !options->tls) {
         if (!sc_file_pusher_init(&s->file_pusher, &s->controller, serial,
                                  options->push_target)) {
             goto end;

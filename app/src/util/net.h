@@ -13,12 +13,19 @@ typedef int sc_raw_socket;
 
 #define SC_SOCKET_CLOSE_ON_INTERRUPT
 
+struct sc_tls_ctx;
+struct sc_tls_conn;
+
 #ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+# include <pthread.h>
 # include <stdatomic.h>
 # define SC_SOCKET_NONE NULL
 typedef struct sc_socket_wrapper {
   sc_raw_socket socket;
   atomic_flag closed;
+  pthread_mutex_t tls_lock;
+  bool interrupted;
+  _Atomic(struct sc_tls_conn *) tls;
 } *sc_socket;
 #else
 # define SC_SOCKET_NONE -1
@@ -77,5 +84,17 @@ net_set_tcp_nodelay(sc_socket socket, bool tcp_nodelay);
  */
 bool
 net_parse_ipv4(const char *ip, uint32_t *ipv4);
+
+/**
+ * Resolve an IPv4 address or hostname to an IPv4 host representation
+ */
+bool
+net_resolve_ipv4(const char *host, uint32_t *ipv4);
+
+/**
+ * Upgrade a connected socket to pinned mutual-auth TLS 1.3
+ */
+bool
+net_upgrade_tls(sc_socket socket, struct sc_tls_ctx *ctx, int timeout_ms);
 
 #endif

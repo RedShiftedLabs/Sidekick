@@ -14,6 +14,10 @@
 #include "util/net_intr.h"
 #include "util/process.h"
 #include "util/str.h"
+#include "util/tls.h"
+#include "util/tls_auth_macos.h"
+
+#include <openssl/crypto.h>
 
 #define SC_SERVER_FILENAME "scrcpy-server"
 
@@ -961,11 +965,281 @@ sc_server_kill_adb_if_requested(struct sc_server *server) {
     }
 }
 
+static bool
+parse_host_port(const char *dst, char **host_out, uint16_t *port_out) {
+    const char *colon = strrchr(dst, ':');
+    if (colon) {
+        char *end = NULL;
+        long p = strtol(colon + 1, &end, 10);
+        if (!end || *end != '\0' || p < 1 || p > 65535) {
+            LOGE("Invalid TLS port in '%s'", dst);
+            return false;
+        }
+        size_t host_len = (size_t) (colon - dst);
+        if (host_len == 0) {
+            LOGE("Missing TLS host in '%s'", dst);
+            return false;
+        }
+        char *h = malloc(host_len + 1);
+        if (!h) {
+            LOG_OOM();
+            return false;
+        }
+        memcpy(h, dst, host_len);
+        h[host_len] = '\0';
+        *host_out = h;
+        *port_out = (uint16_t) p;
+        return true;
+    }
+
+    char *h = strdup(dst);
+    if (!h) {
+        LOG_OOM();
+        return false;
+    }
+    *host_out = h;
+    return true;
+}
+
+static sc_socket
+connect_tls_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
+                   struct sc_tls_ctx *ctx, uint8_t role) {
+    sc_socket sock = net_socket();
+    if (sock == SC_SOCKET_NONE) {
+        return SC_SOCKET_NONE;
+    }
+
+    net_set_tcp_nodelay(sock, true);
+
+    if (!net_connect_intr(intr, sock, addr, port)) {
+        net_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
+    if (!net_upgrade_tls_intr(intr, sock, ctx, SC_TLS_HANDSHAKE_TIMEOUT_MS)) {
+        net_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
+    if (net_send_all_intr(intr, sock, &role, 1) != 1) {
+        LOGE("Failed to send TLS stream role %u", (unsigned) role);
+        net_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
+    return sock;
+}
+
+static int
+run_server_tls(struct sc_server *server) {
+    const struct sc_server_params *params = &server->params;
+    struct sc_tls_config cfg;
+    sc_tls_config_load(NULL, &cfg);
+
+    char *host = cfg.host ? strdup(cfg.host) : NULL;
+    uint16_t port = cfg.port ? cfg.port : SC_TLS_DEFAULT_PORT;
+    if (params->tls_dst && params->tls_dst[0] != '\0') {
+        free(host);
+        host = NULL;
+        if (!parse_host_port(params->tls_dst, &host, &port)) {
+            sc_tls_config_destroy(&cfg);
+            goto error_connection_failed;
+        }
+    }
+
+    const char *pin_str = params->tls_pin ? params->tls_pin : cfg.pin;
+
+    char *default_cert = NULL;
+    char *default_key = NULL;
+    const char *home = getenv("HOME");
+    const char *cert_path = params->tls_cert ? params->tls_cert : cfg.cert_path;
+    const char *key_path = params->tls_key ? params->tls_key : cfg.key_path;
+    if (!cert_path && home) {
+        if (asprintf(&default_cert, "%s/.config/scrcpy-tls/client.crt",
+                     home) != -1) {
+            cert_path = default_cert;
+        }
+    }
+    if (!key_path && home) {
+        if (asprintf(&default_key, "%s/.config/scrcpy-tls/client.key",
+                     home) != -1) {
+            key_path = default_key;
+        }
+    }
+
+    uint8_t server_pin[SC_TLS_FINGERPRINT_LEN];
+    if (!host || !pin_str || !cert_path || !key_path) {
+        LOGE("Missing TLS configuration (host, pin, cert, or key). "
+             "Run scripts/scrcpy-tls-pair.sh first or pass --tls=HOST:PORT "
+             "--tls-pin=... --tls-cert=... --tls-key=...");
+        free(host);
+        free(default_cert);
+        free(default_key);
+        sc_tls_config_destroy(&cfg);
+        goto error_connection_failed;
+    }
+
+    if (!sc_tls_parse_fingerprint(pin_str, server_pin)) {
+        LOGE("Invalid TLS server SPKI SHA-256 fingerprint");
+        free(host);
+        free(default_cert);
+        free(default_key);
+        sc_tls_config_destroy(&cfg);
+        goto error_connection_failed;
+    }
+
+    const char *kc_service = cfg.keychain_service
+        ? cfg.keychain_service : "scrcpy-tls-client-key";
+    const char *kc_account = cfg.keychain_account
+        ? cfg.keychain_account : "default";
+    if (params->tls_key) {
+        // Explicit custom key path: still require Touch ID, skip Keychain
+        kc_service = NULL;
+        kc_account = NULL;
+    }
+
+    char passphrase[256];
+    bool has_pass = false;
+    LOGI("Requesting Touch ID to unlock mTLS session...");
+    bool auth_ok = sc_tls_macos_authenticate_session(
+        "authenticate your scrcpy mTLS mirroring session",
+        kc_service, kc_account,
+        passphrase, sizeof(passphrase), &has_pass);
+    if (!auth_ok) {
+        OPENSSL_cleanse(passphrase, sizeof(passphrase));
+        free(host);
+        free(default_cert);
+        free(default_key);
+        sc_tls_config_destroy(&cfg);
+        goto error_connection_failed;
+    }
+
+    struct sc_tls_ctx *tls_ctx = sc_tls_ctx_create(
+        cert_path, key_path, has_pass ? passphrase : NULL, server_pin);
+    OPENSSL_cleanse(passphrase, sizeof(passphrase));
+    free(default_cert);
+    free(default_key);
+    sc_tls_config_destroy(&cfg);
+
+    if (!tls_ctx) {
+        free(host);
+        goto error_connection_failed;
+    }
+
+    uint32_t addr;
+    if (!net_resolve_ipv4(host, &addr)) {
+        sc_tls_ctx_destroy(tls_ctx);
+        free(host);
+        goto error_connection_failed;
+    }
+
+    LOGI("Connecting over pinned mTLS 1.3 to %s:%" PRIu16 " (no ADB)...",
+         host, port);
+
+    sc_socket video_socket = SC_SOCKET_NONE;
+    sc_socket audio_socket = SC_SOCKET_NONE;
+    sc_socket control_socket = SC_SOCKET_NONE;
+
+    if (params->video) {
+        video_socket = connect_tls_stream(&server->intr, addr, port, tls_ctx,
+                                          SC_TLS_ROLE_VIDEO);
+        if (video_socket == SC_SOCKET_NONE) {
+            goto fail_sockets;
+        }
+    }
+    if (params->audio) {
+        audio_socket = connect_tls_stream(&server->intr, addr, port, tls_ctx,
+                                          SC_TLS_ROLE_AUDIO);
+        if (audio_socket == SC_SOCKET_NONE) {
+            goto fail_sockets;
+        }
+    }
+    if (params->control) {
+        control_socket = connect_tls_stream(&server->intr, addr, port, tls_ctx,
+                                            SC_TLS_ROLE_CONTROL);
+        if (control_socket == SC_SOCKET_NONE) {
+            goto fail_sockets;
+        }
+    }
+
+    sc_tls_ctx_destroy(tls_ctx);
+    tls_ctx = NULL;
+
+    sc_socket first_socket = params->video ? video_socket
+                           : params->audio ? audio_socket
+                                           : control_socket;
+    assert(first_socket != SC_SOCKET_NONE);
+
+    // Read the 1-byte dummy byte sent by DesktopConnection.openTls()
+    uint8_t dummy;
+    if (net_recv_all_intr(&server->intr, first_socket, &dummy, 1) != 1) {
+        LOGE("TLS daemon rejected or closed session before ready");
+        goto fail_sockets;
+    }
+
+    if (!device_read_info(&server->intr, first_socket, &server->info)) {
+        goto fail_sockets;
+    }
+
+    if (asprintf(&server->serial, "tls://%s:%" PRIu16, host, port) == -1) {
+        server->serial = NULL;
+        goto fail_sockets;
+    }
+    free(host);
+    host = NULL;
+
+    server->video_socket = video_socket;
+    server->audio_socket = audio_socket;
+    server->control_socket = control_socket;
+
+    server->cbs->on_connected(server, server->cbs_userdata);
+
+    sc_mutex_lock(&server->mutex);
+    while (!server->stopped) {
+        sc_cond_wait(&server->cond_stopped, &server->mutex);
+    }
+    sc_mutex_unlock(&server->mutex);
+
+    if (server->video_socket != SC_SOCKET_NONE) {
+        net_interrupt(server->video_socket);
+    }
+    if (server->audio_socket != SC_SOCKET_NONE) {
+        net_interrupt(server->audio_socket);
+    }
+    if (server->control_socket != SC_SOCKET_NONE) {
+        net_interrupt(server->control_socket);
+    }
+
+    return 0;
+
+fail_sockets:
+    if (tls_ctx) {
+        sc_tls_ctx_destroy(tls_ctx);
+    }
+    free(host);
+    if (video_socket != SC_SOCKET_NONE) {
+        net_close(video_socket);
+    }
+    if (audio_socket != SC_SOCKET_NONE) {
+        net_close(audio_socket);
+    }
+    if (control_socket != SC_SOCKET_NONE) {
+        net_close(control_socket);
+    }
+
+error_connection_failed:
+    server->cbs->on_connection_failed(server, server->cbs_userdata);
+    return -1;
+}
+
 static int
 run_server(void *data) {
     struct sc_server *server = data;
 
     const struct sc_server_params *params = &server->params;
+    if (params->tls) {
+        return run_server_tls(server);
+    }
 
     // Execute "adb start-server" before "adb devices" so that daemon starting
     // output/errors is correctly printed in the console ("adb devices" output

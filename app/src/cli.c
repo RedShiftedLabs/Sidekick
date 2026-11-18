@@ -112,6 +112,10 @@ enum {
   OPT_IGNORE_VIDEO_ENCODER_CONSTRAINTS,
   OPT_NO_TERMINAL_TITLE,
   OPT_HWDEC,
+  OPT_TLS,
+  OPT_TLS_PIN,
+  OPT_TLS_CERT,
+  OPT_TLS_KEY,
 };
 
 struct sc_option {
@@ -917,6 +921,33 @@ static const struct sc_option options[] = {
         .longopt = "time-limit",
         .argdesc = "seconds",
         .text = "Set the maximum mirroring time, in seconds.",
+    },
+    {
+        .longopt_id = OPT_TLS,
+        .longopt = "tls",
+        .argdesc = "host[:port]",
+        .optional_arg = true,
+        .text = "Connect directly to a persistent scrcpy TLS 1.3 daemon "
+                "(no ADB). Uses ~/.config/scrcpy-tls/config defaults when no "
+                "address is passed.",
+    },
+    {
+        .longopt_id = OPT_TLS_CERT,
+        .longopt = "tls-cert",
+        .argdesc = "path",
+        .text = "Client certificate PEM path for --tls mutual authentication.",
+    },
+    {
+        .longopt_id = OPT_TLS_KEY,
+        .longopt = "tls-key",
+        .argdesc = "path",
+        .text = "Client private key PEM path for --tls mutual authentication.",
+    },
+    {
+        .longopt_id = OPT_TLS_PIN,
+        .longopt = "tls-pin",
+        .argdesc = "sha256-hex",
+        .text = "Pinned server SPKI SHA-256 fingerprint for --tls.",
     },
     {
         .longopt_id = OPT_TUNNEL_HOST,
@@ -2926,6 +2957,19 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
         return false;
       }
       break;
+    case OPT_TLS:
+      opts->tls = true;
+      opts->tls_dst = optarg;
+      break;
+    case OPT_TLS_PIN:
+      opts->tls_pin = optarg;
+      break;
+    case OPT_TLS_CERT:
+      opts->tls_cert = optarg;
+      break;
+    case OPT_TLS_KEY:
+      opts->tls_key = optarg;
+      break;
     default:
       // getopt prints the error message on stderr
       return false;
@@ -2941,14 +2985,30 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
   // If a TCP/IP address is provided, then tcpip must be enabled
   assert(opts->tcpip || !opts->tcpip_dst);
 
+  if ((opts->tls_pin || opts->tls_cert || opts->tls_key) && !opts->tls) {
+    LOGE("--tls-pin, --tls-cert, and --tls-key require --tls");
+    return false;
+  }
+
   unsigned selectors = !!opts->serial + !!opts->tcpip_dst + opts->select_tcpip +
-                       opts->select_usb;
+                       opts->select_usb + opts->tls;
   if (selectors > 1) {
     LOGE("At most one device selector option may be passed, among:\n"
          "  --serial (-s)\n"
          "  --select-usb (-d)\n"
          "  --select-tcpip (-e)\n"
-         "  --tcpip=<addr> (with an argument)");
+         "  --tcpip=<addr> (with an argument)\n"
+         "  --tls[=host[:port]]");
+    return false;
+  }
+
+  if (opts->tls && opts->tcpip) {
+    LOGE("--tls is incompatible with --tcpip");
+    return false;
+  }
+
+  if (opts->tls && opts->list) {
+    LOGE("--list-* options are not supported with --tls");
     return false;
   }
 
@@ -2956,6 +3016,11 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
 #ifdef HAVE_USB
   otg = opts->otg;
 #endif
+
+  if (opts->tls && otg) {
+    LOGE("--tls is incompatible with --otg");
+    return false;
+  }
 
   if (!opts->window) {
     // Without window, there cannot be any video playback

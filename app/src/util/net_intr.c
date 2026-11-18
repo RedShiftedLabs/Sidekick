@@ -95,3 +95,17 @@ net_send_all_intr(struct sc_intr *intr, sc_socket socket, const void *buf,
     sc_intr_set_socket(intr, SC_SOCKET_NONE);
     return w;
 }
+
+bool
+net_upgrade_tls_intr(struct sc_intr *intr, sc_socket socket,
+                     struct sc_tls_ctx *ctx, int timeout_ms) {
+    if (!sc_intr_set_socket(intr, socket)) {
+        // Already interrupted
+        return false;
+    }
+
+    bool ok = net_upgrade_tls(socket, ctx, timeout_ms);
+
+    sc_intr_set_socket(intr, SC_SOCKET_NONE);
+    return ok;
+}

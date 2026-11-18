@@ -341,6 +341,11 @@ struct scrcpy_options {
     bool downsize_on_error;
     bool tcpip;
     const char *tcpip_dst;
+    bool tls;
+    const char *tls_dst;
+    const char *tls_pin;
+    const char *tls_cert;
+    const char *tls_key;
     bool select_usb;
     bool select_tcpip;
     bool cleanup;

@@ -1,0 +1,453 @@
+package com.genymobile.scrcpy.net;
+
+import java.io.BufferedReader;
+import java.io.Closeable;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+/**
+ * Authenticated TLS 1.3 gate for persistent daemon mode.
+ *
+ * <p>Security properties:
+ * <ul>
+ *   <li>TLS 1.3 only, mandatory client authentication ({@code setNeedClientAuth(true)}).</li>
+ *   <li>Pinned client public keys (SPKI SHA-256), ignoring CA chains completely.</li>
+ *   <li>Zero application bytes parsed before {@link SSLSocket#startHandshake()} succeeds.</li>
+ *   <li>Bounded handshake concurrency (max 4), 3-second handshake timeout, per-IP exponential backoff.</li>
+ *   <li>Reloadable authorized-client file (for revocation) and optional armed/kill-switch file.</li>
+ * </ul>
+ * </p>
+ *
+ * <p>No Android dependency so it can be unit-tested on a plain JVM.</p>
+ */
+public final class TlsGate implements Closeable {
+
+    public static final int ROLE_VIDEO = 0;
+    public static final int ROLE_AUDIO = 1;
+    public static final int ROLE_CONTROL = 2;
+
+    private static final int HANDSHAKE_TIMEOUT_MS = 3_000;
+    private static final int MAX_CONCURRENT_HANDSHAKES = 4;
+    private static final int RATE_LIMIT_THRESHOLD = 5;
+    private static final long RATE_LIMIT_BASE_BACKOFF_MS = 2_000;
+    private static final long RATE_LIMIT_MAX_BACKOFF_MS = 60_000;
+    private static final int MAX_TRACKED_IPS = 256;
+
+    public interface Log {
+        void info(String message);
+
+        void warn(String message);
+
+        void error(String message, Throwable t);
+    }
+
+    public static final class Peer {
+        @SuppressWarnings("checkstyle:VisibilityModifier")
+        public final Socket socket;
+        @SuppressWarnings("checkstyle:VisibilityModifier")
+        public final int role;
+        @SuppressWarnings("checkstyle:VisibilityModifier")
+        public final String fingerprint;
+        @SuppressWarnings("checkstyle:VisibilityModifier")
+        public final String label;
+        @SuppressWarnings("checkstyle:VisibilityModifier")
+        public final String address;
+
+        Peer(Socket socket, int role, String fingerprint, String label, String address) {
+            this.socket = socket;
+            this.role = role;
+            this.fingerprint = fingerprint;
+            this.label = label;
+            this.address = address;
+        }
+    }
+
+    private static final class IpThrottle {
+        private int failures;
+        private long blockedUntilMs;
+    }
+
+    private final SSLServerSocket serverSocket;
+    private final File clientsFile;
+    private final File armedFile;
+    private final Log log;
+    private final BlockingQueue<Peer> readyQueue = new LinkedBlockingQueue<>(8);
+    private final ExecutorService handshakePool;
+    private final Thread acceptThread;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final ConcurrentHashMap<String, IpThrottle> throttles = new ConcurrentHashMap<>();
+
+    private volatile boolean accepting = true;
+    private volatile String assemblyFingerprint;
+    private volatile Map<String, byte[]> pinnedFingerprints = Collections.emptyMap();
+    private volatile Map<String, String> pinnedLabels = Collections.emptyMap();
+
+    public TlsGate(String bindAddress, int port, File keystoreFile, char[] keystorePassword,
+                   File clientsFile, File armedFile, Log log) throws IOException, GeneralSecurityException {
+        this.clientsFile = clientsFile;
+        this.armedFile = armedFile;
+        this.log = log;
+
+        reloadAuthorizedClients();
+
+        SSLContext sslContext = buildSslContext(keystoreFile, keystorePassword);
+        SSLServerSocketFactory factory = sslContext.getServerSocketFactory();
+
+        SSLServerSocket ss = (SSLServerSocket) factory.createServerSocket();
+        ss.setReuseAddress(true);
+        ss.setNeedClientAuth(true);
+        ss.setEnabledProtocols(new String[] {"TLSv1.3"});
+
+        InetAddress bind = (bindAddress != null && !bindAddress.isEmpty())
+                ? InetAddress.getByName(bindAddress)
+                : null;
+        ss.bind(new InetSocketAddress(bind, port), 16);
+        this.serverSocket = ss;
+
+        this.handshakePool = new ThreadPoolExecutor(
+                0, MAX_CONCURRENT_HANDSHAKES,
+                30L, TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "TlsGate-handshake");
+                    t.setDaemon(true);
+                    return t;
+                });
+
+        this.acceptThread = new Thread(this::acceptLoop, "TlsGate-accept");
+        this.acceptThread.setDaemon(true);
+        this.acceptThread.start();
+    }
+
+    public int getLocalPort() {
+        return serverSocket.getLocalPort();
+    }
+
+    public void setAccepting(boolean accepting) {
+        this.accepting = accepting;
+        if (!accepting) {
+            drainReadyQueue();
+        }
+    }
+
+    public void setAssemblyFingerprint(String fingerprint) {
+        this.assemblyFingerprint = fingerprint;
+    }
+
+    /**
+     * Reset session assembly state after an incomplete/failed session attempt:
+     * clears the assembly fingerprint lock, discards any stale queued sockets,
+     * and re-enables accepting new connections.
+     */
+    public void resetAssembly() {
+        this.assemblyFingerprint = null;
+        drainReadyQueue();
+        this.accepting = true;
+    }
+
+    public Peer poll(long timeoutMs) throws InterruptedException {
+        return readyQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void drainReadyQueue() {
+        Peer stale;
+        while ((stale = readyQueue.poll()) != null) {
+            closeQuietly(stale.socket);
+        }
+    }
+
+    private SSLContext buildSslContext(File keystoreFile, char[] password) throws IOException, GeneralSecurityException {
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        try (InputStream in = new FileInputStream(keystoreFile)) {
+            ks.load(in, password);
+        }
+
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, password);
+
+        X509TrustManager pinningTrustManager = new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                if (chain == null || chain.length != 1) {
+                    throw new CertificateException("Expected single pinned client certificate");
+                }
+                byte[] actualFp = spkiSha256(chain[0]);
+                try {
+                    reloadAuthorizedClients();
+                } catch (IOException e) {
+                    throw new CertificateException("Failed to read authorized clients", e);
+                }
+                Map<String, byte[]> allowed = pinnedFingerprints;
+                if (allowed.isEmpty()) {
+                    throw new CertificateException("No authorized clients configured");
+                }
+                boolean matched = false;
+                for (byte[] expected : allowed.values()) {
+                    if (MessageDigest.isEqual(actualFp, expected)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    throw new CertificateException("Unpaired client key: " + toHex(actualFp));
+                }
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                throw new CertificateException("Server-side TrustManager does not validate servers");
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        };
+
+        SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+        ctx.init(kmf.getKeyManagers(), new TrustManager[] {pinningTrustManager}, null);
+        return ctx;
+    }
+
+    private synchronized void reloadAuthorizedClients() throws IOException {
+        if (!clientsFile.isFile()) {
+            pinnedFingerprints = Collections.emptyMap();
+            pinnedLabels = Collections.emptyMap();
+            throw new IOException("Authorized clients file missing: " + clientsFile.getPath());
+        }
+        Map<String, byte[]> fps = new LinkedHashMap<>();
+        Map<String, String> labels = new LinkedHashMap<>();
+        try (BufferedReader br = new BufferedReader(new FileReader(clientsFile))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue;
+                }
+                String[] parts = trimmed.split("\\s+", 2);
+                String hex = parts[0].replace(":", "").toLowerCase(Locale.US);
+                if (hex.length() != 64) {
+                    log.warn("Ignoring malformed fingerprint line in " + clientsFile.getName());
+                    continue;
+                }
+                byte[] bytes = fromHex(hex);
+                if (bytes == null) {
+                    log.warn("Ignoring non-hex fingerprint in " + clientsFile.getName());
+                    continue;
+                }
+                String label = parts.length > 1 ? parts[1].trim() : "paired-client";
+                fps.put(hex, bytes);
+                labels.put(hex, label);
+            }
+        }
+        pinnedFingerprints = Collections.unmodifiableMap(fps);
+        pinnedLabels = Collections.unmodifiableMap(labels);
+    }
+
+    private boolean isArmed() {
+        if (armedFile == null) {
+            return true;
+        }
+        if (!armedFile.isFile()) {
+            return false;
+        }
+        try (BufferedReader br = new BufferedReader(new FileReader(armedFile))) {
+            String first = br.readLine();
+            return first != null && !"0".equals(first.trim()) && !"false".equalsIgnoreCase(first.trim());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void acceptLoop() {
+        while (!closed.get()) {
+            Socket raw;
+            try {
+                raw = serverSocket.accept();
+            } catch (IOException e) {
+                if (!closed.get()) {
+                    log.error("TLS accept error", e);
+                }
+                break;
+            }
+
+            String ip = raw.getInetAddress() != null ? raw.getInetAddress().getHostAddress() : "unknown";
+            if (!accepting || !isArmed()) {
+                closeQuietly(raw);
+                continue;
+            }
+
+            if (isRateLimited(ip)) {
+                closeQuietly(raw);
+                continue;
+            }
+
+            try {
+                handshakePool.execute(() -> handleHandshake((SSLSocket) raw, ip));
+            } catch (RejectedExecutionException e) {
+                log.warn("Too many concurrent TLS handshakes, dropping connection from " + ip);
+                closeQuietly(raw);
+            }
+        }
+    }
+
+    private void handleHandshake(SSLSocket socket, String ip) {
+        try {
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+
+            // Parse NOTHING before the TLS 1.3 mTLS handshake succeeds
+            socket.startHandshake();
+
+            Certificate[] peerCerts = socket.getSession().getPeerCertificates();
+            if (peerCerts == null || peerCerts.length != 1 || !(peerCerts[0] instanceof X509Certificate)) {
+                recordFailure(ip);
+                closeQuietly(socket);
+                return;
+            }
+
+            String fpHex = toHex(spkiSha256((X509Certificate) peerCerts[0]));
+            String expectedAssembly = assemblyFingerprint;
+            if (!accepting || !isArmed() || (expectedAssembly != null && !expectedAssembly.equals(fpHex))) {
+                closeQuietly(socket);
+                return;
+            }
+
+            // Authenticated peer now sends 1-byte role (0=video, 1=audio, 2=control)
+            int role = socket.getInputStream().read();
+            if (role < ROLE_VIDEO || role > ROLE_CONTROL) {
+                log.warn("Invalid stream role " + role + " from " + ip);
+                recordFailure(ip);
+                closeQuietly(socket);
+                return;
+            }
+
+            socket.setSoTimeout(0);
+            socket.setKeepAlive(true);
+            resetFailures(ip);
+
+            String label = pinnedLabels.getOrDefault(fpHex, "paired-client");
+            Peer peer = new Peer(socket, role, fpHex, label, ip);
+            if (!accepting || !isArmed() || !readyQueue.offer(peer)) {
+                closeQuietly(socket);
+            }
+        } catch (IOException | GeneralSecurityException e) {
+            recordFailure(ip);
+            log.warn("Rejected TLS connection from " + ip + ": " + e.getMessage());
+            closeQuietly(socket);
+        }
+    }
+
+    private boolean isRateLimited(String ip) {
+        IpThrottle state = throttles.get(ip);
+        if (state == null) {
+            return false;
+        }
+        synchronized (state) {
+            return System.currentTimeMillis() < state.blockedUntilMs;
+        }
+    }
+
+    private void recordFailure(String ip) {
+        if (throttles.size() > MAX_TRACKED_IPS) {
+            throttles.clear();
+        }
+        IpThrottle state = throttles.computeIfAbsent(ip, k -> new IpThrottle());
+        synchronized (state) {
+            state.failures++;
+            if (state.failures >= RATE_LIMIT_THRESHOLD) {
+                int exp = Math.min(state.failures - RATE_LIMIT_THRESHOLD, 5);
+                long backoff = Math.min(RATE_LIMIT_BASE_BACKOFF_MS << exp, RATE_LIMIT_MAX_BACKOFF_MS);
+                state.blockedUntilMs = System.currentTimeMillis() + backoff;
+            }
+        }
+    }
+
+    private void resetFailures(String ip) {
+        throttles.remove(ip);
+    }
+
+    public static byte[] spkiSha256(X509Certificate cert) throws CertificateException {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(cert.getPublicKey().getEncoded());
+        } catch (GeneralSecurityException e) {
+            throw new CertificateException("SHA-256 unavailable", e);
+        }
+    }
+
+    public static String toHex(byte[] bytes) {
+        char[] digits = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; ++i) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = digits[v >>> 4];
+            out[i * 2 + 1] = digits[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    private static byte[] fromHex(String hex) {
+        int len = hex.length();
+        byte[] out = new byte[len / 2];
+        for (int i = 0; i < out.length; ++i) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi == -1 || lo == -1) {
+                return null;
+            }
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static void closeQuietly(Closeable c) {
+        try {
+            c.close();
+        } catch (IOException e) {
+            // ignore
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (closed.compareAndSet(false, true)) {
+            accepting = false;
+            closeQuietly(serverSocket);
+            handshakePool.shutdownNow();
+            drainReadyQueue();
+            acceptThread.interrupt();
+        }
+    }
+}

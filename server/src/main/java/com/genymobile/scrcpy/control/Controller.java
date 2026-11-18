@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -78,6 +79,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private static final long KEEP_ACTIVE_INTERVAL_MS = 4000;
 
     private static final ScheduledExecutorService EXECUTOR = Executors.newSingleThreadScheduledExecutor();
+    private final AtomicReference<ScheduledFuture<?>> pendingDisplayPowerOff = new AtomicReference<>();
     private ExecutorService startAppExecutor;
 
     private Thread thread;
@@ -93,7 +95,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private final DeviceMessageSender sender;
     private final boolean clipboardAutosync;
     private final boolean powerOn;
+    private final boolean turnScreenOff;
     private final boolean keepActive;
+    private ClipboardManager clipboardManager;
+    private android.content.ClipboardManager.OnPrimaryClipChangedListener clipChangedListener;
 
     private final KeyCharacterMap charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
@@ -124,6 +129,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             this.sender = null;
             this.clipboardAutosync = false;
             this.powerOn = false;
+            this.turnScreenOff = false;
             this.keepActive = false;
             return;
         }
@@ -132,6 +138,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
         this.clipboardAutosync = options.getClipboardAutosync();
         this.powerOn = options.getPowerOn();
+        this.turnScreenOff = options.getTurnScreenOff();
         this.keepActive = options.getKeepActive();
         initPointers();
         sender = new DeviceMessageSender(controlChannel);
@@ -142,11 +149,11 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         }
 
         // Make sure the clipboard manager is always created from the main thread (even if clipboardAutosync is disabled)
-        ClipboardManager clipboardManager = ServiceManager.getClipboardManager();
+        clipboardManager = ServiceManager.getClipboardManager();
         if (clipboardAutosync) {
             // If control and autosync are enabled, synchronize Android clipboard to the computer automatically
             if (clipboardManager != null) {
-                clipboardManager.addPrimaryClipChangedListener(() -> {
+                clipChangedListener = () -> {
                     if (isSettingClipboard.get()) {
                         // This is a notification for the change we are currently applying, ignore it
                         return;
@@ -156,7 +163,8 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                         DeviceMessage msg = DeviceMessage.createClipboard(text);
                         sender.send(msg);
                     }
-                });
+                };
+                clipboardManager.addPrimaryClipChangedListener(clipChangedListener);
             } else {
                 Ln.w("No clipboard manager, copy-paste between device and computer will not work");
             }
@@ -241,6 +249,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             SystemClock.sleep(500);
         }
 
+        if (!camera && turnScreenOff && supportsInputEvents) {
+            setDisplayPower(false);
+        }
+
         boolean alive = true;
         while (!Thread.currentThread().isInterrupted() && alive) {
             alive = handleEvent();
@@ -297,6 +309,17 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     @Override
     public void stop() {
+        ScheduledFuture<?> pendingOff = pendingDisplayPowerOff.getAndSet(null);
+        if (pendingOff != null) {
+            pendingOff.cancel(false);
+        }
+        if (clipboardManager != null && clipChangedListener != null) {
+            clipboardManager.removePrimaryClipChangedListener(clipChangedListener);
+            clipChangedListener = null;
+        }
+        if (startAppExecutor != null) {
+            startAppExecutor.shutdownNow();
+        }
         if (keepActiveThread != null) {
             keepActiveThread.interrupt();
         }
@@ -306,6 +329,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         if (sender != null) {
             sender.stop();
         }
+    }
+
+    public boolean isKeepDisplayPowerOff() {
+        return keepDisplayPowerOff;
     }
 
     @Override
@@ -648,11 +675,15 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     /**
      * Schedule a call to set display power to off after a small delay.
      */
-    private static void scheduleDisplayPowerOff(int displayId) {
-        EXECUTOR.schedule(() -> {
+    private void scheduleDisplayPowerOff(int targetDisplayId) {
+        ScheduledFuture<?> future = EXECUTOR.schedule(() -> {
             Ln.i("Forcing display off");
-            Device.setDisplayPower(displayId, false);
+            Device.setDisplayPower(targetDisplayId, false);
         }, 200, TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> prev = pendingDisplayPowerOff.getAndSet(future);
+        if (prev != null) {
+            prev.cancel(false);
+        }
     }
 
     private boolean pressBackOrTurnScreenOn(int action) {
@@ -772,6 +803,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     }
 
     private void startApp(String name) {
+        if (!ControlPolicy.isValidAppName(name)) {
+            Ln.w("Rejected invalid app name");
+            return;
+        }
         boolean forceStopBeforeStart = name.startsWith("+");
         if (forceStopBeforeStart) {
             name = name.substring(1);
@@ -877,17 +912,30 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     }
 
     private void resizeDisplay(int width, int height) {
+        if (!(surfaceCapture instanceof NewDisplayCapture)) {
+            Ln.w("Ignoring resizeDisplay: not a virtual display");
+            return;
+        }
+        if (!ControlPolicy.isValidDisplaySize(width, height)) {
+            Ln.w("Rejected invalid display size: " + width + "x" + height);
+            return;
+        }
         NewDisplayCapture newDisplayCapture = (NewDisplayCapture) surfaceCapture;
         newDisplayCapture.requestResize(width, height);
     }
 
     private void scanFile(String path) {
+        String canonical = ControlPolicy.validateScanFilePath(path);
+        if (canonical == null) {
+            Ln.w("Rejected scan_file path: " + path);
+            return;
+        }
         try {
             @SuppressWarnings("deprecation")
-            Intent intent = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(new File(path)));
+            Intent intent = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(new File(canonical)));
             Device.sendBroadcast(intent);
         } catch (Throwable t) {
-            Ln.e("MediaStore scan failed for " + path, t);
+            Ln.e("MediaStore scan failed for " + canonical, t);
         }
     }
 }

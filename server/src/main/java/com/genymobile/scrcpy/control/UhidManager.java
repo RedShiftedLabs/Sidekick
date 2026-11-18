@@ -41,21 +41,30 @@ public final class UhidManager {
     private final ByteBuffer buffer = ByteBuffer.allocate(SIZE_OF_UHID_EVENT).order(ByteOrder.nativeOrder());
 
     private final DeviceMessageSender sender;
+    private final HandlerThread handlerThread;
     private final MessageQueue queue;
 
     public UhidManager(DeviceMessageSender sender, String displayUniqueId) {
         this.sender = sender;
         this.displayUniqueId = displayUniqueId;
         if (Build.VERSION.SDK_INT >= AndroidVersions.API_23_ANDROID_6_0) {
-            HandlerThread thread = new HandlerThread("UHidManager");
-            thread.start();
-            queue = thread.getLooper().getQueue();
+            handlerThread = new HandlerThread("UHidManager");
+            handlerThread.start();
+            queue = handlerThread.getLooper().getQueue();
         } else {
+            handlerThread = null;
             queue = null;
         }
     }
 
     public void open(int id, int vendorId, int productId, String name, byte[] reportDesc) throws IOException {
+        if (!fds.containsKey(id) && fds.size() >= ControlPolicy.UHID_MAX_DEVICES) {
+            Ln.w("Refusing to open UHID device " + id + ": max devices (" + ControlPolicy.UHID_MAX_DEVICES + ") reached");
+            throw new IOException("Too many UHID devices");
+        }
+        if (reportDesc.length > ControlPolicy.UHID_REPORT_DESC_MAX_BYTES) {
+            throw new IOException("UHID report descriptor too large: " + reportDesc.length);
+        }
         try {
             FileDescriptor fd = Os.open("/dev/uhid", OsConstants.O_RDWR, 0);
             try {
@@ -148,6 +157,9 @@ public final class UhidManager {
     }
 
     public void writeInput(int id, byte[] data) throws IOException {
+        if (data.length > ControlPolicy.UHID_INPUT_MAX_BYTES) {
+            throw new IOException("UHID input report too large: " + data.length);
+        }
         FileDescriptor fd = fds.get(id);
         if (fd == null) {
             Ln.w("Unknown UHID id: " + id);
@@ -250,15 +262,18 @@ public final class UhidManager {
     }
 
     public void closeAll() {
-        if (fds.isEmpty()) {
-            return;
+        if (!fds.isEmpty()) {
+            for (FileDescriptor fd : fds.values()) {
+                unregisterUhidListener(fd);
+                close(fd);
+            }
+            fds.clear();
+            removeUniqueIdAssociation();
         }
 
-        for (FileDescriptor fd : fds.values()) {
-            close(fd);
+        if (handlerThread != null) {
+            handlerThread.quitSafely();
         }
-
-        removeUniqueIdAssociation();
     }
 
     private static void close(FileDescriptor fd) {

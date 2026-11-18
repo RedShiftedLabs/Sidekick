@@ -3,9 +3,11 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
@@ -17,6 +19,7 @@ typedef struct sockaddr SOCKADDR;
 typedef struct in_addr IN_ADDR;
 
 #include "util/log.h"
+#include "util/tls.h"
 
 bool
 net_init(void) {
@@ -46,8 +49,16 @@ wrap(sc_raw_socket sock) {
         return SC_SOCKET_NONE;
     }
 
+    if (pthread_mutex_init(&socket->tls_lock, NULL) != 0) {
+        free(socket);
+        sc_raw_socket_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
     socket->socket = sock;
     socket->closed = (atomic_flag) ATOMIC_FLAG_INIT;
+    socket->interrupted = false;
+    atomic_init(&socket->tls, NULL);
 
     return socket;
 #else
@@ -174,18 +185,39 @@ net_accept(sc_socket server_socket) {
 
 ssize_t
 net_recv(sc_socket socket, void *buf, size_t len) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    struct sc_tls_conn *tls =
+        atomic_load_explicit(&socket->tls, memory_order_acquire);
+    if (tls) {
+        return sc_tls_recv(tls, buf, len);
+    }
+#endif
     sc_raw_socket raw_sock = unwrap(socket);
     return recv(raw_sock, buf, len, 0);
 }
 
 ssize_t
 net_recv_all(sc_socket socket, void *buf, size_t len) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    struct sc_tls_conn *tls =
+        atomic_load_explicit(&socket->tls, memory_order_acquire);
+    if (tls) {
+        return sc_tls_recv_all(tls, buf, len);
+    }
+#endif
     sc_raw_socket raw_sock = unwrap(socket);
     return recv(raw_sock, buf, len, MSG_WAITALL);
 }
 
 ssize_t
 net_send(sc_socket socket, const void *buf, size_t len) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    struct sc_tls_conn *tls =
+        atomic_load_explicit(&socket->tls, memory_order_acquire);
+    if (tls) {
+        return sc_tls_send(tls, buf, len);
+    }
+#endif
     sc_raw_socket raw_sock = unwrap(socket);
     return send(raw_sock, buf, len, 0);
 }
@@ -195,14 +227,14 @@ net_send_all(sc_socket socket, const void *buf, size_t len) {
     size_t copied = 0;
     while (len > 0) {
         ssize_t w = net_send(socket, buf, len);
-        if (w == -1) {
+        if (w <= 0) {
             return copied ? (ssize_t) copied : -1;
         }
-        len -= w;
-        buf = (char *) buf + w;
-        copied += w;
+        len -= (size_t) w;
+        buf = (const char *) buf + w;
+        copied += (size_t) w;
     }
-    return copied;
+    return (ssize_t) copied;
 }
 
 bool
@@ -212,6 +244,16 @@ net_interrupt(sc_socket socket) {
     sc_raw_socket raw_sock = unwrap(socket);
 
 #ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    pthread_mutex_lock(&socket->tls_lock);
+    socket->interrupted = true;
+    struct sc_tls_conn *tls =
+        atomic_load_explicit(&socket->tls, memory_order_relaxed);
+    if (tls) {
+        sc_tls_interrupt(tls);
+        pthread_mutex_unlock(&socket->tls_lock);
+        return !shutdown(raw_sock, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&socket->tls_lock);
     if (!atomic_flag_test_and_set(&socket->closed)) {
         return sc_raw_socket_close(raw_sock);
     }
@@ -226,10 +268,17 @@ net_close(sc_socket socket) {
     sc_raw_socket raw_sock = unwrap(socket);
 
 #ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    pthread_mutex_lock(&socket->tls_lock);
+    struct sc_tls_conn *tls = atomic_exchange(&socket->tls, NULL);
+    pthread_mutex_unlock(&socket->tls_lock);
+    if (tls) {
+        sc_tls_destroy(tls);
+    }
     bool ret = true;
     if (!atomic_flag_test_and_set(&socket->closed)) {
         ret = sc_raw_socket_close(raw_sock);
     }
+    pthread_mutex_destroy(&socket->tls_lock);
     free(socket);
     return ret;
 #else
@@ -263,4 +312,67 @@ net_parse_ipv4(const char *s, uint32_t *ipv4) {
 
     *ipv4 = ntohl(addr.s_addr);
     return true;
+}
+
+bool
+net_resolve_ipv4(const char *host, uint32_t *ipv4) {
+    struct in_addr addr;
+    if (inet_pton(AF_INET, host, &addr) == 1) {
+        *ipv4 = ntohl(addr.s_addr);
+        return true;
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    int err = getaddrinfo(host, NULL, &hints, &res);
+    if (err != 0 || !res) {
+        LOGE("Could not resolve host '%s': %s", host, gai_strerror(err));
+        return false;
+    }
+
+    struct sockaddr_in *sin = (struct sockaddr_in *) res->ai_addr;
+    *ipv4 = ntohl(sin->sin_addr.s_addr);
+    freeaddrinfo(res);
+    return true;
+}
+
+bool
+net_upgrade_tls(sc_socket socket, struct sc_tls_ctx *ctx, int timeout_ms) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    assert(socket != SC_SOCKET_NONE);
+    assert(atomic_load(&socket->tls) == NULL);
+
+    struct sc_tls_conn *tls = sc_tls_conn_create(socket->socket, ctx);
+    if (!tls) {
+        return false;
+    }
+
+    pthread_mutex_lock(&socket->tls_lock);
+    if (socket->interrupted) {
+        pthread_mutex_unlock(&socket->tls_lock);
+        sc_tls_destroy(tls);
+        return false;
+    }
+    atomic_store_explicit(&socket->tls, tls, memory_order_release);
+    pthread_mutex_unlock(&socket->tls_lock);
+
+    if (!sc_tls_conn_handshake(tls, ctx, timeout_ms)) {
+        pthread_mutex_lock(&socket->tls_lock);
+        atomic_store_explicit(&socket->tls, NULL, memory_order_release);
+        pthread_mutex_unlock(&socket->tls_lock);
+        sc_tls_destroy(tls);
+        return false;
+    }
+
+    return true;
+#else
+    (void) socket;
+    (void) ctx;
+    (void) timeout_ms;
+    return false;
+#endif
 }

@@ -11,19 +11,26 @@ import java.nio.charset.StandardCharsets;
 
 public class ControlMessageReader {
 
-    private static final int MESSAGE_MAX_SIZE = 1 << 18; // 256k
-
-    public static final int CLIPBOARD_TEXT_MAX_LENGTH = MESSAGE_MAX_SIZE - 14; // type: 1 byte; sequence: 8 bytes; paste flag: 1 byte; length: 4 bytes
-    public static final int INJECT_TEXT_MAX_LENGTH = 300;
+    public static final int CLIPBOARD_TEXT_MAX_LENGTH = ControlPolicy.CLIPBOARD_TEXT_MAX_BYTES;
+    public static final int INJECT_TEXT_MAX_LENGTH = ControlPolicy.INJECT_TEXT_MAX_BYTES;
 
     private final DataInputStream dis;
+    private final ControlPolicy policy;
 
     public ControlMessageReader(InputStream rawInputStream) {
-        dis = new DataInputStream(new BufferedInputStream(rawInputStream));
+        this(rawInputStream, null);
+    }
+
+    public ControlMessageReader(InputStream rawInputStream, ControlPolicy policy) {
+        this.dis = new DataInputStream(new BufferedInputStream(rawInputStream));
+        this.policy = policy;
     }
 
     public ControlMessage read() throws IOException {
         int type = dis.readUnsignedByte();
+        if (policy != null && !policy.isAllowed(type)) {
+            throw new ControlProtocolException("Control message type not allowed: " + type);
+        }
         switch (type) {
             case ControlMessage.TYPE_INJECT_KEYCODE:
                 return parseInjectKeycode();
@@ -77,34 +84,33 @@ public class ControlMessageReader {
         return ControlMessage.createInjectKeycode(action, keycode, repeat, metaState);
     }
 
-    private int parseBufferLength(int sizeBytes) throws IOException {
+    private int parseBufferLength(int sizeBytes, int maxLength) throws IOException {
         assert sizeBytes > 0 && sizeBytes <= 4;
         int value = 0;
         for (int i = 0; i < sizeBytes; ++i) {
             value = (value << 8) | dis.readUnsignedByte();
         }
+        if (value < 0 || value > maxLength) {
+            throw new ControlProtocolException("Invalid buffer length: " + value + " (max " + maxLength + ")");
+        }
         return value;
     }
 
-    private String parseString(int sizeBytes) throws IOException {
+    private String parseString(int sizeBytes, int maxLength) throws IOException {
         assert sizeBytes > 0 && sizeBytes <= 4;
-        byte[] data = parseByteArray(sizeBytes);
+        byte[] data = parseByteArray(sizeBytes, maxLength);
         return new String(data, StandardCharsets.UTF_8);
     }
 
-    private String parseString() throws IOException {
-        return parseString(4);
-    }
-
-    private byte[] parseByteArray(int sizeBytes) throws IOException {
-        int len = parseBufferLength(sizeBytes);
+    private byte[] parseByteArray(int sizeBytes, int maxLength) throws IOException {
+        int len = parseBufferLength(sizeBytes, maxLength);
         byte[] data = new byte[len];
         dis.readFully(data);
         return data;
     }
 
     private ControlMessage parseInjectText() throws IOException {
-        String text = parseString();
+        String text = parseString(4, ControlPolicy.INJECT_TEXT_MAX_BYTES);
         return ControlMessage.createInjectText(text);
     }
 
@@ -140,7 +146,7 @@ public class ControlMessageReader {
     private ControlMessage parseSetClipboard() throws IOException {
         long sequence = dis.readLong();
         boolean paste = dis.readByte() != 0;
-        String text = parseString();
+        String text = parseString(4, ControlPolicy.CLIPBOARD_TEXT_MAX_BYTES);
         return ControlMessage.createSetClipboard(sequence, text, paste);
     }
 
@@ -153,14 +159,14 @@ public class ControlMessageReader {
         int id = dis.readUnsignedShort();
         int vendorId = dis.readUnsignedShort();
         int productId = dis.readUnsignedShort();
-        String name = parseString(1);
-        byte[] data = parseByteArray(2);
+        String name = parseString(1, ControlPolicy.UHID_NAME_MAX_BYTES);
+        byte[] data = parseByteArray(2, ControlPolicy.UHID_REPORT_DESC_MAX_BYTES);
         return ControlMessage.createUhidCreate(id, vendorId, productId, name, data);
     }
 
     private ControlMessage parseUhidInput() throws IOException {
         int id = dis.readUnsignedShort();
-        byte[] data = parseByteArray(2);
+        byte[] data = parseByteArray(2, ControlPolicy.UHID_INPUT_MAX_BYTES);
         return ControlMessage.createUhidInput(id, data);
     }
 
@@ -170,7 +176,10 @@ public class ControlMessageReader {
     }
 
     private ControlMessage parseStartApp() throws IOException {
-        String name = parseString(1);
+        String name = parseString(1, ControlPolicy.START_APP_MAX_BYTES);
+        if (!ControlPolicy.isValidAppName(name)) {
+            throw new ControlProtocolException("Invalid app name");
+        }
         return ControlMessage.createStartApp(name);
     }
 
@@ -182,11 +191,17 @@ public class ControlMessageReader {
     private ControlMessage parseResizeDisplay() throws IOException {
         int width = dis.readUnsignedShort();
         int height = dis.readUnsignedShort();
+        if (!ControlPolicy.isValidDisplaySize(width, height)) {
+            throw new ControlProtocolException("Invalid display size: " + width + "x" + height);
+        }
         return ControlMessage.createResizeDisplay(width, height);
     }
 
     private ControlMessage parseScanFile() throws IOException {
-        String path = parseString();
+        String path = parseString(4, ControlPolicy.SCAN_FILE_PATH_MAX_BYTES);
+        if (path.isEmpty() || path.indexOf('\0') != -1 || !path.startsWith("/")) {
+            throw new ControlProtocolException("Invalid scan file path");
+        }
         return ControlMessage.createScanFile(path);
     }
 

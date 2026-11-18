@@ -149,6 +149,62 @@ static void test_parse_shortcut_mods(void) {
     assert(!ok);
 }
 
+static void test_tls_options(void) {
+    // 1. Bare --tls (uses ~/.config/scrcpy-tls/config defaults)
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls"};
+        assert(scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+        assert(args.opts.tls);
+        assert(args.opts.tls_dst == NULL);
+    }
+
+    // 2. Explicit --tls=host:port with --tls-pin/--tls-cert/--tls-key
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {
+            "scrcpy",
+            "--tls=192.168.1.50:27183",
+            "--tls-pin", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--tls-cert", "/tmp/c.crt",
+            "--tls-key", "/tmp/c.key",
+        };
+        assert(scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+        assert(args.opts.tls);
+        assert(!strcmp(args.opts.tls_dst, "192.168.1.50:27183"));
+        assert(!strcmp(args.opts.tls_cert, "/tmp/c.crt"));
+        assert(!strcmp(args.opts.tls_key, "/tmp/c.key"));
+    }
+
+    // 3. --tls-pin without --tls must fail
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls-pin", "abcd"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
+
+    // 4. --tls combined with --tcpip (even without =addr) must fail
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls", "--tcpip"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
+
+    // 5. --tls combined with -s/--serial must fail
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls", "-s", "33161JEGR13964"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
+
+    // 6. --tls combined with --list-encoders must fail
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls", "--list-encoders"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -158,5 +214,6 @@ int main(int argc, char *argv[]) {
     test_options();
     test_options2();
     test_parse_shortcut_mods();
+    test_tls_options();
     return 0;
 }

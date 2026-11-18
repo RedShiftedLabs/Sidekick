@@ -10,6 +10,8 @@
 #include "util/log.h"
 
 #define SC_PACKET_HEADER_SIZE 12
+#define SC_MAX_PACKET_SIZE (16 * 1024 * 1024)
+#define SC_MAX_VIDEO_DIMENSION 16384
 
 #define SC_PACKET_FLAG_CONFIG    (UINT64_C(1) << 62)
 #define SC_PACKET_FLAG_KEY_FRAME (UINT64_C(1) << 61)
@@ -138,8 +140,8 @@ sc_demuxer_recv_packet(struct sc_demuxer *demuxer, const uint8_t *header,
     assert(!sc_demuxer_is_session(header));
     uint64_t pts_flags = sc_read64be(header);
     uint32_t len = sc_read32be(&header[8]);
-    if (!len) {
-        LOGE("Invalid packet length: 0");
+    if (!len || len > SC_MAX_PACKET_SIZE) {
+        LOGE("Invalid packet length: %" PRIu32, len);
         return false;
     }
 
@@ -248,7 +250,9 @@ run_demuxer(void *data) {
         session = &session_data;
         sc_demuxer_parse_session(header, session);
 
-        if (!session_data.video.width || !session_data.video.height) {
+        if (!session_data.video.width || !session_data.video.height
+                || session_data.video.width > SC_MAX_VIDEO_DIMENSION
+                || session_data.video.height > SC_MAX_VIDEO_DIMENSION) {
             LOGE("Invalid session video size: %" PRIu32 "x%" PRIu32,
                  session_data.video.width, session_data.video.height);
             goto finally_free_params;
@@ -300,7 +304,19 @@ run_demuxer(void *data) {
         }
 
         if (sc_demuxer_is_session(header)) {
+            if (codec_type != AVMEDIA_TYPE_VIDEO) {
+                LOGE("Unexpected session header on non-video stream '%s'",
+                     demuxer->name);
+                break;
+            }
             sc_demuxer_parse_session(header, &session_data);
+            if (!session_data.video.width || !session_data.video.height
+                    || session_data.video.width > SC_MAX_VIDEO_DIMENSION
+                    || session_data.video.height > SC_MAX_VIDEO_DIMENSION) {
+                LOGE("Invalid session video size: %" PRIu32 "x%" PRIu32,
+                     session_data.video.width, session_data.video.height);
+                break;
+            }
             enum sc_sink_result result =
                 sc_packet_source_sinks_push_session(&demuxer->packet_source,
                                                     &session_data);

@@ -70,6 +70,8 @@ src = [
     'src/util/thread.c',
     'src/util/tick.c',
     'src/util/timeout.c',
+    'src/util/tls.c',
+    'src/util/tls_auth_macos.m',
 ]
 
 feature_test_macros = [
@@ -87,6 +89,7 @@ src += [
 conf = configuration_data()
 
 add_project_arguments(feature_test_macros, language: 'c')
+add_project_arguments(['-fobjc-arc', '-fno-objc-msgsend-selector-stubs'], language: 'objc')
 
 videotoolbox_support = get_option('videotoolbox')
 if videotoolbox_support
@@ -115,6 +118,8 @@ dependencies = [
     dependency('libavutil', version: '>= 58.2', static: static),
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
+    dependency('openssl', static: static),
+    dependency('appleframeworks', modules: ['Foundation', 'LocalAuthentication', 'Security']),
     cc.find_library('objc'),
 ]
 
@@ -212,6 +217,24 @@ if get_option('buildtype') == 'debug'
             'src/util/str.c',
             'src/util/strbuf.c',
             'src/util/term.c',
+            'src/util/tls.c',
+        ]],
+        ['test_tls', [
+            'tests/test_tls.c',
+            'src/util/log.c',
+            'src/util/net.c',
+            'src/util/tls.c',
+        ]],
+        ['test_demuxer', [
+            'tests/test_demuxer.c',
+            'src/demuxer.c',
+            'src/packet_merger.c',
+            'src/trait/packet_source.c',
+            'src/util/log.c',
+            'src/util/net.c',
+            'src/util/thread.c',
+            'src/util/tick.c',
+            'src/util/tls.c',
         ]],
         ['test_control_msg_serialize', [
             'tests/test_control_msg_serialize.c',

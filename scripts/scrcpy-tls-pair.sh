@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# One-time USB pairing & persistent mTLS 1.3 daemon manager for scrcpy (macOS -> Android).
+#
+# Usage:
+#   scripts/scrcpy-tls-pair.sh pair   [-s SERIAL] [--port 27183] [--turn-screen-off]
+#   scripts/scrcpy-tls-pair.sh start  [-s SERIAL] [--port 27183] [--turn-screen-off]
+#   scripts/scrcpy-tls-pair.sh stop   [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh arm    [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh disarm [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh revoke <fingerprint-prefix|all> [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh status [-s SERIAL]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+SERVER_BIN="${SCRCPY_SERVER_PATH:-$REPO_ROOT/build/server/scrcpy-server}"
+SERVER_VERSION="5.0.1"
+
+REMOTE_DIR="/data/local/tmp/scrcpy-tls"
+LOCAL_DIR="$HOME/.config/scrcpy-tls"
+KEYCHAIN_SERVICE="scrcpy-tls-client-key"
+KEYCHAIN_ACCOUNT="default"
+
+CMD="pair"
+if [[ $# -gt 0 && "$1" != -* ]]; then
+    CMD="$1"
+    shift
+fi
+
+REVOKE_TARGET=""
+if [[ "$CMD" == "revoke" ]]; then
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: $0 revoke <fingerprint-prefix|all> [-s SERIAL]" >&2
+        exit 1
+    fi
+    REVOKE_TARGET="$1"
+    shift
+fi
+
+SERIAL=""
+PORT="27183"
+CONTROL_GROUPS="core,clipboard,uhid,app"
+TURN_SCREEN_OFF="false"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -s|--serial)
+            SERIAL="$2"
+            shift 2
+            ;;
+        --port)
+            PORT="$2"
+            shift 2
+            ;;
+        --control-groups)
+            CONTROL_GROUPS="$2"
+            shift 2
+            ;;
+        --turn-screen-off)
+            TURN_SCREEN_OFF="true"
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,12p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+adb_cmd() {
+    if [[ -n "$SERIAL" ]]; then
+        adb -s "$SERIAL" "$@"
+    else
+        # Restrict pairing/admin to USB-connected device only
+        adb -d "$@"
+    fi
+}
+
+require_usb_device() {
+    if [[ -n "$SERIAL" && "$SERIAL" == *:* ]]; then
+        echo "ERROR: Pairing/admin must be performed over USB only (got TCP serial: $SERIAL)" >&2
+        exit 1
+    fi
+    local state
+    state="$(adb_cmd get-state 2>/dev/null || true)"
+    if [[ "$state" != "device" ]]; then
+        echo "ERROR: No authorized USB Android device found. Plug in via USB and unlock USB debugging." >&2
+        exit 1
+    fi
+}
+
+get_phone_wifi_ip() {
+    local ip
+    ip="$(adb_cmd shell "ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n1" | tr -d '\r\n')"
+    if [[ -z "$ip" ]]; then
+        ip="$(adb_cmd shell "ip route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -n1" | tr -d '\r\n')"
+    fi
+    echo "$ip"
+}
+
+spki_sha256() {
+    local cert="$1"
+    openssl x509 -in "$cert" -pubkey -noout \
+        | openssl pkey -pubin -outform DER \
+        | openssl dgst -sha256 -binary \
+        | xxd -p -c 64
+}
+
+stop_daemon() {
+    adb_cmd shell "if [ -f '$REMOTE_DIR/daemon.pid' ]; then
+        PID=\$(cat '$REMOTE_DIR/daemon.pid');
+        kill \$PID 2>/dev/null || true;
+        sleep 0.5;
+        kill -9 \$PID 2>/dev/null || true;
+        rm -f '$REMOTE_DIR/daemon.pid';
+    fi
+    pkill -f '[c]om.genymobile.scrcpy.Server.*tls_port=' 2>/dev/null || true"
+}
+
+start_daemon() {
+    stop_daemon
+    adb_cmd shell "cat > '$REMOTE_DIR/start-daemon.sh' << 'EOF'
+#!/system/bin/sh
+umask 077
+CLASSPATH=$REMOTE_DIR/scrcpy-server.jar \
+nohup app_process / com.genymobile.scrcpy.Server $SERVER_VERSION \
+  log_level=info \
+  cleanup=false \
+  power_on=true \
+  turn_screen_off=$TURN_SCREEN_OFF \
+  control_groups=$CONTROL_GROUPS \
+  tls_port=$PORT \
+  tls_keystore=$REMOTE_DIR/server.p12 \
+  tls_keystore_pass_file=$REMOTE_DIR/keystore.pass \
+  tls_clients=$REMOTE_DIR/clients.txt \
+  tls_armed_file=$REMOTE_DIR/armed \
+  </dev/null >$REMOTE_DIR/daemon.log 2>&1 &
+echo \$! > $REMOTE_DIR/daemon.pid
+EOF
+chmod 700 '$REMOTE_DIR/start-daemon.sh'
+sh '$REMOTE_DIR/start-daemon.sh'"
+
+    sleep 1
+    local pid
+    pid="$(adb_cmd shell "cat '$REMOTE_DIR/daemon.pid' 2>/dev/null" | tr -d '\r\n')"
+    if [[ -z "$pid" ]] || ! adb_cmd shell "kill -0 $pid 2>/dev/null"; then
+        echo "ERROR: Daemon failed to start. Log:" >&2
+        adb_cmd shell "cat '$REMOTE_DIR/daemon.log' 2>/dev/null" >&2
+        exit 1
+    fi
+    echo "Persistent TLS 1.3 daemon started (PID $pid) on port $PORT."
+}
+
+case "$CMD" in
+    pair)
+        require_usb_device
+        if [[ ! -f "$SERVER_BIN" ]]; then
+            echo "ERROR: Built scrcpy-server not found at $SERVER_BIN. Run ninja -C build first." >&2
+            exit 1
+        fi
+
+        TMPDIR_WORK="$(mktemp -d)"
+        trap 'rm -rf "$TMPDIR_WORK"' EXIT
+        chmod 700 "$TMPDIR_WORK"
+
+        mkdir -p "$LOCAL_DIR"
+        chmod 700 "$LOCAL_DIR"
+
+        # 1. Generate Mac client EC P-256 keypair (private key encrypted with random Keychain passphrase)
+        CLIENT_PASS="$(openssl rand -hex 32)"
+        openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/client-plain.key"
+        openssl req -new -x509 -key "$TMPDIR_WORK/client-plain.key" \
+            -out "$LOCAL_DIR/client.crt" -days 3650 \
+            -subj "/CN=scrcpy-client-$(hostname -s)"
+        openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 \
+            -in "$TMPDIR_WORK/client-plain.key" \
+            -out "$LOCAL_DIR/client.key" \
+            -passout "pass:$CLIENT_PASS"
+        chmod 600 "$LOCAL_DIR/client.key"
+        chmod 644 "$LOCAL_DIR/client.crt"
+
+        # Store client key passphrase in macOS Keychain (Touch ID gates session unlock in scrcpy).
+        # Trust the built scrcpy client binary (when present) to avoid a redundant Keychain ACL modal.
+        KEYCHAIN_TRUST_ARGS=(-T /usr/bin/security)
+        if [[ -x "$REPO_ROOT/build/app/scrcpy" ]]; then
+            KEYCHAIN_TRUST_ARGS+=(-T "$REPO_ROOT/build/app/scrcpy")
+        fi
+        security add-generic-password -U \
+            "${KEYCHAIN_TRUST_ARGS[@]}" \
+            -s "$KEYCHAIN_SERVICE" \
+            -a "$KEYCHAIN_ACCOUNT" \
+            -w "$CLIENT_PASS" >/dev/null
+        unset CLIENT_PASS
+
+        CLIENT_FP="$(spki_sha256 "$LOCAL_DIR/client.crt")"
+
+        # 2. Generate Phone daemon EC P-256 keypair + PKCS12 keystore
+        SERVER_PASS="$(openssl rand -hex 32)"
+        openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/server.key"
+        openssl req -new -x509 -key "$TMPDIR_WORK/server.key" \
+            -out "$TMPDIR_WORK/server.crt" -days 3650 \
+            -subj "/CN=scrcpy-phone-daemon"
+        # Use PKCS12 compatible with Android Conscrypt/BouncyCastle KeyStore
+        openssl pkcs12 -export \
+            -in "$TMPDIR_WORK/server.crt" \
+            -inkey "$TMPDIR_WORK/server.key" \
+            -name scrcpy-server \
+            -out "$TMPDIR_WORK/server.p12" \
+            -passout "pass:$SERVER_PASS" \
+            -certpbe AES-256-CBC -keypbe AES-256-CBC -macalg sha256
+
+        SERVER_FP="$(spki_sha256 "$TMPDIR_WORK/server.crt")"
+
+        printf '%s\n' "$SERVER_PASS" > "$TMPDIR_WORK/keystore.pass"
+        unset SERVER_PASS
+        printf '%s %s\n' "$CLIENT_FP" "$(hostname -s)" > "$TMPDIR_WORK/clients.txt"
+        printf '1\n' > "$TMPDIR_WORK/armed"
+
+        # 3. Push over USB into chmod 700/600 shell-owned directory on device
+        adb_cmd shell "mkdir -p '$REMOTE_DIR' && chmod 700 '$REMOTE_DIR'"
+        adb_cmd push "$SERVER_BIN" "$REMOTE_DIR/scrcpy-server.jar" >/dev/null
+        adb_cmd push "$TMPDIR_WORK/server.p12" "$REMOTE_DIR/server.p12" >/dev/null
+        adb_cmd push "$TMPDIR_WORK/keystore.pass" "$REMOTE_DIR/keystore.pass" >/dev/null
+        adb_cmd push "$TMPDIR_WORK/clients.txt" "$REMOTE_DIR/clients.txt" >/dev/null
+        adb_cmd push "$TMPDIR_WORK/armed" "$REMOTE_DIR/armed" >/dev/null
+        adb_cmd shell "chmod 600 '$REMOTE_DIR/server.p12' '$REMOTE_DIR/keystore.pass' '$REMOTE_DIR/clients.txt' '$REMOTE_DIR/armed' && chmod 644 '$REMOTE_DIR/scrcpy-server.jar'"
+
+        # 4. Write Mac client config
+        PHONE_IP="$(get_phone_wifi_ip)"
+        cat > "$LOCAL_DIR/config" << EOF
+# scrcpy pinned mTLS 1.3 client configuration (paired over USB)
+host=${PHONE_IP}
+port=${PORT}
+pin=${SERVER_FP}
+cert=${LOCAL_DIR}/client.crt
+key=${LOCAL_DIR}/client.key
+keychain_service=${KEYCHAIN_SERVICE}
+keychain_account=${KEYCHAIN_ACCOUNT}
+EOF
+        chmod 600 "$LOCAL_DIR/config"
+
+        # 5. Start persistent daemon
+        start_daemon
+
+        echo ""
+        echo "=== USB Pairing Complete ==="
+        echo "Phone Wi-Fi IP     : ${PHONE_IP:-<not detected - pass --tls=IP:$PORT>}"
+        echo "TLS Port           : $PORT"
+        echo "Server SPKI SHA-256: $SERVER_FP"
+        echo "Client SPKI SHA-256: $CLIENT_FP"
+        echo "Control groups     : $CONTROL_GROUPS"
+        echo "Client config      : $LOCAL_DIR/config"
+        echo ""
+        echo "You can now unplug USB and mirror anytime with:"
+        echo "  ./run build --tls"
+        echo "Or with the phone's physical screen off:"
+        echo "  ./run build --tls --turn-screen-off"
+        ;;
+
+    start)
+        require_usb_device
+        if [[ -f "$SERVER_BIN" ]]; then
+            adb_cmd push "$SERVER_BIN" "$REMOTE_DIR/scrcpy-server.jar" >/dev/null
+            adb_cmd shell "chmod 644 '$REMOTE_DIR/scrcpy-server.jar'"
+        fi
+        start_daemon
+        ;;
+
+    stop)
+        require_usb_device
+        stop_daemon
+        echo "Daemon stopped."
+        ;;
+
+    arm)
+        require_usb_device
+        adb_cmd shell "printf '1\n' > '$REMOTE_DIR/armed' && chmod 600 '$REMOTE_DIR/armed'"
+        echo "Daemon ARMED (accepting paired mTLS clients)."
+        ;;
+
+    disarm)
+        require_usb_device
+        adb_cmd shell "printf '0\n' > '$REMOTE_DIR/armed' && chmod 600 '$REMOTE_DIR/armed'"
+        echo "Daemon DISARMED (kill switch engaged — rejecting all connections)."
+        ;;
+
+    revoke)
+        require_usb_device
+        if [[ "$REVOKE_TARGET" == "all" ]]; then
+            adb_cmd shell "printf '# all clients revoked\n' > '$REMOTE_DIR/clients.txt' && chmod 600 '$REMOTE_DIR/clients.txt'"
+            echo "Revoked ALL paired clients (takes effect immediately)."
+        else
+            CLEAN_PREFIX="$(printf '%s' "$REVOKE_TARGET" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            if [[ ! "$CLEAN_PREFIX" =~ ^[0-9a-f]{4,64}$ ]]; then
+                echo "ERROR: Revoke target must be 'all' or a 4..64 hex-character fingerprint prefix (got: $REVOKE_TARGET)" >&2
+                exit 1
+            fi
+            adb_cmd shell "grep -v -i '^${CLEAN_PREFIX}' '$REMOTE_DIR/clients.txt' > '$REMOTE_DIR/clients.txt.tmp' || true
+                mv '$REMOTE_DIR/clients.txt.tmp' '$REMOTE_DIR/clients.txt'
+                chmod 600 '$REMOTE_DIR/clients.txt'"
+            echo "Revoked client(s) matching '${CLEAN_PREFIX}' (takes effect immediately)."
+        fi
+        ;;
+
+    status)
+        require_usb_device
+        echo "Wi-Fi IP : $(get_phone_wifi_ip)"
+        adb_cmd shell "
+            PID=\$(cat '$REMOTE_DIR/daemon.pid' 2>/dev/null)
+            if [ -n \"\$PID\" ] && kill -0 \"\$PID\" 2>/dev/null; then
+                echo \"Daemon   : RUNNING (PID \$PID)\"
+            else
+                echo \"Daemon   : STOPPED\"
+            fi
+            echo \"Armed    : \$(cat '$REMOTE_DIR/armed' 2>/dev/null || echo missing)\"
+            echo \"Clients  :\"
+            cat '$REMOTE_DIR/clients.txt' 2>/dev/null || true
+            echo \"Recent log:\"
+            tail -n 15 '$REMOTE_DIR/daemon.log' 2>/dev/null || true
+        "
+        ;;
+
+    *)
+        echo "Unknown command: $CMD" >&2
+        exit 1
+        ;;
+esac

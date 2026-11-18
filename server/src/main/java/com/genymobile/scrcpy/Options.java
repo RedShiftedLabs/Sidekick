@@ -2,6 +2,7 @@ package com.genymobile.scrcpy;
 
 import com.genymobile.scrcpy.audio.AudioCodec;
 import com.genymobile.scrcpy.audio.AudioSource;
+import com.genymobile.scrcpy.control.ControlPolicy;
 import com.genymobile.scrcpy.device.Device;
 import com.genymobile.scrcpy.model.CodecOption;
 import com.genymobile.scrcpy.model.NewDisplay;
@@ -86,6 +87,16 @@ public class Options {
     private boolean sendFrameMeta = true; // send PTS so that the client may record properly
     private boolean sendDummyByte = true; // write a byte on start to detect connection issues
     private boolean sendStreamMeta = true; // write the stream metadata (codec and session)
+
+    // Persistent TLS 1.3 daemon mode options
+    private int tlsPort;
+    private String tlsBind;
+    private String tlsKeystore;
+    private String tlsKeystorePassFile;
+    private String tlsClients;
+    private String tlsArmedFile;
+    private int controlGroups = ControlPolicy.GROUP_ALL;
+    private boolean turnScreenOff;
 
     public Ln.Level getLogLevel() {
         return logLevel;
@@ -317,6 +328,38 @@ public class Options {
 
     public boolean getSendStreamMeta() {
         return sendStreamMeta;
+    }
+
+    public int getTlsPort() {
+        return tlsPort;
+    }
+
+    public String getTlsBind() {
+        return tlsBind;
+    }
+
+    public String getTlsKeystore() {
+        return tlsKeystore;
+    }
+
+    public String getTlsKeystorePassFile() {
+        return tlsKeystorePassFile;
+    }
+
+    public String getTlsClients() {
+        return tlsClients;
+    }
+
+    public String getTlsArmedFile() {
+        return tlsArmedFile;
+    }
+
+    public int getControlGroups() {
+        return controlGroups;
+    }
+
+    public boolean getTurnScreenOff() {
+        return turnScreenOff;
     }
 
     @SuppressWarnings("MethodLength")
@@ -567,6 +610,44 @@ public class Options {
                         options.sendDummyByte = false;
                         options.sendStreamMeta = false;
                     }
+                    break;
+                case "tls_port":
+                    int port = Integer.parseInt(value);
+                    if (port < 1 || port > 65535) {
+                        throw new IllegalArgumentException("Invalid tls_port: " + port);
+                    }
+                    options.tlsPort = port;
+                    break;
+                case "tls_bind":
+                    if (!value.isEmpty()) {
+                        options.tlsBind = value;
+                    }
+                    break;
+                case "tls_keystore":
+                    if (!value.isEmpty()) {
+                        options.tlsKeystore = value;
+                    }
+                    break;
+                case "tls_keystore_pass_file":
+                    if (!value.isEmpty()) {
+                        options.tlsKeystorePassFile = value;
+                    }
+                    break;
+                case "tls_clients":
+                    if (!value.isEmpty()) {
+                        options.tlsClients = value;
+                    }
+                    break;
+                case "tls_armed_file":
+                    if (!value.isEmpty()) {
+                        options.tlsArmedFile = value;
+                    }
+                    break;
+                case "control_groups":
+                    options.controlGroups = ControlPolicy.parseGroups(value);
+                    break;
+                case "turn_screen_off":
+                    options.turnScreenOff = Boolean.parseBoolean(value);
                     break;
                 default:
                     Ln.w("Unknown server option: " + key);

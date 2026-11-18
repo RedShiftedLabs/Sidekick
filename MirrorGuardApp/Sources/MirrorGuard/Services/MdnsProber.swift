@@ -25,33 +25,46 @@ private actor ProbeSession {
     }
 }
 
-/// Probes a device's reachability via mDNS or direct TCP connect.
+/// Probes a device's reachability via direct TCP connect or mDNS.
 enum MdnsProber {
 
     /// Returns `.reachable` if the device answers a TCP connect within 2 s.
     static func probe(device: Device) async -> Device.Reachability {
         guard !Task.isCancelled else { return .unknown }
 
-        // Resolve host: prefer mdns_name.local, fallback to config host.
-        let host: String
-        if let m = device.mdnsName {
-            host = m.hasSuffix(".local") ? m : "\(m).local"
-        } else if let h = device.host {
-            host = h
-        } else {
+        var candidateHosts: [String] = []
+        // Try direct IP host first if configured (crucial for Wi-Fi networks where multicast DNS is filtered)
+        if let h = device.host, !h.isEmpty {
+            candidateHosts.append(h)
+        }
+        if let m = device.mdnsName, !m.isEmpty {
+            candidateHosts.append(m.hasSuffix(".local") ? m : "\(m).local")
+        }
+
+        if candidateHosts.isEmpty {
             return .unknown
         }
 
-        let port = NWEndpoint.Port(integerLiteral: device.port)
+        for host in candidateHosts {
+            let result = await probeEndpoint(host: host, port: device.port, deviceId: device.id)
+            if result == .reachable {
+                return .reachable
+            }
+        }
+        return .unreachable
+    }
+
+    private static func probeEndpoint(host: String, port: UInt16, deviceId: Device.ID) async -> Device.Reachability {
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else { return .unknown }
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
-            port: port
+            port: endpointPort
         )
 
         return await withCheckedContinuation { continuation in
             let session = ProbeSession(continuation: continuation)
             let connection = NWConnection(to: endpoint, using: .tcp)
-            let queue = DispatchQueue(label: "com.mirrorguard.probe.\(device.id)")
+            let queue = DispatchQueue(label: "com.mirrorguard.probe.\(deviceId).\(host)")
 
             Task {
                 await session.setConnection(connection)

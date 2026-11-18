@@ -47,10 +47,10 @@ enum ScrcpyLauncher {
             executable = binaryOverride
         } else if FileManager.default.isExecutableFile(atPath: defaultBin) {
             executable = defaultBin
-            args.append("--tls-p2p")
+            args.append("--tls")
         } else {
             executable = root.appending(path: "run").path(percentEncoded: false)
-            args.append(contentsOf: ["build", "--tls-p2p"])
+            args.append(contentsOf: ["build", "--tls"])
         }
 
         // Apply low-latency tuning options

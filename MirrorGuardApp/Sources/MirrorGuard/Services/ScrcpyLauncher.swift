@@ -3,22 +3,28 @@ import os
 
 private let log = Logger(subsystem: "com.mirrorguard.mac", category: "connection")
 
-/// Launches the compiled scrcpy binary (or ./run build) for a device.
+/// Launches the compiled scrcpy binary for a device.
 enum ScrcpyLauncher {
 
     /// Returns the workspace root (parent of MirrorGuardApp/).
     static var workspaceRoot: URL {
-        // Bundle is at MirrorGuardApp/.build/…/MirrorGuard
-        // We navigate up to the workspace root.
-        var url = Bundle.main.bundleURL
-        // Walk up until we find the "run" script or hit root.
+        // First check bundle URL after resolving symlinks
+        var url = Bundle.main.bundleURL.resolvingSymlinksInPath()
         for _ in 0..<10 {
-            if FileManager.default.fileExists(atPath: url.appending(path: "run").path()) {
+            let candidateBin = url.appending(path: "build/app/scrcpy")
+            let candidateRun = url.appending(path: "run")
+            if FileManager.default.fileExists(atPath: candidateBin.path(percentEncoded: false)) ||
+               FileManager.default.fileExists(atPath: candidateRun.path(percentEncoded: false)) {
                 return url
             }
             url = url.deletingLastPathComponent()
         }
-        // Fallback: current working directory.
+
+        // Well-known repository locations
+        let fallback = "/Users/redshifted/Downloads/scrcpy-master 3"
+        if FileManager.default.fileExists(atPath: "\(fallback)/build/app/scrcpy") {
+            return URL(fileURLWithPath: fallback)
+        }
         return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     }
 
@@ -32,16 +38,18 @@ enum ScrcpyLauncher {
         let extraArgs = UserDefaults.standard.string(forKey: "extra_scrcpy_args") ?? ""
         let binaryOverride = UserDefaults.standard.string(forKey: "scrcpy_binary_override") ?? ""
 
-        var args: [String]
+        var args: [String] = []
         let executable: String
 
+        let defaultBin = root.appending(path: "build/app/scrcpy").path(percentEncoded: false)
         if !binaryOverride.isEmpty {
             executable = binaryOverride
-            args = []
+        } else if FileManager.default.isExecutableFile(atPath: defaultBin) {
+            executable = defaultBin
+            args.append("--tls-p2p")
         } else {
-            // Use ./run build --tls-p2p [--turn-screen-off]
-            executable = root.appending(path: "run").path()
-            args = ["build", "--tls-p2p"]
+            executable = root.appending(path: "run").path(percentEncoded: false)
+            args.append(contentsOf: ["build", "--tls-p2p"])
         }
 
         if turnScreenOff {
@@ -51,18 +59,18 @@ enum ScrcpyLauncher {
             args.append(contentsOf: extraArgs.components(separatedBy: " ").filter { !$0.isEmpty })
         }
 
-        log.info("Launching: \(executable) \(args.joined(separator: " "), privacy: .public)")
+        log.info("Launching scrcpy: \(executable, privacy: .public) \(args.joined(separator: " "), privacy: .public)")
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
         process.currentDirectoryURL = root
 
-        // Inherit environment so ADB, PATH etc. are available.
         var env = ProcessInfo.processInfo.environment
-        // Point SCRCPY_SERVER_PATH at the build output.
-        env["SCRCPY_SERVER_PATH"] = root.appending(path: "build/server/scrcpy-server").path()
-        env["SCRCPY_ICON_DIR"] = root.appending(path: "app/data").path()
+        env["SCRCPY_SERVER_PATH"] = root.appending(path: "build/server/scrcpy-server").path(percentEncoded: false)
+        env["SCRCPY_ICON_DIR"] = root.appending(path: "app/data").path(percentEncoded: false)
+        let home = env["HOME"] ?? NSHomeDirectory()
+        env["PATH"] = (env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin") + ":/opt/homebrew/bin:\(home)/Library/Android/sdk/platform-tools"
         process.environment = env
 
         let stdoutPipe = Pipe()
@@ -74,11 +82,7 @@ enum ScrcpyLauncher {
             try process.run()
             session.start(process: process, outputPipe: stdoutPipe, errorPipe: stderrPipe)
         } catch {
-            log.error("Failed to launch scrcpy: \(error)")
-            // Inject error as a log line.
-            Task { @MainActor in
-                session.start(process: process, outputPipe: stdoutPipe, errorPipe: stderrPipe)
-            }
+            log.error("Failed to launch scrcpy: \(error, privacy: .public)")
         }
 
         return session

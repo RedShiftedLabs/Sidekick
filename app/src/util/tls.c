@@ -188,6 +188,9 @@ sc_tls_config_load(const char *path, struct sc_tls_config *out) {
         } else if (!strcmp(key, "keychain_account")) {
             free(out->keychain_account);
             out->keychain_account = strdup(val);
+        } else if (!strcmp(key, "ble_key")) {
+            free(out->ble_key_path);
+            out->ble_key_path = expand_tilde(val);
         }
     }
 
@@ -204,6 +207,7 @@ sc_tls_config_destroy(struct sc_tls_config *cfg) {
     free(cfg->key_path);
     free(cfg->keychain_service);
     free(cfg->keychain_account);
+    free(cfg->ble_key_path);
     memset(cfg, 0, sizeof(*cfg));
 }
 

@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,8 +45,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailDefaults
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
@@ -52,8 +57,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,15 +71,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.genymobile.scrcpy.companion.R
 import com.genymobile.scrcpy.companion.data.AdminConfig
@@ -104,78 +121,115 @@ fun CompanionApp(
     onKillSession: () -> Unit,
     onRevokeClient: (PairedClient) -> Unit,
     onSaveLinkConfig: (Int, String) -> Unit,
+    onSetP2pEnabled: (Boolean) -> Unit = {},
+    onStopP2pGroup: () -> Unit = {},
+    onRequestP2pPermissions: () -> Unit = {},
 ) {
     var selectedDest by rememberSaveable { mutableStateOf(Destination.STATUS) }
     var auditFilter by rememberSaveable { mutableStateOf(AuditFilter.ALL) }
-    var clientToRevoke by remember { mutableStateOf<PairedClient?>(null) }
+    var clientFingerprintToRevoke by rememberSaveable { mutableStateOf<String?>(null) }
+    val clientToRevoke = remember(clientFingerprintToRevoke, snapshot.clients) {
+        clientFingerprintToRevoke?.let { fp -> snapshot.clients.firstOrNull { it.fingerprint == fp } }
+    }
     var showLinkDialog by rememberSaveable { mutableStateOf(false) }
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val appTitle = stringResource(R.string.app_name)
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val compactHeight = maxHeight < 480.dp
+        val useRail = maxWidth >= 600.dp || compactHeight
+        val useTwoPane = maxWidth >= 840.dp
 
         Row(modifier = Modifier.fillMaxSize()) {
             if (useRail) {
-                NavigationRail {
-                    Spacer(Modifier.height(12.dp))
-                    Destination.entries.forEach { dest ->
-                        NavigationRailItem(
-                            selected = selectedDest == dest,
-                            onClick = { selectedDest = dest },
-                            icon = {
-                                Icon(
-                                    painter = painterResource(dest.iconRes),
-                                    contentDescription = null,
-                                )
-                            },
-                            label = { Text(dest.label) },
-                        )
+                NavigationRail(
+                    windowInsets = NavigationRailDefaults.windowInsets.union(
+                        WindowInsets.displayCutout.only(WindowInsetsSides.Start),
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (!compactHeight) {
+                            Spacer(Modifier.height(12.dp))
+                        }
+                        Destination.entries.forEach { dest ->
+                            NavigationRailItem(
+                                selected = selectedDest == dest,
+                                onClick = { selectedDest = dest },
+                                icon = {
+                                    Icon(
+                                        painter = painterResource(dest.iconRes),
+                                        contentDescription = null,
+                                    )
+                                },
+                                label = { Text(dest.label) },
+                            )
+                        }
                     }
                 }
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
 
             Scaffold(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .nestedScroll(scrollBehavior.nestedScrollConnection),
                 contentWindowInsets = if (useRail) {
-                    ScaffoldDefaults.contentWindowInsets.only(
-                        WindowInsetsSides.Vertical + WindowInsetsSides.End,
-                    )
+                    ScaffoldDefaults.contentWindowInsets
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Vertical + WindowInsetsSides.End)
                 } else {
                     ScaffoldDefaults.contentWindowInsets
                 },
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 topBar = {
                     TopAppBar(
+                        scrollBehavior = scrollBehavior,
                         windowInsets = if (useRail) {
-                            TopAppBarDefaults.windowInsets.only(
-                                WindowInsetsSides.Top + WindowInsetsSides.End,
-                            )
+                            TopAppBarDefaults.windowInsets
+                                .union(WindowInsets.displayCutout)
+                                .only(WindowInsetsSides.Top + WindowInsetsSides.End)
                         } else {
                             TopAppBarDefaults.windowInsets
                         },
                         title = {
                             Text(
                                 text = when (selectedDest) {
-                                    Destination.STATUS -> "Scrcpy Shield"
+                                    Destination.STATUS -> appTitle
                                     Destination.CLIENTS -> "Paired Clients"
                                     Destination.AUDIT -> "Audit Log"
                                 },
                             )
                         },
                         actions = {
-                            IconButton(onClick = { showLinkDialog = true }) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_key),
-                                    contentDescription = "Link local daemon",
-                                )
-                            }
-                            IconButton(
-                                onClick = onRefresh,
-                                enabled = !snapshot.refreshing && !actionBusy,
+                            TooltipBox(
+                                positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                                tooltip = { PlainTooltip { Text("Link local daemon") } },
+                                state = rememberTooltipState(),
                             ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_refresh),
-                                    contentDescription = "Refresh status",
-                                )
+                                IconButton(onClick = { showLinkDialog = true }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_key),
+                                        contentDescription = "Link local daemon",
+                                    )
+                                }
+                            }
+                            TooltipBox(
+                                positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                                tooltip = { PlainTooltip { Text("Refresh status") } },
+                                state = rememberTooltipState(),
+                            ) {
+                                IconButton(
+                                    onClick = onRefresh,
+                                    enabled = !snapshot.refreshing && !actionBusy,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_refresh),
+                                        contentDescription = "Refresh status",
+                                    )
+                                }
                             }
                         },
                     )
@@ -206,29 +260,40 @@ fun CompanionApp(
                         .padding(innerPadding),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    if (snapshot.refreshing || actionBusy || snapshot.connectionState == ConnectionState.CONNECTING) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    // Fixed 4dp progress slot prevents vertical layout jumps during refresh/actions
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                    ) {
+                        if (snapshot.refreshing || actionBusy || snapshot.connectionState == ConnectionState.CONNECTING) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxSize())
+                        }
                     }
 
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .widthIn(max = 720.dp)
+                            .widthIn(max = if (useTwoPane && selectedDest == Destination.STATUS) 1040.dp else 720.dp)
                             .fillMaxWidth(),
                     ) {
                         when (selectedDest) {
                             Destination.STATUS -> StatusDestination(
                                 snapshot = snapshot,
                                 actionBusy = actionBusy,
+                                useTwoPane = useTwoPane,
                                 onSetArmed = onSetArmed,
                                 onKillSession = onKillSession,
                                 onRefresh = onRefresh,
                                 onOpenLinkDialog = { showLinkDialog = true },
+                                onSetP2pEnabled = onSetP2pEnabled,
+                                onStopP2pGroup = onStopP2pGroup,
+                                onRequestP2pPermissions = onRequestP2pPermissions,
                             )
                             Destination.CLIENTS -> ClientsDestination(
                                 snapshot = snapshot,
                                 actionBusy = actionBusy,
-                                onRequestRevoke = { clientToRevoke = it },
+                                onRequestRevoke = { clientFingerprintToRevoke = it.fingerprint },
                             )
                             Destination.AUDIT -> AuditDestination(
                                 snapshot = snapshot,
@@ -244,7 +309,7 @@ fun CompanionApp(
 
     clientToRevoke?.let { target ->
         AlertDialog(
-            onDismissRequest = { clientToRevoke = null },
+            onDismissRequest = { clientFingerprintToRevoke = null },
             icon = {
                 Icon(
                     painter = painterResource(R.drawable.ic_warning),
@@ -261,7 +326,7 @@ fun CompanionApp(
             confirmButton = {
                 Button(
                     onClick = {
-                        clientToRevoke = null
+                        clientFingerprintToRevoke = null
                         onRevokeClient(target)
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -273,7 +338,7 @@ fun CompanionApp(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { clientToRevoke = null }) {
+                TextButton(onClick = { clientFingerprintToRevoke = null }) {
                     Text("Cancel")
                 }
             },
@@ -296,21 +361,19 @@ fun CompanionApp(
 private fun StatusDestination(
     snapshot: CompanionSnapshot,
     actionBusy: Boolean,
+    useTwoPane: Boolean,
     onSetArmed: (Boolean) -> Unit,
     onKillSession: () -> Unit,
     onRefresh: () -> Unit,
     onOpenLinkDialog: () -> Unit,
+    onSetP2pEnabled: (Boolean) -> Unit,
+    onStopP2pGroup: () -> Unit,
+    onRequestP2pPermissions: () -> Unit,
 ) {
     val status = snapshot.status
     val activeSession = status?.activeSession
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
-    ) {
+    val primaryBanner: @Composable () -> Unit = {
         // Primary control surface — single explicit container (zero nested containers inside)
         val containerColor = when {
             activeSession != null -> MaterialTheme.colorScheme.errorContainer
@@ -337,7 +400,7 @@ private fun StatusDestination(
         }
         val subtitle = when {
             snapshot.connectionState == ConnectionState.UNLINKED ->
-                "Run scripts/scrcpy-tls-pair.sh pair over USB or enter the local link token."
+                "Pair over USB from your Mac or enter the local link token."
             snapshot.connectionState == ConnectionState.OFFLINE ->
                 snapshot.lastError ?: "Start the persistent TLS daemon via USB."
             status == null -> "Checking local loopback control plane on 127.0.0.1:${snapshot.adminPort}."
@@ -373,6 +436,9 @@ private fun StatusDestination(
                         Text(
                             text = headline,
                             style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.semantics {
+                                liveRegion = LiveRegionMode.Polite
+                            },
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -432,8 +498,117 @@ private fun StatusDestination(
                 }
             }
         }
+    }
 
-        // Unframed daemon telemetry list (quiet surface, dividers instead of cards)
+    val p2pSection: @Composable () -> Unit = {
+        val p2p = snapshot.p2p
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Routerless P2P (Signed BLE)",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                    .semantics { heading() },
+            )
+            val p2pWarning = p2p.statusDetail?.takeIf {
+                it.isNotBlank() && !p2p.groupActive && p2p.paired && p2p.enabled && p2p.permissionsGranted
+            }
+            val p2pStateText = when {
+                !p2p.paired -> "Not paired — run USB pairing from your Mac"
+                !p2p.enabled -> "Disabled — LAN Wi-Fi only"
+                !p2p.permissionsGranted -> "Permissions needed for BLE standby and Wi-Fi Direct"
+                p2p.groupActive -> {
+                    val bandPrefix = when (p2p.band.toInt()) {
+                        5 -> "5 GHz "
+                        2 -> "2.4 GHz "
+                        else -> ""
+                    }
+                    "Direct ${bandPrefix}group active (${p2p.ownerIp}) • Ephemeral HKDF credentials"
+                }
+                status?.armed != true -> "Paused while daemon is disarmed"
+                p2p.advertising -> "Rotating BLE standby active (rotates every 10 min)"
+                p2pWarning != null -> "BLE standby unavailable"
+                else -> "BLE standby idle"
+            }
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                headlineContent = {
+                    Text(
+                        text = "BLE P2P standby",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                },
+                supportingContent = {
+                    Text(
+                        text = p2pStateText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                trailingContent = if (p2p.paired) {
+                    {
+                        Switch(
+                            checked = p2p.enabled,
+                            onCheckedChange = onSetP2pEnabled,
+                            enabled = !actionBusy,
+                            modifier = Modifier.semantics {
+                                contentDescription = "Enable routerless BLE Wi-Fi P2P standby"
+                            },
+                        )
+                    }
+                } else {
+                    null
+                },
+            )
+            if (p2pWarning != null) {
+                val warningText = if (p2p.advertising) "Last P2P wake error: $p2pWarning" else p2pWarning
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    leadingContent = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_warning),
+                            contentDescription = "P2P warning",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    },
+                    headlineContent = {
+                        Text(
+                            text = warningText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    },
+                )
+            }
+            if (p2p.paired && p2p.enabled && !p2p.permissionsGranted) {
+                FilledTonalButton(
+                    onClick = onRequestP2pPermissions,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                    Text("Grant Bluetooth & Nearby Wi-Fi permissions")
+                }
+            } else if (p2p.groupActive) {
+                FilledTonalButton(
+                    onClick = onStopP2pGroup,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                    Text("Stop temporary P2P group")
+                }
+            }
+        }
+    }
+
+    val telemetrySection: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = "Daemon posture",
@@ -475,6 +650,40 @@ private fun StatusDestination(
             )
         }
     }
+
+    if (useTwoPane) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                primaryBanner()
+                p2pSection()
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                telemetrySection()
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            primaryBanner()
+            p2pSection()
+            telemetrySection()
+        }
+    }
 }
 
 @Composable
@@ -485,14 +694,14 @@ private fun TelemetryRow(
 ) {
     ListItem(
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        headlineContent = {
+        overlineContent = {
             Text(
                 text = label,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         },
-        supportingContent = {
+        headlineContent = {
             Text(
                 text = value,
                 style = MaterialTheme.typography.bodyLarge.copy(
@@ -527,7 +736,7 @@ private fun ClientsDestination(
         EmptyStateBlock(
             iconRes = R.drawable.ic_devices,
             title = "No paired clients",
-            body = "All clients have been revoked. Plug in via USB and run scripts/scrcpy-tls-pair.sh pair to authorize a Mac.",
+            body = "All clients have been revoked. Plug in via USB and re-run pairing from your Mac to authorize a device.",
         )
         return
     }
@@ -604,6 +813,13 @@ private fun AuditDestination(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        val chipCheckIcon: @Composable () -> Unit = {
+            Icon(
+                painter = painterResource(R.drawable.ic_check_circle),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -614,16 +830,19 @@ private fun AuditDestination(
             FilterChip(
                 selected = filter == AuditFilter.ALL,
                 onClick = { onFilterChange(AuditFilter.ALL) },
+                leadingIcon = if (filter == AuditFilter.ALL) chipCheckIcon else null,
                 label = { Text("All (${snapshot.auditEntries.size})") },
             )
             FilterChip(
                 selected = filter == AuditFilter.SESSIONS,
                 onClick = { onFilterChange(AuditFilter.SESSIONS) },
+                leadingIcon = if (filter == AuditFilter.SESSIONS) chipCheckIcon else null,
                 label = { Text("Sessions (${snapshot.auditEntries.count { it.isSessionEvent }})") },
             )
             FilterChip(
                 selected = filter == AuditFilter.BLOCKED,
                 onClick = { onFilterChange(AuditFilter.BLOCKED) },
+                leadingIcon = if (filter == AuditFilter.BLOCKED) chipCheckIcon else null,
                 label = { Text("Blocked (${snapshot.auditEntries.count { it.isBlocked }})") },
             )
         }
@@ -787,12 +1006,15 @@ private fun EmptyStateBlock(
             text = title,
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(8.dp))
         Text(
             text = body,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 360.dp),
         )
     }
 }
@@ -805,7 +1027,10 @@ private fun LinkDaemonDialog(
 ) {
     var portText by rememberSaveable { mutableStateOf(initialPort.toString()) }
     var tokenText by rememberSaveable { mutableStateOf("") }
+    var tokenVisible by rememberSaveable { mutableStateOf(false) }
     var submitted by rememberSaveable { mutableStateOf(false) }
+    val portFocusRequester = remember { FocusRequester() }
+    val tokenFocusRequester = remember { FocusRequester() }
 
     val parsedPort = portText.trim().toIntOrNull()
     val portError = submitted && (parsedPort == null || parsedPort !in 1..65535)
@@ -814,8 +1039,12 @@ private fun LinkDaemonDialog(
     fun submit() {
         submitted = true
         val p = portText.trim().toIntOrNull()
-        if (p != null && p in 1..65535 && AdminProtocol.isValidToken(tokenText)) {
-            onConfirm(p, tokenText.trim())
+        val portOk = p != null && p in 1..65535
+        val tokenOk = AdminProtocol.isValidToken(tokenText)
+        when {
+            !portOk -> portFocusRequester.requestFocus()
+            !tokenOk -> tokenFocusRequester.requestFocus()
+            else -> onConfirm(p!!, tokenText.trim())
         }
     }
 
@@ -829,7 +1058,7 @@ private fun LinkDaemonDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Normally provisioned automatically by scripts/scrcpy-tls-pair.sh over USB. " +
+                    text = "Normally provisioned automatically during USB pairing from your Mac. " +
                         "You can also enter the loopback port and 64-hex companion token manually.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -847,7 +1076,9 @@ private fun LinkDaemonDialog(
                         keyboardType = KeyboardType.Number,
                         imeAction = ImeAction.Next,
                     ),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(portFocusRequester),
                 )
                 OutlinedTextField(
                     value = tokenText,
@@ -858,13 +1089,20 @@ private fun LinkDaemonDialog(
                     },
                     isError = tokenError,
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { tokenVisible = !tokenVisible }) {
+                            Text(if (tokenVisible) "Hide" else "Show")
+                        }
+                    },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Ascii,
                         imeAction = ImeAction.Done,
                     ),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(tokenFocusRequester),
                 )
             }
         },

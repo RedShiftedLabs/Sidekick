@@ -61,6 +61,8 @@ src = [
     'src/util/memory.c',
     'src/util/net.c',
     'src/util/net_intr.c',
+    'src/util/p2p_crypto.c',
+    'src/util/p2p_macos.m',
     'src/util/process.c',
     'src/util/process_intr.c',
     'src/util/rand.c',
@@ -120,7 +122,7 @@ dependencies = [
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
     dependency('openssl', static: static),
-    dependency('appleframeworks', modules: ['Foundation', 'LocalAuthentication', 'Security']),
+    dependency('appleframeworks', modules: ['CoreBluetooth', 'CoreWLAN', 'Foundation', 'LocalAuthentication', 'Security']),
     cc.find_library('objc'),
 ]
 
@@ -178,7 +180,8 @@ executable('scrcpy', src,
            dependencies: dependencies,
            include_directories: src_dir,
            install: true,
-           c_args: [])
+           c_args: [],
+           objc_args: ['-fobjc-arc', '-mmacosx-version-min=12.0'])
 
 # <https://mesonbuild.com/Builtin-options.html#directories>
 datadir = get_option('datadir') # by default 'share'
@@ -230,6 +233,12 @@ if get_option('buildtype') == 'debug'
             'tests/test_mdns.c',
             'src/util/log.c',
             'src/util/mdns_macos.c',
+        ]],
+        ['test_p2p', [
+            'tests/test_p2p.c',
+            'src/util/log.c',
+            'src/util/p2p_crypto.c',
+            'src/util/tls.c',
         ]],
         ['test_demuxer', [
             'tests/test_demuxer.c',

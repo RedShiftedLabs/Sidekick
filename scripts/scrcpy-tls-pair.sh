@@ -161,27 +161,54 @@ ensure_stage3_metadata() {
     echo "$mdns_name"
 }
 
+ensure_ble_key() {
+    mkdir -p "$LOCAL_DIR"
+    chmod 700 "$LOCAL_DIR"
+    if [[ ! -f "$LOCAL_DIR/ble.key" ]]; then
+        openssl rand -hex 32 > "$LOCAL_DIR/ble.key"
+        chmod 600 "$LOCAL_DIR/ble.key"
+        printf '0\n' > "$LOCAL_DIR/ble.counter"
+        chmod 600 "$LOCAL_DIR/ble.counter"
+    fi
+    if [[ -f "$LOCAL_DIR/config" ]]; then
+        if grep -q '^ble_key=' "$LOCAL_DIR/config"; then
+            sed -i '' "s|^ble_key=.*|ble_key=${LOCAL_DIR}/ble.key|" "$LOCAL_DIR/config"
+        else
+            printf 'ble_key=%s\n' "${LOCAL_DIR}/ble.key" >> "$LOCAL_DIR/config"
+        fi
+        chmod 600 "$LOCAL_DIR/config"
+    fi
+}
+
 provision_companion_app() {
     if [[ ! -f "$COMPANION_APK" ]]; then
         echo "Note: Companion APK not found at $COMPANION_APK (run ./gradlew :companion:assembleDebug to build)."
         return 0
     fi
-    echo "Installing hardened Material 3 companion app over USB..."
+    ensure_ble_key
+    echo "Installing hardened Material 3 companion app (MirrorGuard) over USB..."
     adb_cmd install -r "$COMPANION_APK" >/dev/null
     adb_cmd shell "pm grant '$COMPANION_PKG' android.permission.POST_NOTIFICATIONS 2>/dev/null || true"
+    adb_cmd shell "pm grant '$COMPANION_PKG' android.permission.BLUETOOTH_ADVERTISE 2>/dev/null || true"
+    adb_cmd shell "pm grant '$COMPANION_PKG' android.permission.BLUETOOTH_CONNECT 2>/dev/null || true"
+    adb_cmd shell "pm grant '$COMPANION_PKG' android.permission.NEARBY_WIFI_DEVICES 2>/dev/null || true"
 
-    # Provision loopback admin port + 256-bit bearer token into app-private storage via run-as over stdin (zero exported components, never in remote argv)
-    local token
+    # Provision loopback admin port + 256-bit bearer token + 256-bit BLE P2P key into app-private storage via run-as over stdin (never in remote argv)
+    local token ble_key
     token="$(adb_cmd shell "cat '$REMOTE_DIR/companion.token' 2>/dev/null" | tr -d '\r\n')"
+    ble_key="$(cat "$LOCAL_DIR/ble.key" 2>/dev/null | tr -d '\r\n')"
     if [[ -n "$token" ]]; then
-        if printf 'port=%s\ntoken=%s\n' "$ADMIN_PORT" "$token" \
+        if printf 'port=%s\ntoken=%s\nble_key=%s\np2p_enabled=true\n' "$ADMIN_PORT" "$token" "$ble_key" \
             | adb_cmd shell "run-as '$COMPANION_PKG' sh -c 'umask 077 && mkdir -p files && cat > files/admin_config.properties && chmod 600 files/admin_config.properties'" 2>/dev/null; then
-            echo "Companion app linked privately to loopback 127.0.0.1:$ADMIN_PORT."
+            # Restart MirrorGuard so MonitorService drops any stale in-memory BLE key/counter
+            adb_cmd shell "am force-stop '$COMPANION_PKG'" >/dev/null 2>&1 || true
+            adb_cmd shell "am start -n '$COMPANION_PKG/.MainActivity'" >/dev/null 2>&1 || true
+            echo "Companion app linked privately to loopback 127.0.0.1:$ADMIN_PORT (signed BLE P2P key provisioned)."
         else
-            echo "Note: run-as unavailable (release APK). Link manually inside Scrcpy Shield -> Key icon."
+            echo "Note: run-as unavailable (release APK). Link manually inside MirrorGuard -> Key icon."
         fi
     fi
-    unset token
+    unset token ble_key
 }
 
 start_daemon() {
@@ -239,32 +266,18 @@ case "$CMD" in
         mkdir -p "$LOCAL_DIR"
         chmod 700 "$LOCAL_DIR"
 
-        # 1. Generate Mac client EC P-256 keypair (private key encrypted with random Keychain passphrase)
-        CLIENT_PASS="$(openssl rand -hex 32)"
-        openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/client-plain.key"
-        openssl req -new -x509 -key "$TMPDIR_WORK/client-plain.key" \
-            -out "$LOCAL_DIR/client.crt" -days 3650 \
-            -subj "/CN=scrcpy-client-$(hostname -s)"
-        openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 \
-            -in "$TMPDIR_WORK/client-plain.key" \
-            -out "$LOCAL_DIR/client.key" \
-            -passout "pass:$CLIENT_PASS"
-        chmod 600 "$LOCAL_DIR/client.key"
-        chmod 644 "$LOCAL_DIR/client.crt"
-
-        # Store client key passphrase in macOS Keychain (Touch ID gates session unlock in scrcpy).
-        # Trust the built scrcpy client binary (when present) to avoid a redundant Keychain ACL modal.
-        KEYCHAIN_TRUST_ARGS=(-T /usr/bin/security)
-        if [[ -x "$REPO_ROOT/build/app/scrcpy" ]]; then
-            KEYCHAIN_TRUST_ARGS+=(-T "$REPO_ROOT/build/app/scrcpy")
+        # 1. Mac client EC P-256 keypair (permissions 0600; Touch ID gates session unlock via LAContext)
+        if [[ ! -f "$LOCAL_DIR/client.key" || ! -f "$LOCAL_DIR/client.crt" ]]; then
+            openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/client-plain.key"
+            openssl req -new -x509 -key "$TMPDIR_WORK/client-plain.key" \
+                -out "$LOCAL_DIR/client.crt" -days 3650 \
+                -subj "/CN=scrcpy-client-$(hostname -s)"
+            openssl pkcs8 -topk8 -nocrypt \
+                -in "$TMPDIR_WORK/client-plain.key" \
+                -out "$LOCAL_DIR/client.key"
+            chmod 600 "$LOCAL_DIR/client.key"
+            chmod 644 "$LOCAL_DIR/client.crt"
         fi
-        security add-generic-password -U \
-            "${KEYCHAIN_TRUST_ARGS[@]}" \
-            -s "$KEYCHAIN_SERVICE" \
-            -a "$KEYCHAIN_ACCOUNT" \
-            -w "$CLIENT_PASS" >/dev/null
-        unset CLIENT_PASS
-
         CLIENT_FP="$(spki_sha256 "$LOCAL_DIR/client.crt")"
 
         # 2. Generate Phone daemon EC P-256 keypair + PKCS12 keystore
@@ -298,7 +311,13 @@ case "$CMD" in
         adb_cmd push "$TMPDIR_WORK/armed" "$REMOTE_DIR/armed" >/dev/null
         adb_cmd shell "chmod 600 '$REMOTE_DIR/server.p12' '$REMOTE_DIR/keystore.pass' '$REMOTE_DIR/clients.txt' '$REMOTE_DIR/armed' && chmod 644 '$REMOTE_DIR/scrcpy-server.jar'"
 
-        # 4. Write Mac client config (mdns_name populated by start_daemon)
+        # 4. Generate fresh 256-bit BLE P2P key & write Mac client config (mdns_name populated by start_daemon)
+        openssl rand -hex 32 > "$LOCAL_DIR/ble.key"
+        chmod 600 "$LOCAL_DIR/ble.key"
+        printf '0\n' > "$LOCAL_DIR/ble.counter"
+        chmod 600 "$LOCAL_DIR/ble.counter"
+        adb_cmd shell "run-as '$COMPANION_PKG' rm -f files/ble_counter.txt 2>/dev/null || true"
+
         PHONE_IP="$(get_phone_wifi_ip)"
         cat > "$LOCAL_DIR/config" << EOF
 # scrcpy pinned mTLS 1.3 client configuration (paired over USB)
@@ -307,6 +326,7 @@ port=${PORT}
 pin=${SERVER_FP}
 cert=${LOCAL_DIR}/client.crt
 key=${LOCAL_DIR}/client.key
+ble_key=${LOCAL_DIR}/ble.key
 keychain_service=${KEYCHAIN_SERVICE}
 keychain_account=${KEYCHAIN_ACCOUNT}
 EOF

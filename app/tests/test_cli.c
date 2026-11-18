@@ -217,6 +217,30 @@ static void test_tls_options(void) {
         char *argv[] = {"scrcpy", "--tls-mdns", "s-0123456789abcdef"};
         assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
     }
+
+    // 8. --tls-p2p implies --tls and rejects conflicting selectors/hosts/mDNS
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls-p2p"};
+        assert(scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+        assert(args.opts.tls);
+        assert(args.opts.tls_p2p);
+    }
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls-p2p", "--tls=192.168.1.50:27183"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls-p2p", "--tls-mdns", "s-0123456789abcdef"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls-p2p", "-s", "33161JEGR13964"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
 }
 
 int main(int argc, char *argv[]) {

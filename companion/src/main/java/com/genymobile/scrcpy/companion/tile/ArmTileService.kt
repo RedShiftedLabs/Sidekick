@@ -10,6 +10,7 @@ import com.genymobile.scrcpy.companion.data.AdminConfigStore
 import com.genymobile.scrcpy.companion.data.ConnectionState
 import com.genymobile.scrcpy.companion.data.DaemonStatus
 import com.genymobile.scrcpy.companion.data.MonitorStateBus
+import com.genymobile.scrcpy.companion.service.MonitorService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -85,6 +86,8 @@ class ArmTileService : TileService() {
                 MonitorStateBus.update {
                     it.copy(connectionState = ConnectionState.ONLINE, status = updated, lastError = null)
                 }
+                // ACTION_REFRESH_P2P stops both BLE advertising and any active P2P group when disarmed
+                runCatching { MonitorService.start(this@ArmTileService, MonitorService.ACTION_REFRESH_P2P) }
                 applyTileStateOnMain(status = updated, unlinked = false)
             } catch (_: Exception) {
                 applyTileStateOnMain(status = null, unlinked = false)

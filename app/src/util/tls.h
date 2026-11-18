@@ -28,6 +28,7 @@ struct sc_tls_config {
     char *key_path;
     char *keychain_service;
     char *keychain_account;
+    char *ble_key_path;
 };
 
 /**

@@ -10,3 +10,6 @@ local.properties
 /scrcpy-server
 /work/
 /output/
+MirrorGuardApp/.build/
+MirrorGuard.app/
+.vscode/

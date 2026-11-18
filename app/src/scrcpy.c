@@ -437,6 +437,7 @@ scrcpy(struct scrcpy_options *options) {
         .tcpip = options->tcpip,
         .tcpip_dst = options->tcpip_dst,
         .tls = options->tls,
+        .tls_p2p = options->tls_p2p,
         .tls_dst = options->tls_dst,
         .tls_mdns = options->tls_mdns,
         .tls_pin = options->tls_pin,

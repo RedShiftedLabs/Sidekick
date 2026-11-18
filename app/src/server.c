@@ -13,6 +13,8 @@
 #include "util/log.h"
 #include "util/mdns_macos.h"
 #include "util/net_intr.h"
+#include "util/p2p_crypto.h"
+#include "util/p2p_macos.h"
 #include "util/process.h"
 #include "util/str.h"
 #include "util/tls.h"
@@ -1073,6 +1075,8 @@ run_server_tls(struct sc_server *server) {
 
     char *default_cert = NULL;
     char *default_key = NULL;
+    char *ble_key_path = NULL;
+    char *ble_counter_path = NULL;
     const char *home = getenv("HOME");
     const char *cert_path = params->tls_cert ? params->tls_cert : cfg.cert_path;
     const char *key_path = params->tls_key ? params->tls_key : cfg.key_path;
@@ -1088,9 +1092,24 @@ run_server_tls(struct sc_server *server) {
             key_path = default_key;
         }
     }
+    if (cfg.ble_key_path) {
+        ble_key_path = strdup(cfg.ble_key_path);
+    } else if (home) {
+        if (asprintf(&ble_key_path, "%s/.config/scrcpy-tls/ble.key",
+                     home) == -1) {
+            ble_key_path = NULL;
+        }
+    }
+    if (home) {
+        if (asprintf(&ble_counter_path, "%s/.config/scrcpy-tls/ble.counter",
+                     home) == -1) {
+            ble_counter_path = NULL;
+        }
+    }
 
     uint8_t server_pin[SC_TLS_FINGERPRINT_LEN];
-    if ((!host && !mdns_name && !force_mdns) || !pin_str || !cert_path || !key_path) {
+    if ((!params->tls_p2p && !host && !mdns_name && !force_mdns)
+            || !pin_str || !cert_path || !key_path) {
         LOGE("Missing TLS configuration (host/mdns_name, pin, cert, or key). "
              "Run scripts/scrcpy-tls-pair.sh first or pass --tls=HOST:PORT "
              "--tls-pin=... --tls-cert=... --tls-key=...");
@@ -1098,6 +1117,8 @@ run_server_tls(struct sc_server *server) {
         free(mdns_name);
         free(default_cert);
         free(default_key);
+        free(ble_key_path);
+        free(ble_counter_path);
         sc_tls_config_destroy(&cfg);
         goto error_connection_failed;
     }
@@ -1108,6 +1129,8 @@ run_server_tls(struct sc_server *server) {
         free(mdns_name);
         free(default_cert);
         free(default_key);
+        free(ble_key_path);
+        free(ble_counter_path);
         sc_tls_config_destroy(&cfg);
         goto error_connection_failed;
     }
@@ -1135,6 +1158,8 @@ run_server_tls(struct sc_server *server) {
         free(mdns_name);
         free(default_cert);
         free(default_key);
+        free(ble_key_path);
+        free(ble_counter_path);
         sc_tls_config_destroy(&cfg);
         goto error_connection_failed;
     }
@@ -1149,12 +1174,109 @@ run_server_tls(struct sc_server *server) {
     if (!tls_ctx) {
         free(host);
         free(mdns_name);
+        free(ble_key_path);
+        free(ble_counter_path);
         goto error_connection_failed;
     }
 
     uint32_t addr = 0;
     bool resolved_via_mdns = false;
-    if (!has_explicit_dst && (mdns_name || force_mdns || !host)) {
+    bool p2p_active = false;
+    struct sc_p2p_session p2p_session;
+    memset(&p2p_session, 0, sizeof(p2p_session));
+
+    if (params->tls_p2p) {
+        uint8_t ble_key[SC_P2P_KEY_LEN];
+        if (!sc_p2p_load_ble_key(ble_key_path, ble_key)) {
+            LOGE("Missing or invalid BLE P2P key (%s). Run scripts/scrcpy-tls-pair.sh pair over USB.",
+                 ble_key_path ? ble_key_path : "unset");
+            sc_tls_ctx_destroy(tls_ctx);
+            free(host);
+            free(mdns_name);
+            free(ble_key_path);
+            free(ble_counter_path);
+            goto error_connection_failed;
+        }
+        bool p2p_ok = sc_p2p_macos_connect(ble_key, ble_counter_path,
+                                           SC_P2P_DEFAULT_TIMEOUT_MS,
+                                           &p2p_session);
+        OPENSSL_cleanse(ble_key, sizeof(ble_key));
+        if (!p2p_ok) {
+            bool hotspot_fallback_ok = false;
+            if (p2p_session.last_error_code == SC_P2P_ERR_HOTSPOT_ACTIVE) {
+                LOGI("Phone Hotspot is active (shares Wi-Fi radio with Wi-Fi Direct); resolving direct Hotspot mTLS endpoint...");
+                uint32_t gw_ip = 0;
+                struct sc_mdns_result mdns_res;
+                if (p2p_session.ipv4 != 0) {
+                    addr = p2p_session.ipv4;
+                    port = p2p_session.tls_port ? p2p_session.tls_port : port;
+                    resolved_via_mdns = true;
+                    hotspot_fallback_ok = true;
+                    free(host);
+                    if (asprintf(&host, "%u.%u.%u.%u",
+                                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                 (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                        host = NULL;
+                    }
+                    LOGI("Using BLE-authenticated Hotspot mTLS endpoint %s:%" PRIu16,
+                         host ? host : "(ip)", port);
+                } else if (sc_mdns_discover(mdns_name, SC_MDNS_FALLBACK_TIMEOUT_MS, &mdns_res)) {
+                    free(host);
+                    host = strdup(mdns_res.host);
+                    addr = mdns_res.ipv4;
+                    port = mdns_res.port;
+                    resolved_via_mdns = true;
+                    hotspot_fallback_ok = true;
+                    LOGI("Direct Hotspot mTLS daemon '%s' ready at %s:%" PRIu16
+                         " in %" PRId64 " ms",
+                         mdns_res.instance_name, mdns_res.host, mdns_res.port,
+                         mdns_res.elapsed_ms);
+                } else if (sc_p2p_macos_wifi_gateway_ipv4(&gw_ip)
+                           && ((gw_ip >> 24) == 10
+                               || (gw_ip >> 16) == 0xC0A8u
+                               || ((gw_ip >> 24) == 172
+                                   && ((gw_ip >> 16) & 0xFF) >= 16
+                                   && ((gw_ip >> 16) & 0xFF) <= 31))) {
+                    // Android Personal Hotspot uses 10.x.x.x (Android 14+), 192.168.x.x, or
+                    // 172.16-31.x.x (RFC-1918 B-block, seen on corporate/college networks);
+                    // SPKI pinning + mutual client cert guarantees we only accept our paired phone.
+                    addr = gw_ip;
+                    resolved_via_mdns = true;
+                    hotspot_fallback_ok = true;
+                    free(host);
+                    if (asprintf(&host, "%u.%u.%u.%u",
+                                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                 (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                        host = NULL;
+                    }
+                    LOGI("Bonjour unavailable on Hotspot; trying Wi-Fi gateway %s:%" PRIu16
+                         " over SPKI-pinned mTLS 1.3...",
+                         host ? host : "(ip)", port);
+                } else {
+                    LOGE("Phone Wi-Fi Hotspot is active; turn off Hotspot on phone for Wi-Fi Direct, or connect Mac to the phone's Hotspot");
+                }
+            }
+            if (!hotspot_fallback_ok) {
+                sc_tls_ctx_destroy(tls_ctx);
+                free(host);
+                free(mdns_name);
+                free(ble_key_path);
+                free(ble_counter_path);
+                goto error_connection_failed;
+            }
+        } else {
+            p2p_active = true;
+            addr = p2p_session.ipv4;
+            port = p2p_session.tls_port;
+            resolved_via_mdns = true;
+            free(host);
+            if (asprintf(&host, "%u.%u.%u.%u",
+                         (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                         (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                host = NULL;
+            }
+        }
+    } else if (!has_explicit_dst && (mdns_name || force_mdns || !host)) {
         struct sc_mdns_result mdns_res;
         int timeout_ms = host ? SC_MDNS_FALLBACK_TIMEOUT_MS
                               : SC_MDNS_DEFAULT_TIMEOUT_MS;
@@ -1171,25 +1293,61 @@ run_server_tls(struct sc_server *server) {
                  mdns_res.instance_name, mdns_res.host, mdns_res.port,
                  mdns_res.elapsed_ms);
         } else if (host) {
-            LOGW("Anonymous mDNS discovery timed out; falling back to "
-                 "configured host %s:%" PRIu16, host, port);
+            LOGW("Anonymous mDNS discovery timed out; trying configured host %s:%" PRIu16
+                 " (will fall back to BLE P2P if unreachable)", host, port);
         } else {
-            LOGE("Could not discover anonymous TLS daemon via Bonjour "
-                 "(ensure phone is on the same Wi-Fi and daemon is armed)");
-            sc_tls_ctx_destroy(tls_ctx);
-            free(mdns_name);
-            goto error_connection_failed;
+            // Routerless auto-fallback: try signed BLE + Wi-Fi P2P if paired
+            uint8_t ble_key[SC_P2P_KEY_LEN];
+            if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
+                LOGW("LAN mDNS unavailable; falling back to signed BLE Wi-Fi P2P...");
+                bool p2p_ok = sc_p2p_macos_connect(ble_key, ble_counter_path,
+                                                   SC_P2P_DEFAULT_TIMEOUT_MS,
+                                                   &p2p_session);
+                OPENSSL_cleanse(ble_key, sizeof(ble_key));
+                if (p2p_ok) {
+                    p2p_active = true;
+                    addr = p2p_session.ipv4;
+                    port = p2p_session.tls_port;
+                    resolved_via_mdns = true;
+                    if (asprintf(&host, "%u.%u.%u.%u",
+                                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                 (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                        host = NULL;
+                    }
+                }
+            }
+            if (!p2p_active) {
+                LOGE("Could not discover anonymous TLS daemon via Bonjour or BLE P2P "
+                     "(ensure daemon is armed)");
+                sc_tls_ctx_destroy(tls_ctx);
+                free(mdns_name);
+                free(ble_key_path);
+                free(ble_counter_path);
+                goto error_connection_failed;
+            }
         }
     }
     free(mdns_name);
     mdns_name = NULL;
 
     if (!host) {
+        if (p2p_active) {
+            sc_p2p_macos_teardown(&p2p_session);
+            uint8_t ble_key[SC_P2P_KEY_LEN];
+            if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
+                sc_p2p_macos_stop_remote(ble_key, ble_counter_path, 4000);
+                OPENSSL_cleanse(ble_key, sizeof(ble_key));
+            }
+        }
+        free(ble_key_path);
+        free(ble_counter_path);
         sc_tls_ctx_destroy(tls_ctx);
         goto error_connection_failed;
     }
 
     if (!resolved_via_mdns && !net_resolve_ipv4(host, &addr)) {
+        free(ble_key_path);
+        free(ble_counter_path);
         sc_tls_ctx_destroy(tls_ctx);
         free(host);
         goto error_connection_failed;
@@ -1203,26 +1361,86 @@ run_server_tls(struct sc_server *server) {
     sc_socket audio_socket = SC_SOCKET_NONE;
     sc_socket control_socket = SC_SOCKET_NONE;
 
-    if (params->video) {
-        video_socket = connect_tls_stream(&server->intr, addr, port, tls_ctx,
-                                          SC_TLS_ROLE_VIDEO);
-        if (video_socket == SC_SOCKET_NONE) {
+    // Open the first enabled mTLS stream with P2P post-DHCP retry and automatic
+    // LAN -> signed BLE P2P fallback (works for video, --no-video audio-only,
+    // and --no-video --no-audio control-only sessions alike).
+    struct {
+        bool enabled;
+        uint8_t role;
+        sc_socket *out;
+    } streams[3] = {
+        { params->video, SC_TLS_ROLE_VIDEO, &video_socket },
+        { params->audio, SC_TLS_ROLE_AUDIO, &audio_socket },
+        { params->control, SC_TLS_ROLE_CONTROL, &control_socket },
+    };
+
+    bool opened_first_stream = false;
+    for (size_t i = 0; i < ARRAY_LEN(streams); ++i) {
+        if (!streams[i].enabled) {
+            continue;
+        }
+        sc_socket sock = SC_SOCKET_NONE;
+        int max_attempts = (!opened_first_stream && p2p_active) ? 3 : 1;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            sock = connect_tls_stream(&server->intr, addr, port, tls_ctx,
+                                      streams[i].role);
+            if (sock != SC_SOCKET_NONE) {
+                break;
+            }
+            if (attempt + 1 < max_attempts) {
+                LOGW("P2P mTLS initial stream attempt %d failed; retrying in 250 ms...",
+                     attempt + 1);
+                if (!sc_server_sleep(server, sc_tick_now() + SC_TICK_FROM_MS(250))) {
+                    break;
+                }
+            }
+        }
+
+        // If the first stream on a LAN fallback host failed (e.g. off-router /
+        // client-isolated Wi-Fi), automatically fall back to signed BLE Wi-Fi P2P.
+        if (sock == SC_SOCKET_NONE && !opened_first_stream
+                && !has_explicit_dst && !p2p_active && ble_key_path) {
+            uint8_t ble_key[SC_P2P_KEY_LEN];
+            if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
+                LOGW("Direct LAN mTLS to %s:%" PRIu16
+                     " failed; falling back to routerless signed BLE Wi-Fi P2P...",
+                     host, port);
+                bool p2p_ok = sc_p2p_macos_connect(ble_key, ble_counter_path,
+                                                   SC_P2P_DEFAULT_TIMEOUT_MS,
+                                                   &p2p_session);
+                OPENSSL_cleanse(ble_key, sizeof(ble_key));
+                if (p2p_ok) {
+                    p2p_active = true;
+                    addr = p2p_session.ipv4;
+                    port = p2p_session.tls_port;
+                    free(host);
+                    if (asprintf(&host, "%u.%u.%u.%u",
+                                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                 (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                        host = NULL;
+                    }
+                    tls_start = sc_tick_now();
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        sock = connect_tls_stream(&server->intr, addr, port,
+                                                  tls_ctx, streams[i].role);
+                        if (sock != SC_SOCKET_NONE) {
+                            break;
+                        }
+                        if (attempt + 1 < 3) {
+                            if (!sc_server_sleep(server, sc_tick_now() + SC_TICK_FROM_MS(250))) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (sock == SC_SOCKET_NONE) {
             goto fail_sockets;
         }
-    }
-    if (params->audio) {
-        audio_socket = connect_tls_stream(&server->intr, addr, port, tls_ctx,
-                                          SC_TLS_ROLE_AUDIO);
-        if (audio_socket == SC_SOCKET_NONE) {
-            goto fail_sockets;
-        }
-    }
-    if (params->control) {
-        control_socket = connect_tls_stream(&server->intr, addr, port, tls_ctx,
-                                            SC_TLS_ROLE_CONTROL);
-        if (control_socket == SC_SOCKET_NONE) {
-            goto fail_sockets;
-        }
+        *streams[i].out = sock;
+        opened_first_stream = true;
     }
 
     LOGI("Pinned TLS 1.3 mTLS streams established in %" PRId64 " ms",
@@ -1247,7 +1465,8 @@ run_server_tls(struct sc_server *server) {
         goto fail_sockets;
     }
 
-    if (asprintf(&server->serial, "tls://%s:%" PRIu16, host, port) == -1) {
+    if (asprintf(&server->serial, "tls://%s:%" PRIu16,
+                 host ? host : "p2p", port) == -1) {
         server->serial = NULL;
         goto fail_sockets;
     }
@@ -1276,9 +1495,25 @@ run_server_tls(struct sc_server *server) {
         net_interrupt(server->control_socket);
     }
 
+    if (p2p_active) {
+        sc_p2p_macos_teardown(&p2p_session);
+    }
+    free(ble_key_path);
+    free(ble_counter_path);
+
     return 0;
 
 fail_sockets:
+    if (p2p_active) {
+        sc_p2p_macos_teardown(&p2p_session);
+        uint8_t ble_key[SC_P2P_KEY_LEN];
+        if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
+            sc_p2p_macos_stop_remote(ble_key, ble_counter_path, 4000);
+            OPENSSL_cleanse(ble_key, sizeof(ble_key));
+        }
+    }
+    free(ble_key_path);
+    free(ble_counter_path);
     if (tls_ctx) {
         sc_tls_ctx_destroy(tls_ctx);
     }

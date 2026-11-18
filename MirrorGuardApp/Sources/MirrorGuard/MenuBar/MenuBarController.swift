@@ -1,0 +1,182 @@
+import AppKit
+import SwiftUI
+import os
+
+private let log = Logger(subsystem: "com.mirrorguard.mac", category: "menubar")
+
+/// Owns the NSStatusItem (menu bar extra) and updates it reactively.
+@MainActor
+final class MenuBarController {
+
+    private let statusItem: NSStatusItem
+    private let deviceStore: DeviceStore
+    private var menu: NSMenu
+    private var activeSession: ConnectionSession?
+    private var observationTask: Task<Void, Never>?
+
+    init(deviceStore: DeviceStore) {
+        self.deviceStore = deviceStore
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.menu = NSMenu()
+
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: "iphone.and.arrow.forward",
+                                   accessibilityDescription: "MirrorGuard")
+            button.image?.isTemplate = true
+        }
+        statusItem.menu = menu
+        rebuildMenu()
+
+        // React to device list changes.
+        observationTask = Task { [weak self] in
+            // Poll for changes — simple approach compatible with main-actor-by-default.
+            // In a production app, use Observations{} AsyncSequence when targeting macOS 15+.
+            var lastCount = -1
+            while !Task.isCancelled {
+                await Task.yield()
+                let count = self?.deviceStore.devices.count ?? 0
+                if count != lastCount {
+                    lastCount = count
+                    self?.rebuildMenu()
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    deinit {
+        observationTask?.cancel()
+    }
+
+    // MARK: - Menu building
+
+    func rebuildMenu() {
+        menu.removeAllItems()
+
+        // Title
+        let titleItem = NSMenuItem(title: "MirrorGuard", action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        titleItem.attributedTitle = NSAttributedString(
+            string: "MirrorGuard",
+            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]
+        )
+        menu.addItem(titleItem)
+        menu.addItem(.separator())
+
+        // Device quick-connect items
+        if deviceStore.devices.isEmpty {
+            let noDevices = NSMenuItem(title: "No paired devices", action: nil, keyEquivalent: "")
+            noDevices.isEnabled = false
+            menu.addItem(noDevices)
+        } else {
+            for device in deviceStore.devices {
+                let item = NSMenuItem(
+                    title: device.displayName,
+                    action: #selector(connectDevice(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = device.id
+                // Status dot via image
+                item.image = statusDot(for: device.reachability)
+                menu.addItem(item)
+            }
+        }
+
+        menu.addItem(.separator())
+
+        // Pair new device
+        let pairItem = NSMenuItem(
+            title: "Pair New Device…",
+            action: #selector(openPairing),
+            keyEquivalent: "p"
+        )
+        pairItem.keyEquivalentModifierMask = [.command, .shift]
+        pairItem.target = self
+        menu.addItem(pairItem)
+
+        // Open main window
+        let openItem = NSMenuItem(
+            title: "Open MirrorGuard…",
+            action: #selector(openMainWindow),
+            keyEquivalent: "o"
+        )
+        openItem.keyEquivalentModifierMask = [.command]
+        openItem.target = self
+        menu.addItem(openItem)
+
+        menu.addItem(.separator())
+
+        // Disconnect active session
+        if activeSession?.isRunning == true {
+            let disconnectItem = NSMenuItem(
+                title: "Disconnect",
+                action: #selector(disconnectCurrent),
+                keyEquivalent: ""
+            )
+            disconnectItem.target = self
+            menu.addItem(disconnectItem)
+            menu.addItem(.separator())
+        }
+
+        // Quit
+        let quitItem = NSMenuItem(
+            title: "Quit MirrorGuard",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        menu.addItem(quitItem)
+    }
+
+    // MARK: - Actions
+
+    @objc private func connectDevice(_ sender: NSMenuItem) {
+        guard let deviceId = sender.representedObject as? Device.ID,
+              let device = deviceStore.device(id: deviceId) else { return }
+        log.info("Menu bar connect: \(device.displayName, privacy: .public)")
+        Task {
+            activeSession?.cancel()
+            let session = await deviceStore.connect(device: device)
+            activeSession = session
+            rebuildMenu()
+        }
+    }
+
+    @objc private func disconnectCurrent() {
+        activeSession?.cancel()
+        activeSession = nil
+        rebuildMenu()
+    }
+
+    @objc private func openPairing() {
+        (NSApp.delegate as? AppDelegate)?.openPairingWindow()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func openMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows where window.contentViewController is NSHostingController<ContentView> {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        // Open a new window via SwiftUI lifecycle (activating the app does this).
+    }
+
+    // MARK: - Helpers
+
+    private func statusDot(for reachability: Device.Reachability) -> NSImage? {
+        let size = NSSize(width: 10, height: 10)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let color: NSColor = switch reachability {
+            case .reachable: .systemGreen
+            case .unreachable: .systemRed
+            case .unknown: .systemGray
+            }
+            color.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
+            return true
+        }
+        return img
+    }
+}

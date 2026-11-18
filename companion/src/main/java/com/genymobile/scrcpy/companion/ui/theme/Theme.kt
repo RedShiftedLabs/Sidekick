@@ -70,7 +70,7 @@ private val FallbackDarkColorScheme = darkColorScheme(
 )
 
 @Composable
-fun ScrcpyShieldTheme(
+fun MirrorGuardTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit,

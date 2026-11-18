@@ -113,6 +113,7 @@ enum {
   OPT_NO_TERMINAL_TITLE,
   OPT_HWDEC,
   OPT_TLS,
+  OPT_TLS_P2P,
   OPT_TLS_MDNS,
   OPT_TLS_PIN,
   OPT_TLS_CERT,
@@ -950,6 +951,13 @@ static const struct sc_option options[] = {
         .argdesc = "name",
         .text = "Anonymous mDNS instance name to discover for --tls "
                 "(overrides mdns_name in config).",
+    },
+    {
+        .longopt_id = OPT_TLS_P2P,
+        .longopt = "tls-p2p",
+        .text = "Connect via routerless Wi-Fi P2P using signed BLE wake "
+                "handoff (implies --tls; derives ephemeral Wi-Fi credentials "
+                "locally via HKDF).",
     },
     {
         .longopt_id = OPT_TLS_PIN,
@@ -2969,6 +2977,10 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
       opts->tls = true;
       opts->tls_dst = optarg;
       break;
+    case OPT_TLS_P2P:
+      opts->tls = true;
+      opts->tls_p2p = true;
+      break;
     case OPT_TLS_MDNS:
       opts->tls_mdns = optarg;
       break;
@@ -2999,6 +3011,11 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
   if ((opts->tls_pin || opts->tls_cert || opts->tls_key || opts->tls_mdns) &&
       !opts->tls) {
     LOGE("--tls-pin, --tls-cert, --tls-key, and --tls-mdns require --tls");
+    return false;
+  }
+
+  if (opts->tls_p2p && (opts->tls_dst || opts->tls_mdns)) {
+    LOGE("--tls-p2p cannot be combined with --tls=<host> or --tls-mdns");
     return false;
   }
 

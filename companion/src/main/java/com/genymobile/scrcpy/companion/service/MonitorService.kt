@@ -1,18 +1,25 @@
 package com.genymobile.scrcpy.companion.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.service.quicksettings.TileService
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.genymobile.scrcpy.companion.MainActivity
 import com.genymobile.scrcpy.companion.R
 import com.genymobile.scrcpy.companion.data.ActiveSession
@@ -22,7 +29,12 @@ import com.genymobile.scrcpy.companion.data.AuditEntry
 import com.genymobile.scrcpy.companion.data.ConnectionState
 import com.genymobile.scrcpy.companion.data.DaemonStatus
 import com.genymobile.scrcpy.companion.data.MonitorStateBus
+import com.genymobile.scrcpy.companion.data.P2pUiState
 import com.genymobile.scrcpy.companion.data.PushEvent
+import com.genymobile.scrcpy.companion.p2p.BleCommandProcessor
+import com.genymobile.scrcpy.companion.p2p.BleGattP2pServer
+import com.genymobile.scrcpy.companion.p2p.BleP2pCrypto
+import com.genymobile.scrcpy.companion.p2p.WifiP2pGroupController
 import com.genymobile.scrcpy.companion.tile.ArmTileService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +44,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.net.Socket
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,13 +65,81 @@ class MonitorService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSocket = AtomicReference<Socket?>(null)
+    private val p2pSyncMutex = Mutex()
     private var monitorJob: Job? = null
+    private var btReceiverRegistered = false
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_ON ||
+                state == BluetoothAdapter.STATE_OFF ||
+                state == BluetoothAdapter.STATE_TURNING_OFF
+            ) {
+                scope.launch {
+                    if (state != BluetoothAdapter.STATE_ON) {
+                        bleServer.stop()
+                    }
+                    syncBleP2pPosture(MonitorStateBus.snapshot.value.status)
+                }
+            }
+        }
+    }
+
+    private lateinit var configStore: AdminConfigStore
+    private lateinit var p2pController: WifiP2pGroupController
+    private lateinit var bleProcessor: BleCommandProcessor
+    private lateinit var bleServer: BleGattP2pServer
+
+    @Volatile
+    private var hadActiveSession = false
+
+    @Volatile
+    private var bleAdvertising = false
+
+    @Volatile
+    private var bleStatusDetail: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannels()
+        configStore = AdminConfigStore(this)
+        p2pController = WifiP2pGroupController(this, scope) { groupSnap ->
+            publishP2pUiState(groupSnap)
+        }
+        bleProcessor = BleCommandProcessor(
+            keyProvider = { BleP2pCrypto.parseHexKey(configStore.load().bleKey) },
+            counterLoad = { configStore.loadBleCounter() },
+            counterSave = { configStore.saveBleCounter(it) },
+        )
+        bleServer = BleGattP2pServer(
+            context = this,
+            scope = scope,
+            processor = bleProcessor,
+            keyProvider = { BleP2pCrypto.parseHexKey(configStore.load().bleKey) },
+            isDaemonArmed = { MonitorStateBus.snapshot.value.status?.armed == true },
+            hasActiveTlsSession = { MonitorStateBus.snapshot.value.status?.activeSession != null },
+            tlsPortProvider = { MonitorStateBus.snapshot.value.status?.tlsPort ?: 27183 },
+            p2pController = p2pController,
+            onAuthFailureAlert = { reason -> postBleSecurityAlert(reason) },
+            onAdvertiserStateChanged = { adv, detail ->
+                bleAdvertising = adv
+                bleStatusDetail = detail
+                publishP2pUiState(p2pController.currentSnapshot)
+            },
+        )
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            btReceiverRegistered = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -66,7 +148,9 @@ class MonitorService : Service() {
         when (intent?.action) {
             ACTION_KILL_AND_DISARM -> {
                 scope.launch {
-                    val cfg = AdminConfigStore(this@MonitorService).load()
+                    bleServer.stop()
+                    p2pController.stopGroup()
+                    val cfg = configStore.load()
                     if (cfg.isConfigured) {
                         runCatching {
                             val updated = AdminClient(cfg).setArmed(false)
@@ -79,7 +163,19 @@ class MonitorService : Service() {
                     }
                 }
             }
+            ACTION_STOP_P2P -> {
+                scope.launch {
+                    p2pController.stopGroup()
+                }
+            }
+            ACTION_REFRESH_P2P -> {
+                scope.launch {
+                    syncBleP2pPosture(MonitorStateBus.snapshot.value.status)
+                }
+            }
             ACTION_RELOAD_CONFIG -> {
+                bleProcessor.reloadCounter()
+                bleServer.stop()
                 restartMonitorLoop()
             }
             else -> {
@@ -92,6 +188,12 @@ class MonitorService : Service() {
     }
 
     override fun onDestroy() {
+        if (btReceiverRegistered) {
+            runCatching { unregisterReceiver(bluetoothStateReceiver) }
+            btReceiverRegistered = false
+        }
+        bleServer.stop()
+        p2pController.close()
         closeActiveSocket()
         scope.cancel()
         super.onDestroy()
@@ -155,6 +257,7 @@ class MonitorService : Service() {
                     }
                     updateNotifications(status)
                     requestTileRefresh()
+                    syncBleP2pPosture(status)
 
                     client.subscribe(
                         onSocketOpened = { sock -> activeSocket.set(sock) },
@@ -162,6 +265,8 @@ class MonitorService : Service() {
                     )
                 } catch (_: Exception) {
                     closeActiveSocket()
+                    bleServer.stop()
+                    p2pController.stopGroup()
                     MonitorStateBus.update {
                         it.copy(
                             connectionState = ConnectionState.OFFLINE,
@@ -172,6 +277,7 @@ class MonitorService : Service() {
                     }
                     updateNotifications(null)
                     requestTileRefresh()
+                    publishP2pUiState(p2pController.currentSnapshot)
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                 }
@@ -191,6 +297,9 @@ class MonitorService : Service() {
                 }
                 updateNotifications(event.status)
                 requestTileRefresh()
+                scope.launch {
+                    syncBleP2pPosture(event.status)
+                }
                 // Refresh paired client list if count changed
                 val currentClientsCount = MonitorStateBus.snapshot.value.clients.size
                 if (currentClientsCount != event.status.pairedCount) {
@@ -210,16 +319,43 @@ class MonitorService : Service() {
         }
     }
 
+    private fun hasConnectedDevicePermission(): Boolean {
+        val perms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            }
+        }
+        return perms.any {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
     private fun ensureForeground(status: DaemonStatus?) {
         val notification = buildMonitorNotification(status)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID_MONITOR,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-            )
+            val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            val desiredType = if (hasConnectedDevicePermission()) {
+                baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                baseType
+            }
+            try {
+                startForeground(NOTIFICATION_ID_MONITOR, notification, desiredType)
+            } catch (e: Exception) {
+                // Catches both SecurityException and ForegroundServiceStartNotAllowedException
+                Log.w(TAG, "startForeground(type=$desiredType) fallback to SPECIAL_USE: ${e.javaClass.simpleName}")
+                try {
+                    startForeground(NOTIFICATION_ID_MONITOR, notification, baseType)
+                } catch (fallbackErr: Exception) {
+                    Log.w(TAG, "startForeground(SPECIAL_USE) rejected: ${fallbackErr.javaClass.simpleName}")
+                }
+            }
         } else {
-            startForeground(NOTIFICATION_ID_MONITOR, notification)
+            runCatching { startForeground(NOTIFICATION_ID_MONITOR, notification) }
         }
     }
 
@@ -245,7 +381,7 @@ class MonitorService : Service() {
 
         val (title, text, icon) = when {
             status == null -> Triple(
-                "Scrcpy Shield",
+                getString(R.string.app_name),
                 "Daemon offline or not linked",
                 R.drawable.ic_shield_off,
             )
@@ -255,12 +391,12 @@ class MonitorService : Service() {
                 R.drawable.ic_cast_connected,
             )
             status.armed -> Triple(
-                "Scrcpy Shield armed",
+                "${getString(R.string.app_name)} armed",
                 "Listening over pinned TLS 1.3 on port ${status.tlsPort}",
                 R.drawable.ic_shield_lock,
             )
             else -> Triple(
-                "Scrcpy Shield disarmed",
+                "${getString(R.string.app_name)} disarmed",
                 "Kill switch engaged — all connections rejected",
                 R.drawable.ic_shield_off,
             )
@@ -391,6 +527,75 @@ class MonitorService : Service() {
         )
     }
 
+    private suspend fun syncBleP2pPosture(status: DaemonStatus?) = p2pSyncMutex.withLock {
+        val cfg = configStore.load()
+        val activeNow = status?.activeSession != null
+
+        if (activeNow) {
+            hadActiveSession = true
+            p2pController.onTlsSessionStarted()
+        } else if (hadActiveSession) {
+            hadActiveSession = false
+            // Tear down short-lived P2P group immediately when the mTLS session ends
+            if (p2pController.currentSnapshot.active) {
+                p2pController.stopGroup()
+            }
+        }
+
+        val shouldAdvertise = status != null && status.armed && cfg.hasBleKey && cfg.p2pEnabled
+        if (!shouldAdvertise) {
+            bleServer.stop()
+            if (status == null || !status.armed || !cfg.p2pEnabled) {
+                if (p2pController.currentSnapshot.active) {
+                    p2pController.stopGroup()
+                }
+            }
+        } else {
+            bleServer.start()
+        }
+        publishP2pUiState(p2pController.currentSnapshot)
+    }
+
+    private fun publishP2pUiState(group: WifiP2pGroupController.GroupSnapshot) {
+        val cfg = configStore.load()
+        val detail = group.lastError ?: bleStatusDetail
+        MonitorStateBus.update { snap ->
+            snap.copy(
+                p2p = P2pUiState(
+                    paired = cfg.hasBleKey,
+                    enabled = cfg.p2pEnabled,
+                    permissionsGranted = bleServer.hasRequiredPermissions(),
+                    advertising = bleAdvertising,
+                    groupActive = group.active,
+                    ownerIp = group.ownerIp,
+                    band = group.band,
+                    statusDetail = detail,
+                ),
+            )
+        }
+    }
+
+    private fun postBleSecurityAlert(reason: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        val openIntent = PendingIntent.getActivity(
+            this,
+            5,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_warning)
+            .setContentTitle("Blocked rogue BLE P2P wake attempt")
+            .setContentText("$reason at $timeStr")
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setContentIntent(openIntent)
+            .build()
+        nm.notify(NOTIFICATION_ID_ALERT_BASE + 25, notification)
+    }
+
     private fun requestTileRefresh() {
         runCatching {
             TileService.requestListeningState(
@@ -401,9 +606,12 @@ class MonitorService : Service() {
     }
 
     companion object {
+        private const val TAG = "MirrorGuardMonitor"
         const val ACTION_START = "com.genymobile.scrcpy.companion.action.START"
         const val ACTION_RELOAD_CONFIG = "com.genymobile.scrcpy.companion.action.RELOAD_CONFIG"
         const val ACTION_KILL_AND_DISARM = "com.genymobile.scrcpy.companion.action.KILL_AND_DISARM"
+        const val ACTION_STOP_P2P = "com.genymobile.scrcpy.companion.action.STOP_P2P"
+        const val ACTION_REFRESH_P2P = "com.genymobile.scrcpy.companion.action.REFRESH_P2P"
 
         private const val CHANNEL_ACTIVE_SESSION = "active_session"
         private const val CHANNEL_MONITOR = "daemon_monitor"

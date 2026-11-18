@@ -25,10 +25,11 @@ import com.genymobile.scrcpy.companion.data.AdminConfigStore
 import com.genymobile.scrcpy.companion.data.ConnectionState
 import com.genymobile.scrcpy.companion.data.MonitorStateBus
 import com.genymobile.scrcpy.companion.data.PairedClient
+import com.genymobile.scrcpy.companion.p2p.BleGattP2pServer
 import com.genymobile.scrcpy.companion.service.MonitorService
 import com.genymobile.scrcpy.companion.tile.ArmTileService
 import com.genymobile.scrcpy.companion.ui.CompanionApp
-import com.genymobile.scrcpy.companion.ui.theme.ScrcpyShieldTheme
+import com.genymobile.scrcpy.companion.ui.theme.MirrorGuardTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,6 +44,12 @@ class MainActivity : ComponentActivity() {
         startMonitorIfLinked()
     }
 
+    private val p2pPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        MonitorService.start(this, MonitorService.ACTION_REFRESH_P2P)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -51,7 +58,7 @@ class MainActivity : ComponentActivity() {
         requestNotificationsAndStartMonitor()
 
         setContent {
-            ScrcpyShieldTheme {
+            MirrorGuardTheme {
                 val snapshot by MonitorStateBus.snapshot.collectAsState()
                 val snackbarHostState = remember { SnackbarHostState() }
                 val uiScope = rememberCoroutineScope()
@@ -75,6 +82,10 @@ class MainActivity : ComponentActivity() {
                                 MonitorStateBus.update {
                                     it.copy(connectionState = ConnectionState.ONLINE, status = updated, lastError = null)
                                 }
+                                MonitorService.start(
+                                    this@MainActivity,
+                                    MonitorService.ACTION_REFRESH_P2P,
+                                )
                                 requestTileRefresh()
                             }
                             if (ok) {
@@ -98,6 +109,7 @@ class MainActivity : ComponentActivity() {
                                         lastError = null,
                                     )
                                 }
+                                MonitorService.start(this@MainActivity, MonitorService.ACTION_STOP_P2P)
                                 requestTileRefresh()
                             }
                             actionBusy = false
@@ -128,12 +140,42 @@ class MainActivity : ComponentActivity() {
                     onSaveLinkConfig = { port, token ->
                         uiScope.launch {
                             withContext(Dispatchers.IO) {
-                                configStore.save(AdminConfig(port = port, token = token))
+                                val existing = configStore.load()
+                                configStore.save(
+                                    existing.copy(
+                                        port = port,
+                                        token = token,
+                                    ),
+                                )
                             }
                             MonitorService.start(this@MainActivity, MonitorService.ACTION_RELOAD_CONFIG)
                             refreshNow(snackbarHostState)
                             snackbarHostState.showSnackbar("Saved local daemon link")
                         }
+                    },
+                    onSetP2pEnabled = { enabled ->
+                        uiScope.launch {
+                            withContext(Dispatchers.IO) {
+                                configStore.setP2pEnabled(enabled)
+                            }
+                            MonitorStateBus.update {
+                                it.copy(p2p = it.p2p.copy(enabled = enabled))
+                            }
+                            MonitorService.start(this@MainActivity, MonitorService.ACTION_REFRESH_P2P)
+                            snackbarHostState.showSnackbar(
+                                if (enabled) "Routerless BLE P2P standby enabled" else "Routerless BLE P2P disabled",
+                            )
+                        }
+                    },
+                    onStopP2pGroup = {
+                        MonitorService.start(this@MainActivity, MonitorService.ACTION_STOP_P2P)
+                        uiScope.launch {
+                            snackbarHostState.showSnackbar("Stopped temporary Wi-Fi Direct group")
+                        }
+                    },
+                    onRequestP2pPermissions = {
+                        val perms = BleGattP2pServer.requiredPermissions().toTypedArray()
+                        p2pPermissionsLauncher.launch(perms)
                     },
                 )
             }
@@ -169,9 +211,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasP2pPermissions(): Boolean =
+        BleGattP2pServer.requiredPermissions().all { perm ->
+            ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        }
+
     private suspend fun refreshNow(snackbarHostState: SnackbarHostState?) {
         MonitorStateBus.update { it.copy(refreshing = true) }
         val cfg = withContext(Dispatchers.IO) { configStore.load() }
+        val p2pPermsGranted = hasP2pPermissions()
+        MonitorStateBus.update {
+            it.copy(
+                p2p = it.p2p.copy(
+                    paired = cfg.hasBleKey,
+                    enabled = cfg.p2pEnabled,
+                    permissionsGranted = p2pPermsGranted,
+                ),
+            )
+        }
         if (!cfg.isConfigured) {
             MonitorStateBus.update {
                 it.copy(

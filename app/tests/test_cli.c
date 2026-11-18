@@ -203,6 +203,20 @@ static void test_tls_options(void) {
         char *argv[] = {"scrcpy", "--tls", "--list-encoders"};
         assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
     }
+
+    // 7. --tls-mdns works with --tls and fails without --tls
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls", "--tls-mdns", "s-0123456789abcdef"};
+        assert(scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+        assert(args.opts.tls);
+        assert(!strcmp(args.opts.tls_mdns, "s-0123456789abcdef"));
+    }
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--tls-mdns", "s-0123456789abcdef"};
+        assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+    }
 }
 
 int main(int argc, char *argv[]) {

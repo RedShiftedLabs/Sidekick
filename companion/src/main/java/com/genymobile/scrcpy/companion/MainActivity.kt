@@ -1,0 +1,270 @@
+package com.genymobile.scrcpy.companion
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.service.quicksettings.TileService
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.genymobile.scrcpy.companion.data.AdminClient
+import com.genymobile.scrcpy.companion.data.AdminConfig
+import com.genymobile.scrcpy.companion.data.AdminConfigStore
+import com.genymobile.scrcpy.companion.data.ConnectionState
+import com.genymobile.scrcpy.companion.data.MonitorStateBus
+import com.genymobile.scrcpy.companion.data.PairedClient
+import com.genymobile.scrcpy.companion.service.MonitorService
+import com.genymobile.scrcpy.companion.tile.ArmTileService
+import com.genymobile.scrcpy.companion.ui.CompanionApp
+import com.genymobile.scrcpy.companion.ui.theme.ScrcpyShieldTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var configStore: AdminConfigStore
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        startMonitorIfLinked()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        configStore = AdminConfigStore(this)
+
+        requestNotificationsAndStartMonitor()
+
+        setContent {
+            ScrcpyShieldTheme {
+                val snapshot by MonitorStateBus.snapshot.collectAsState()
+                val snackbarHostState = remember { SnackbarHostState() }
+                val uiScope = rememberCoroutineScope()
+                var actionBusy by remember { mutableStateOf(false) }
+
+                CompanionApp(
+                    snapshot = snapshot,
+                    snackbarHostState = snackbarHostState,
+                    actionBusy = actionBusy,
+                    onRefresh = {
+                        uiScope.launch { refreshNow(snackbarHostState) }
+                    },
+                    onSetArmed = { targetArmed ->
+                        uiScope.launch {
+                            actionBusy = true
+                            val ok = runAdminAction(
+                                snackbarHostState,
+                                successMsg = if (targetArmed) "Daemon armed" else "Kill switch engaged",
+                            ) { client ->
+                                val updated = client.setArmed(targetArmed)
+                                MonitorStateBus.update {
+                                    it.copy(connectionState = ConnectionState.ONLINE, status = updated, lastError = null)
+                                }
+                                requestTileRefresh()
+                            }
+                            if (ok) {
+                                refreshAuditQuietly()
+                            }
+                            actionBusy = false
+                        }
+                    },
+                    onKillSession = {
+                        uiScope.launch {
+                            actionBusy = true
+                            runAdminAction(snackbarHostState, successMsg = "Active session stopped") { client ->
+                                client.killSession()
+                                val updated = client.fetchStatus()
+                                val audit = client.fetchAudit(100)
+                                MonitorStateBus.update {
+                                    it.copy(
+                                        connectionState = ConnectionState.ONLINE,
+                                        status = updated,
+                                        auditEntries = audit,
+                                        lastError = null,
+                                    )
+                                }
+                                requestTileRefresh()
+                            }
+                            actionBusy = false
+                        }
+                    },
+                    onRevokeClient = { clientInfo: PairedClient ->
+                        uiScope.launch {
+                            actionBusy = true
+                            runAdminAction(snackbarHostState, successMsg = "Revoked ${clientInfo.label}") { client ->
+                                client.revokeClient(clientInfo.fingerprint)
+                                val updated = client.fetchStatus()
+                                val clients = client.fetchClients()
+                                val audit = client.fetchAudit(100)
+                                MonitorStateBus.update {
+                                    it.copy(
+                                        connectionState = ConnectionState.ONLINE,
+                                        status = updated,
+                                        clients = clients,
+                                        auditEntries = audit,
+                                        lastError = null,
+                                    )
+                                }
+                                requestTileRefresh()
+                            }
+                            actionBusy = false
+                        }
+                    },
+                    onSaveLinkConfig = { port, token ->
+                        uiScope.launch {
+                            withContext(Dispatchers.IO) {
+                                configStore.save(AdminConfig(port = port, token = token))
+                            }
+                            MonitorService.start(this@MainActivity, MonitorService.ACTION_RELOAD_CONFIG)
+                            refreshNow(snackbarHostState)
+                            snackbarHostState.showSnackbar("Saved local daemon link")
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        lifecycleScope.launch {
+            refreshNow(snackbarHostState = null)
+        }
+    }
+
+    private fun requestNotificationsAndStartMonitor() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        startMonitorIfLinked()
+    }
+
+    private fun startMonitorIfLinked() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (configStore.load().isConfigured) {
+                MonitorService.start(this@MainActivity, MonitorService.ACTION_START)
+            }
+        }
+    }
+
+    private suspend fun refreshNow(snackbarHostState: SnackbarHostState?) {
+        MonitorStateBus.update { it.copy(refreshing = true) }
+        val cfg = withContext(Dispatchers.IO) { configStore.load() }
+        if (!cfg.isConfigured) {
+            MonitorStateBus.update {
+                it.copy(
+                    connectionState = ConnectionState.UNLINKED,
+                    adminPort = cfg.port,
+                    status = null,
+                    clients = emptyList(),
+                    refreshing = false,
+                )
+            }
+            return
+        }
+
+        val err = withContext(Dispatchers.IO) {
+            try {
+                val client = AdminClient(cfg)
+                val status = client.fetchStatus()
+                val clients = client.fetchClients()
+                val audit = client.fetchAudit(100)
+                MonitorStateBus.update {
+                    it.copy(
+                        connectionState = ConnectionState.ONLINE,
+                        adminPort = cfg.port,
+                        status = status,
+                        clients = clients,
+                        auditEntries = audit,
+                        lastError = null,
+                        refreshing = false,
+                    )
+                }
+                requestTileRefresh()
+                null
+            } catch (_: Exception) {
+                MonitorStateBus.update {
+                    it.copy(
+                        connectionState = ConnectionState.OFFLINE,
+                        adminPort = cfg.port,
+                        status = null,
+                        lastError = "Daemon unreachable on 127.0.0.1:${cfg.port}",
+                        refreshing = false,
+                    )
+                }
+                "Could not reach local daemon on 127.0.0.1:${cfg.port}"
+            }
+        }
+        if (err != null && snackbarHostState != null) {
+            snackbarHostState.showSnackbar(err)
+        }
+    }
+
+    private suspend fun refreshAuditQuietly() {
+        withContext(Dispatchers.IO) {
+            val cfg = configStore.load()
+            if (cfg.isConfigured) {
+                runCatching { AdminClient(cfg).fetchAudit(100) }.onSuccess { audit ->
+                    MonitorStateBus.update { it.copy(auditEntries = audit) }
+                }
+            }
+        }
+    }
+
+    private suspend fun runAdminAction(
+        snackbarHostState: SnackbarHostState,
+        successMsg: String,
+        block: (AdminClient) -> Unit,
+    ): Boolean {
+        val error = withContext(Dispatchers.IO) {
+            val cfg = configStore.load()
+            if (!cfg.isConfigured) {
+                return@withContext "Companion app is not linked"
+            }
+            try {
+                block(AdminClient(cfg))
+                null
+            } catch (_: Exception) {
+                "Action failed — check daemon connection"
+            }
+        }
+        return if (error != null) {
+            snackbarHostState.showSnackbar(error)
+            false
+        } else {
+            snackbarHostState.showSnackbar(successMsg)
+            true
+        }
+    }
+
+    private fun requestTileRefresh() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, ArmTileService::class.java),
+            )
+        }
+    }
+}

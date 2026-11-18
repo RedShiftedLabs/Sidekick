@@ -1,23 +1,29 @@
 package com.genymobile.scrcpy.net;
 
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStreamWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
@@ -113,6 +119,20 @@ public final class TlsGate implements Closeable {
     private volatile String assemblyFingerprint;
     private volatile Map<String, byte[]> pinnedFingerprints = Collections.emptyMap();
     private volatile Map<String, String> pinnedLabels = Collections.emptyMap();
+    private volatile AuditLog auditLog;
+
+    private static final class UnpairedClientException extends CertificateException {
+        private final String fingerprintHex;
+
+        UnpairedClientException(String fingerprintHex) {
+            super("Unpaired client key: " + fingerprintHex);
+            this.fingerprintHex = fingerprintHex;
+        }
+
+        String getFingerprintHex() {
+            return fingerprintHex;
+        }
+    }
 
     public TlsGate(String bindAddress, int port, File keystoreFile, char[] keystorePassword,
                    File clientsFile, File armedFile, Log log) throws IOException, GeneralSecurityException {
@@ -153,6 +173,10 @@ public final class TlsGate implements Closeable {
 
     public int getLocalPort() {
         return serverSocket.getLocalPort();
+    }
+
+    public void setAuditLog(AuditLog auditLog) {
+        this.auditLog = auditLog;
     }
 
     public void setAccepting(boolean accepting) {
@@ -221,7 +245,7 @@ public final class TlsGate implements Closeable {
                     }
                 }
                 if (!matched) {
-                    throw new CertificateException("Unpaired client key: " + toHex(actualFp));
+                    throw new UnpairedClientException(toHex(actualFp));
                 }
             }
 
@@ -276,7 +300,57 @@ public final class TlsGate implements Closeable {
         pinnedLabels = Collections.unmodifiableMap(labels);
     }
 
-    private boolean isArmed() {
+    public synchronized Map<String, String> getAuthorizedClients() {
+        try {
+            reloadAuthorizedClients();
+        } catch (IOException ignored) {
+            // return last known or empty map
+        }
+        return pinnedLabels;
+    }
+
+    public synchronized boolean revokeClient(String fingerprintHex) throws IOException {
+        if (fingerprintHex == null || clientsFile == null || !clientsFile.isFile()) {
+            return false;
+        }
+        String target = fingerprintHex.replace(":", "").toLowerCase(Locale.US);
+        if (target.length() != 64) {
+            return false;
+        }
+
+        List<String> keptLines = new ArrayList<>();
+        boolean removed = false;
+        String removedLabel = "";
+        try (BufferedReader br = new BufferedReader(new FileReader(clientsFile))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    keptLines.add(line);
+                    continue;
+                }
+                String[] parts = trimmed.split("\\s+", 2);
+                String hex = parts[0].replace(":", "").toLowerCase(Locale.US);
+                if (hex.equals(target)) {
+                    removed = true;
+                    removedLabel = parts.length > 1 ? parts[1].trim() : "paired-client";
+                    continue;
+                }
+                keptLines.add(line);
+            }
+        }
+
+        if (!removed) {
+            return false;
+        }
+
+        writeFileAtomically(clientsFile, keptLines);
+        reloadAuthorizedClients();
+        recordAudit(AuditLog.TYPE_CLIENT_REVOKED, "local", removedLabel, target, "Paired client revoked");
+        return true;
+    }
+
+    public boolean isArmed() {
         if (armedFile == null) {
             return true;
         }
@@ -289,6 +363,60 @@ public final class TlsGate implements Closeable {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    public synchronized void setArmed(boolean armed) throws IOException {
+        if (armedFile == null) {
+            return;
+        }
+        writeFileAtomically(armedFile, Collections.singletonList(armed ? "1" : "0"));
+        if (!armed) {
+            drainReadyQueue();
+        }
+        recordAudit(armed ? AuditLog.TYPE_ARMED : AuditLog.TYPE_DISARMED, "local", "", "",
+                armed ? "Daemon armed" : "Kill switch engaged");
+    }
+
+    private static void writeFileAtomically(File target, List<String> lines) throws IOException {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(tmp, false), StandardCharsets.UTF_8))) {
+            for (String line : lines) {
+                bw.write(line);
+                bw.newLine();
+            }
+        }
+        tmp.setReadable(false, false);
+        tmp.setReadable(true, true);
+        tmp.setWritable(false, false);
+        tmp.setWritable(true, true);
+        if (!tmp.renameTo(target)) {
+            try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(target, false), StandardCharsets.UTF_8))) {
+                for (String line : lines) {
+                    bw.write(line);
+                    bw.newLine();
+                }
+            }
+            tmp.delete();
+        }
+    }
+
+    private void recordAudit(String type, String ip, String label, String fp, String detail) {
+        AuditLog al = this.auditLog;
+        if (al != null) {
+            al.record(type, ip, label, fp, detail);
+        }
+    }
+
+    private static String extractUnpairedFingerprint(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 8) {
+            if (cur instanceof UnpairedClientException) {
+                return ((UnpairedClientException) cur).getFingerprintHex();
+            }
+            cur = cur.getCause();
+        }
+        return null;
     }
 
     private void acceptLoop() {
@@ -304,12 +432,18 @@ public final class TlsGate implements Closeable {
             }
 
             String ip = raw.getInetAddress() != null ? raw.getInetAddress().getHostAddress() : "unknown";
-            if (!accepting || !isArmed()) {
+            if (!isArmed()) {
+                recordAudit(AuditLog.TYPE_REJECTED_DISARMED, ip, "", "", "Connection rejected while disarmed");
+                closeQuietly(raw);
+                continue;
+            }
+            if (!accepting) {
                 closeQuietly(raw);
                 continue;
             }
 
             if (isRateLimited(ip)) {
+                recordAudit(AuditLog.TYPE_REJECTED_RATE_LIMIT, ip, "", "", "Connection dropped by IP backoff");
                 closeQuietly(raw);
                 continue;
             }
@@ -334,6 +468,7 @@ public final class TlsGate implements Closeable {
             Certificate[] peerCerts = socket.getSession().getPeerCertificates();
             if (peerCerts == null || peerCerts.length != 1 || !(peerCerts[0] instanceof X509Certificate)) {
                 recordFailure(ip);
+                recordAudit(AuditLog.TYPE_REJECTED_HANDSHAKE, ip, "", "", "Missing client certificate");
                 closeQuietly(socket);
                 return;
             }
@@ -350,6 +485,7 @@ public final class TlsGate implements Closeable {
             if (role < ROLE_VIDEO || role > ROLE_CONTROL) {
                 log.warn("Invalid stream role " + role + " from " + ip);
                 recordFailure(ip);
+                recordAudit(AuditLog.TYPE_REJECTED_ROLE, ip, "", fpHex, "Invalid stream role " + role);
                 closeQuietly(socket);
                 return;
             }
@@ -365,6 +501,12 @@ public final class TlsGate implements Closeable {
             }
         } catch (IOException | GeneralSecurityException e) {
             recordFailure(ip);
+            String unpairedFp = extractUnpairedFingerprint(e);
+            if (unpairedFp != null) {
+                recordAudit(AuditLog.TYPE_REJECTED_UNPAIRED, ip, "", unpairedFp, "Unpaired client key rejected");
+            } else {
+                recordAudit(AuditLog.TYPE_REJECTED_HANDSHAKE, ip, "", "", e.getMessage());
+            }
             log.warn("Rejected TLS connection from " + ip + ": " + e.getMessage());
             closeQuietly(socket);
         }

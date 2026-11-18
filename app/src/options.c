@@ -98,6 +98,7 @@ const struct scrcpy_options scrcpy_options_default = {
     .tcpip_dst = NULL,
     .tls = false,
     .tls_dst = NULL,
+    .tls_mdns = NULL,
     .tls_pin = NULL,
     .tls_cert = NULL,
     .tls_key = NULL,

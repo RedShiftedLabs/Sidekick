@@ -113,6 +113,7 @@ enum {
   OPT_NO_TERMINAL_TITLE,
   OPT_HWDEC,
   OPT_TLS,
+  OPT_TLS_MDNS,
   OPT_TLS_PIN,
   OPT_TLS_CERT,
   OPT_TLS_KEY,
@@ -942,6 +943,13 @@ static const struct sc_option options[] = {
         .longopt = "tls-key",
         .argdesc = "path",
         .text = "Client private key PEM path for --tls mutual authentication.",
+    },
+    {
+        .longopt_id = OPT_TLS_MDNS,
+        .longopt = "tls-mdns",
+        .argdesc = "name",
+        .text = "Anonymous mDNS instance name to discover for --tls "
+                "(overrides mdns_name in config).",
     },
     {
         .longopt_id = OPT_TLS_PIN,
@@ -2961,6 +2969,9 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
       opts->tls = true;
       opts->tls_dst = optarg;
       break;
+    case OPT_TLS_MDNS:
+      opts->tls_mdns = optarg;
+      break;
     case OPT_TLS_PIN:
       opts->tls_pin = optarg;
       break;
@@ -2985,8 +2996,9 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
   // If a TCP/IP address is provided, then tcpip must be enabled
   assert(opts->tcpip || !opts->tcpip_dst);
 
-  if ((opts->tls_pin || opts->tls_cert || opts->tls_key) && !opts->tls) {
-    LOGE("--tls-pin, --tls-cert, and --tls-key require --tls");
+  if ((opts->tls_pin || opts->tls_cert || opts->tls_key || opts->tls_mdns) &&
+      !opts->tls) {
+    LOGE("--tls-pin, --tls-cert, --tls-key, and --tls-mdns require --tls");
     return false;
   }
 

@@ -2,13 +2,14 @@
 # One-time USB pairing & persistent mTLS 1.3 daemon manager for scrcpy (macOS -> Android).
 #
 # Usage:
-#   scripts/scrcpy-tls-pair.sh pair   [-s SERIAL] [--port 27183] [--turn-screen-off]
-#   scripts/scrcpy-tls-pair.sh start  [-s SERIAL] [--port 27183] [--turn-screen-off]
-#   scripts/scrcpy-tls-pair.sh stop   [-s SERIAL]
-#   scripts/scrcpy-tls-pair.sh arm    [-s SERIAL]
-#   scripts/scrcpy-tls-pair.sh disarm [-s SERIAL]
-#   scripts/scrcpy-tls-pair.sh revoke <fingerprint-prefix|all> [-s SERIAL]
-#   scripts/scrcpy-tls-pair.sh status [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh pair      [-s SERIAL] [--port 27183] [--admin-port 27184] [--turn-screen-off]
+#   scripts/scrcpy-tls-pair.sh start     [-s SERIAL] [--port 27183] [--admin-port 27184] [--turn-screen-off]
+#   scripts/scrcpy-tls-pair.sh companion [-s SERIAL] [--admin-port 27184]
+#   scripts/scrcpy-tls-pair.sh stop      [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh arm       [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh disarm    [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh revoke    <fingerprint-prefix|all> [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh status    [-s SERIAL]
 
 set -euo pipefail
 
@@ -16,6 +17,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 SERVER_BIN="${SCRCPY_SERVER_PATH:-$REPO_ROOT/build/server/scrcpy-server}"
+COMPANION_APK="${SCRCPY_COMPANION_APK:-$REPO_ROOT/companion/build/outputs/apk/debug/companion-debug.apk}"
+COMPANION_PKG="com.genymobile.scrcpy.companion"
 SERVER_VERSION="5.0.1"
 
 REMOTE_DIR="/data/local/tmp/scrcpy-tls"
@@ -41,6 +44,7 @@ fi
 
 SERIAL=""
 PORT="27183"
+ADMIN_PORT="27184"
 CONTROL_GROUPS="core,clipboard,uhid,app"
 TURN_SCREEN_OFF="false"
 
@@ -52,6 +56,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --port)
             PORT="$2"
+            shift 2
+            ;;
+        --admin-port)
+            ADMIN_PORT="$2"
             shift 2
             ;;
         --control-groups)
@@ -123,8 +131,63 @@ stop_daemon() {
     pkill -f '[c]om.genymobile.scrcpy.Server.*tls_port=' 2>/dev/null || true"
 }
 
+ensure_stage3_metadata() {
+    # Ensure anonymous mDNS name exists on device & in local config (never leaks device model/user)
+    local mdns_name
+    mdns_name="$(adb_cmd shell "cat '$REMOTE_DIR/mdns_name' 2>/dev/null" | tr -d '\r\n')"
+    if [[ -z "$mdns_name" ]]; then
+        mdns_name="s-$(openssl rand -hex 8)"
+        adb_cmd shell "printf '%s\n' '$mdns_name' > '$REMOTE_DIR/mdns_name' && chmod 600 '$REMOTE_DIR/mdns_name'"
+    fi
+
+    # Ensure 256-bit loopback companion token exists on device (piped over stdin; never in argv or logs)
+    if ! adb_cmd shell "[ -s '$REMOTE_DIR/companion.token' ]" 2>/dev/null; then
+        local token
+        token="$(openssl rand -hex 32)"
+        printf '%s\n' "$token" | adb_cmd shell "umask 077 && cat > '$REMOTE_DIR/companion.token' && chmod 600 '$REMOTE_DIR/companion.token'"
+        unset token
+    fi
+
+    # Sync mdns_name into local Mac config if present
+    if [[ -f "$LOCAL_DIR/config" ]]; then
+        if grep -q '^mdns_name=' "$LOCAL_DIR/config"; then
+            sed -i '' "s/^mdns_name=.*/mdns_name=${mdns_name}/" "$LOCAL_DIR/config"
+        else
+            printf 'mdns_name=%s\n' "$mdns_name" >> "$LOCAL_DIR/config"
+        fi
+        chmod 600 "$LOCAL_DIR/config"
+    fi
+
+    echo "$mdns_name"
+}
+
+provision_companion_app() {
+    if [[ ! -f "$COMPANION_APK" ]]; then
+        echo "Note: Companion APK not found at $COMPANION_APK (run ./gradlew :companion:assembleDebug to build)."
+        return 0
+    fi
+    echo "Installing hardened Material 3 companion app over USB..."
+    adb_cmd install -r "$COMPANION_APK" >/dev/null
+    adb_cmd shell "pm grant '$COMPANION_PKG' android.permission.POST_NOTIFICATIONS 2>/dev/null || true"
+
+    # Provision loopback admin port + 256-bit bearer token into app-private storage via run-as over stdin (zero exported components, never in remote argv)
+    local token
+    token="$(adb_cmd shell "cat '$REMOTE_DIR/companion.token' 2>/dev/null" | tr -d '\r\n')"
+    if [[ -n "$token" ]]; then
+        if printf 'port=%s\ntoken=%s\n' "$ADMIN_PORT" "$token" \
+            | adb_cmd shell "run-as '$COMPANION_PKG' sh -c 'umask 077 && mkdir -p files && cat > files/admin_config.properties && chmod 600 files/admin_config.properties'" 2>/dev/null; then
+            echo "Companion app linked privately to loopback 127.0.0.1:$ADMIN_PORT."
+        else
+            echo "Note: run-as unavailable (release APK). Link manually inside Scrcpy Shield -> Key icon."
+        fi
+    fi
+    unset token
+}
+
 start_daemon() {
     stop_daemon
+    local mdns_name
+    mdns_name="$(ensure_stage3_metadata)"
     adb_cmd shell "cat > '$REMOTE_DIR/start-daemon.sh' << 'EOF'
 #!/system/bin/sh
 umask 077
@@ -140,6 +203,10 @@ nohup app_process / com.genymobile.scrcpy.Server $SERVER_VERSION \
   tls_keystore_pass_file=$REMOTE_DIR/keystore.pass \
   tls_clients=$REMOTE_DIR/clients.txt \
   tls_armed_file=$REMOTE_DIR/armed \
+  tls_mdns_name=$mdns_name \
+  tls_admin_port=$ADMIN_PORT \
+  tls_admin_token_file=$REMOTE_DIR/companion.token \
+  tls_audit_file=$REMOTE_DIR/audit.jsonl \
   </dev/null >$REMOTE_DIR/daemon.log 2>&1 &
 echo \$! > $REMOTE_DIR/daemon.pid
 EOF
@@ -154,7 +221,7 @@ sh '$REMOTE_DIR/start-daemon.sh'"
         adb_cmd shell "cat '$REMOTE_DIR/daemon.log' 2>/dev/null" >&2
         exit 1
     fi
-    echo "Persistent TLS 1.3 daemon started (PID $pid) on port $PORT."
+    echo "Persistent TLS 1.3 daemon started (PID $pid) on port $PORT (mDNS: $mdns_name, loopback admin: 127.0.0.1:$ADMIN_PORT)."
 }
 
 case "$CMD" in
@@ -231,7 +298,7 @@ case "$CMD" in
         adb_cmd push "$TMPDIR_WORK/armed" "$REMOTE_DIR/armed" >/dev/null
         adb_cmd shell "chmod 600 '$REMOTE_DIR/server.p12' '$REMOTE_DIR/keystore.pass' '$REMOTE_DIR/clients.txt' '$REMOTE_DIR/armed' && chmod 644 '$REMOTE_DIR/scrcpy-server.jar'"
 
-        # 4. Write Mac client config
+        # 4. Write Mac client config (mdns_name populated by start_daemon)
         PHONE_IP="$(get_phone_wifi_ip)"
         cat > "$LOCAL_DIR/config" << EOF
 # scrcpy pinned mTLS 1.3 client configuration (paired over USB)
@@ -245,19 +312,23 @@ keychain_account=${KEYCHAIN_ACCOUNT}
 EOF
         chmod 600 "$LOCAL_DIR/config"
 
-        # 5. Start persistent daemon
+        # 5. Start persistent daemon & install/link companion app
         start_daemon
+        provision_companion_app
 
+        MDNS_NAME_OUT="$(adb_cmd shell "cat '$REMOTE_DIR/mdns_name' 2>/dev/null" | tr -d '\r\n')"
         echo ""
         echo "=== USB Pairing Complete ==="
-        echo "Phone Wi-Fi IP     : ${PHONE_IP:-<not detected - pass --tls=IP:$PORT>}"
+        echo "Anonymous mDNS ID  : ${MDNS_NAME_OUT}"
+        echo "Phone Wi-Fi IP     : ${PHONE_IP:-<not detected - zero-IP mDNS discovery enabled>}"
         echo "TLS Port           : $PORT"
+        echo "Loopback Admin Port: 127.0.0.1:$ADMIN_PORT"
         echo "Server SPKI SHA-256: $SERVER_FP"
         echo "Client SPKI SHA-256: $CLIENT_FP"
         echo "Control groups     : $CONTROL_GROUPS"
         echo "Client config      : $LOCAL_DIR/config"
         echo ""
-        echo "You can now unplug USB and mirror anytime with:"
+        echo "You can now unplug USB and mirror anytime with (zero-IP mDNS):"
         echo "  ./run build --tls"
         echo "Or with the phone's physical screen off:"
         echo "  ./run build --tls --turn-screen-off"
@@ -270,6 +341,13 @@ EOF
             adb_cmd shell "chmod 644 '$REMOTE_DIR/scrcpy-server.jar'"
         fi
         start_daemon
+        provision_companion_app
+        ;;
+
+    companion)
+        require_usb_device
+        ensure_stage3_metadata >/dev/null
+        provision_companion_app
         ;;
 
     stop)

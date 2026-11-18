@@ -117,11 +117,18 @@ public final class DesktopConnection implements Closeable {
     private final StreamWriter videoWriter;
     private final StreamWriter audioWriter;
     private final ControlChannel controlChannel;
+    private final String peerLabel;
+    private final String peerFingerprint;
+    private final String peerAddress;
 
-    private DesktopConnection(Transport video, Transport audio, Transport control, ControlPolicy policy) throws IOException {
+    private DesktopConnection(Transport video, Transport audio, Transport control, ControlPolicy policy,
+                              String peerLabel, String peerFingerprint, String peerAddress) throws IOException {
         this.video = video;
         this.audio = audio;
         this.control = control;
+        this.peerLabel = peerLabel;
+        this.peerFingerprint = peerFingerprint;
+        this.peerAddress = peerAddress;
 
         videoWriter = video != null ? video.writer() : null;
         audioWriter = audio != null ? audio.writer() : null;
@@ -208,7 +215,7 @@ public final class DesktopConnection implements Closeable {
 
         return new DesktopConnection(videoSocket != null ? new LocalTransport(videoSocket) : null,
                 audioSocket != null ? new LocalTransport(audioSocket) : null,
-                controlSocket != null ? new LocalTransport(controlSocket) : null, policy);
+                controlSocket != null ? new LocalTransport(controlSocket) : null, policy, null, null, null);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -231,6 +238,8 @@ public final class DesktopConnection implements Closeable {
         int remaining = (video ? 1 : 0) + (audio ? 1 : 0) + (control ? 1 : 0);
 
         String fingerprint = null;
+        String label = null;
+        String address = null;
         long deadline = 0;
         boolean assembled = false;
         try {
@@ -259,6 +268,8 @@ public final class DesktopConnection implements Closeable {
 
                 if (fingerprint == null) {
                     fingerprint = peer.fingerprint;
+                    label = peer.label;
+                    address = peer.address;
                     deadline = System.currentTimeMillis() + SESSION_ASSEMBLY_TIMEOUT_MS;
                     // Lock session assembly to this pinned key while remaining sockets connect
                     gate.setAssemblyFingerprint(fingerprint);
@@ -305,7 +316,7 @@ public final class DesktopConnection implements Closeable {
                 }
             }
 
-            return new DesktopConnection(videoT, audioT, controlT, policy);
+            return new DesktopConnection(videoT, audioT, controlT, policy, label, fingerprint, address);
         } catch (IOException | RuntimeException e) {
             closeAll(sockets);
             gate.resetAssembly();
@@ -386,5 +397,17 @@ public final class DesktopConnection implements Closeable {
 
     public ControlChannel getControlChannel() {
         return controlChannel;
+    }
+
+    public String getPeerLabel() {
+        return peerLabel;
+    }
+
+    public String getPeerFingerprint() {
+        return peerFingerprint;
+    }
+
+    public String getPeerAddress() {
+        return peerAddress;
     }
 }

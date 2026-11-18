@@ -57,6 +57,7 @@ src = [
     'src/util/intmap.c',
     'src/util/intr.c',
     'src/util/log.c',
+    'src/util/mdns_macos.c',
     'src/util/memory.c',
     'src/util/net.c',
     'src/util/net_intr.c',
@@ -224,6 +225,11 @@ if get_option('buildtype') == 'debug'
             'src/util/log.c',
             'src/util/net.c',
             'src/util/tls.c',
+        ]],
+        ['test_mdns', [
+            'tests/test_mdns.c',
+            'src/util/log.c',
+            'src/util/mdns_macos.c',
         ]],
         ['test_demuxer', [
             'tests/test_demuxer.c',

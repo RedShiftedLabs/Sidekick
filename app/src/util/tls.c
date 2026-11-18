@@ -164,6 +164,9 @@ sc_tls_config_load(const char *path, struct sc_tls_config *out) {
         if (!strcmp(key, "host")) {
             free(out->host);
             out->host = strdup(val);
+        } else if (!strcmp(key, "mdns_name")) {
+            free(out->mdns_name);
+            out->mdns_name = strdup(val);
         } else if (!strcmp(key, "port")) {
             char *end = NULL;
             long p = strtol(val, &end, 10);
@@ -195,6 +198,7 @@ sc_tls_config_load(const char *path, struct sc_tls_config *out) {
 void
 sc_tls_config_destroy(struct sc_tls_config *cfg) {
     free(cfg->host);
+    free(cfg->mdns_name);
     free(cfg->pin);
     free(cfg->cert_path);
     free(cfg->key_path);

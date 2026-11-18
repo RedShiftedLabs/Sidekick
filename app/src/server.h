@@ -66,6 +66,7 @@ struct sc_server_params {
     const char *tcpip_dst;
     bool tls;
     const char *tls_dst;
+    const char *tls_mdns;
     const char *tls_pin;
     const char *tls_cert;
     const char *tls_key;

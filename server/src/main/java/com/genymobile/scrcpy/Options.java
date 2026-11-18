@@ -95,6 +95,10 @@ public class Options {
     private String tlsKeystorePassFile;
     private String tlsClients;
     private String tlsArmedFile;
+    private String tlsMdnsName;
+    private int tlsAdminPort;
+    private String tlsAdminTokenFile;
+    private String tlsAuditFile;
     private int controlGroups = ControlPolicy.GROUP_ALL;
     private boolean turnScreenOff;
 
@@ -352,6 +356,22 @@ public class Options {
 
     public String getTlsArmedFile() {
         return tlsArmedFile;
+    }
+
+    public String getTlsMdnsName() {
+        return tlsMdnsName;
+    }
+
+    public int getTlsAdminPort() {
+        return tlsAdminPort;
+    }
+
+    public String getTlsAdminTokenFile() {
+        return tlsAdminTokenFile;
+    }
+
+    public String getTlsAuditFile() {
+        return tlsAuditFile;
     }
 
     public int getControlGroups() {
@@ -641,6 +661,28 @@ public class Options {
                 case "tls_armed_file":
                     if (!value.isEmpty()) {
                         options.tlsArmedFile = value;
+                    }
+                    break;
+                case "tls_mdns_name":
+                    if (!value.isEmpty()) {
+                        options.tlsMdnsName = value;
+                    }
+                    break;
+                case "tls_admin_port":
+                    int adminPort = Integer.parseInt(value);
+                    if (adminPort < 1 || adminPort > 65535) {
+                        throw new IllegalArgumentException("Invalid tls_admin_port: " + adminPort);
+                    }
+                    options.tlsAdminPort = adminPort;
+                    break;
+                case "tls_admin_token_file":
+                    if (!value.isEmpty()) {
+                        options.tlsAdminTokenFile = value;
+                    }
+                    break;
+                case "tls_audit_file":
+                    if (!value.isEmpty()) {
+                        options.tlsAuditFile = value;
                     }
                     break;
                 case "control_groups":

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Scrcpy Shield</string>
+    <string name="tile_label">Mirroring</string>
+    <string name="tile_subtitle_armed">Armed</string>
+    <string name="tile_subtitle_disarmed">Kill switch on</string>
+    <string name="tile_subtitle_offline">Offline</string>
+    <string name="tile_subtitle_unlinked">Not linked</string>
+    <string name="channel_session_name">Active Mirroring Session</string>
+    <string name="channel_session_desc">Persistent indicator while a paired client is actively mirroring this device.</string>
+    <string name="channel_monitor_name">Daemon Status Monitor</string>
+    <string name="channel_monitor_desc">Low-priority background monitor connected to the local scrcpy TLS daemon.</string>
+    <string name="channel_alerts_name">Security Alerts</string>
+    <string name="channel_alerts_desc">Alerts when an unpaired or blocked client attempts to connect.</string>
+</resources>

@@ -15,6 +15,9 @@ import com.genymobile.scrcpy.device.Device;
 import com.genymobile.scrcpy.device.Streamer;
 import com.genymobile.scrcpy.model.ConfigurationException;
 import com.genymobile.scrcpy.model.NewDisplay;
+import com.genymobile.scrcpy.net.AdminServer;
+import com.genymobile.scrcpy.net.AuditLog;
+import com.genymobile.scrcpy.net.MdnsAdvertiser;
 import com.genymobile.scrcpy.net.TlsGate;
 import com.genymobile.scrcpy.opengl.OpenGLRunner;
 import com.genymobile.scrcpy.util.Ln;
@@ -33,6 +36,7 @@ import android.os.Looper;
 import android.system.Os;
 
 import java.io.BufferedReader;
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
@@ -41,7 +45,10 @@ import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class Server {
 
@@ -262,6 +269,155 @@ public final class Server {
         }
     }
 
+    private static final class ActiveSession {
+        private final DesktopConnection connection;
+        private final String label;
+        private final String fingerprint;
+        private final String remoteIp;
+        private final long startedAtMs;
+
+        ActiveSession(DesktopConnection connection) {
+            this.connection = connection;
+            this.label = connection.getPeerLabel() != null ? connection.getPeerLabel() : "paired-client";
+            this.fingerprint = connection.getPeerFingerprint() != null ? connection.getPeerFingerprint() : "";
+            this.remoteIp = connection.getPeerAddress() != null ? connection.getPeerAddress() : "unknown";
+            this.startedAtMs = System.currentTimeMillis();
+        }
+
+        AdminServer.SessionSnapshot toSnapshot() {
+            return new AdminServer.SessionSnapshot(label, AuditLog.abbreviateFingerprint(fingerprint), remoteIp, startedAtMs);
+        }
+
+        void terminate() {
+            try {
+                connection.shutdown();
+            } catch (IOException ignored) {
+                // ignore
+            }
+            try {
+                connection.close();
+            } catch (IOException ignored) {
+                // ignore
+            }
+        }
+    }
+
+    private static AdminServer.Controller createAdminController(
+            TlsGate gate, MdnsAdvertiser mdns, AuditLog auditLog,
+            AtomicReference<ActiveSession> activeSessionRef, AtomicBoolean lastKnownArmed, long daemonStartedAtMs) {
+        return new AdminServer.Controller() {
+            @Override
+            public boolean isArmed() {
+                return gate.isArmed();
+            }
+
+            @Override
+            public void setArmed(boolean armed) throws IOException {
+                lastKnownArmed.set(armed);
+                gate.setArmed(armed);
+                if (mdns != null) {
+                    mdns.setEnabled(armed);
+                }
+                if (!armed) {
+                    killActiveSession();
+                }
+            }
+
+            @Override
+            public int getTlsPort() {
+                return gate.getLocalPort();
+            }
+
+            @Override
+            public String getMdnsName() {
+                return mdns != null ? mdns.getInstanceName() : "";
+            }
+
+            @Override
+            public long getStartedAtMs() {
+                return daemonStartedAtMs;
+            }
+
+            @Override
+            public AdminServer.SessionSnapshot getActiveSession() {
+                ActiveSession cur = activeSessionRef.get();
+                return cur != null ? cur.toSnapshot() : null;
+            }
+
+            @Override
+            public boolean killActiveSession() {
+                ActiveSession cur = activeSessionRef.getAndSet(null);
+                if (cur == null) {
+                    return false;
+                }
+                Ln.i("Kill switch terminating active session from \"" + cur.label + "\" (" + cur.remoteIp + ")");
+                auditLog.record(AuditLog.TYPE_SESSION_KILLED, cur.remoteIp, cur.label, cur.fingerprint,
+                        "Active session terminated by kill switch");
+                cur.terminate();
+                return true;
+            }
+
+            @Override
+            public Map<String, String> listAuthorizedClients() {
+                return gate.getAuthorizedClients();
+            }
+
+            @Override
+            public boolean revokeClient(String fingerprintHex) throws IOException {
+                boolean removed = gate.revokeClient(fingerprintHex);
+                if (removed) {
+                    ActiveSession cur = activeSessionRef.get();
+                    if (cur != null && fingerprintHex.equalsIgnoreCase(cur.fingerprint)) {
+                        killActiveSession();
+                    }
+                }
+                return removed;
+            }
+        };
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private static Thread startArmedWatchdog(TlsGate gate, MdnsAdvertiser mdns, AuditLog auditLog,
+                                             AdminServer adminServer, AdminServer.Controller adminCtrl,
+                                             AtomicReference<ActiveSession> activeSessionRef, AtomicBoolean lastKnownArmed) {
+        Thread watchdog = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                boolean nowArmed = gate.isArmed();
+                if (lastKnownArmed.getAndSet(nowArmed) != nowArmed) {
+                    if (mdns != null) {
+                        mdns.setEnabled(nowArmed);
+                    }
+                    auditLog.record(nowArmed ? AuditLog.TYPE_ARMED : AuditLog.TYPE_DISARMED, "usb", "", "",
+                            nowArmed ? "Armed via USB control file" : "Disarmed via USB control file");
+                    if (!nowArmed) {
+                        adminCtrl.killActiveSession();
+                    }
+                    if (adminServer != null) {
+                        adminServer.notifyStateChanged();
+                    }
+                }
+                // If an active session's client key was revoked externally over USB, terminate it immediately
+                ActiveSession cur = activeSessionRef.get();
+                if (cur != null && !cur.fingerprint.isEmpty() && !gate.getAuthorizedClients().containsKey(cur.fingerprint)) {
+                    Ln.i("Active client revoked externally, terminating session from \"" + cur.label + "\"");
+                    adminCtrl.killActiveSession();
+                    if (adminServer != null) {
+                        adminServer.notifyStateChanged();
+                    }
+                }
+            }
+        }, "tls-armed-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        return watchdog;
+    }
+
     private static void scrcpyTlsDaemon(Options options) throws IOException, GeneralSecurityException, ConfigurationException {
         validatePlatformOptions(options);
 
@@ -274,6 +430,7 @@ public final class Server {
         File keystoreFile = new File(keystorePath);
         File clientsFile = new File(clientsPath);
         File armedFile = options.getTlsArmedFile() != null ? new File(options.getTlsArmedFile()) : null;
+        File auditFile = options.getTlsAuditFile() != null ? new File(options.getTlsAuditFile()) : null;
 
         Workarounds.apply();
         // Initialize clipboard manager on the main thread before starting the daemon loop
@@ -296,6 +453,7 @@ public final class Server {
             }
         };
 
+        AuditLog auditLog = new AuditLog(auditFile);
         char[] password = readPasswordFile(options.getTlsKeystorePassFile());
         TlsGate gate;
         try {
@@ -303,6 +461,38 @@ public final class Server {
         } finally {
             Arrays.fill(password, '\0');
         }
+        gate.setAuditLog(auditLog);
+
+        MdnsAdvertiser mdns = null;
+        if (options.getTlsMdnsName() != null) {
+            try {
+                mdns = new MdnsAdvertiser(options.getTlsMdnsName(), gate.getLocalPort(), tlsLog);
+                mdns.setEnabled(gate.isArmed());
+                Ln.i("Advertising anonymous mDNS service " + mdns.getInstanceName() + "." + MdnsAdvertiser.SERVICE_TYPE
+                        + " -> port " + gate.getLocalPort());
+            } catch (IOException | IllegalArgumentException e) {
+                Ln.w("Failed to start mDNS advertiser (falling back to static IP): " + e.getMessage());
+            }
+        }
+
+        long daemonStartedAtMs = System.currentTimeMillis();
+        AtomicReference<ActiveSession> activeSessionRef = new AtomicReference<>();
+        AtomicBoolean lastKnownArmed = new AtomicBoolean(gate.isArmed());
+        AdminServer.Controller adminCtrl = createAdminController(gate, mdns, auditLog, activeSessionRef, lastKnownArmed, daemonStartedAtMs);
+
+        AdminServer adminServer = null;
+        if (options.getTlsAdminPort() > 0 && options.getTlsAdminTokenFile() != null) {
+            try {
+                adminServer = new AdminServer(options.getTlsAdminPort(), new File(options.getTlsAdminTokenFile()), adminCtrl, auditLog, tlsLog);
+                Ln.i("Loopback companion admin API listening on 127.0.0.1:" + adminServer.getLocalPort());
+            } catch (IOException e) {
+                Ln.w("Failed to start loopback admin API: " + e.getMessage());
+            }
+        }
+
+        Thread watchdog = startArmedWatchdog(gate, mdns, auditLog, adminServer, adminCtrl, activeSessionRef, lastKnownArmed);
+        MdnsAdvertiser finalMdns = mdns;
+        AdminServer finalAdmin = adminServer;
 
         boolean camera = options.getVideoSource() == VideoSource.CAMERA;
         ControlPolicy policy = new ControlPolicy(options.getControlGroups(), camera);
@@ -311,59 +501,100 @@ public final class Server {
                 + (options.getTlsBind() != null ? options.getTlsBind() : "0.0.0.0")
                 + ":" + gate.getLocalPort());
 
-        Thread daemonThread = new Thread(() -> {
-            try {
-                while (!Thread.currentThread().isInterrupted()) {
-                    DesktopConnection connection = null;
-                    try {
-                        connection = DesktopConnection.openTls(gate, options.getVideo(), options.getAudio(), options.getControl(),
-                                options.getSendDummyByte(), policy, tlsLog);
-                        if (connection == null) {
-                            continue;
-                        }
-                        Ln.i("TLS session started");
-                        runSession(connection, options, null, true);
-                        Ln.i("TLS session ended, returning to idle");
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    } catch (Throwable t) {
-                        Ln.e("TLS session error", t);
-                        if (connection != null) {
-                            try {
-                                connection.close();
-                            } catch (IOException ignored) {
-                                // ignore
-                            }
-                        }
-                    } finally {
-                        gate.setAccepting(true);
-                    }
-                }
-            } finally {
-                try {
-                    gate.close();
-                } catch (IOException e) {
-                    // ignore
-                }
-                Looper.getMainLooper().quitSafely();
-            }
-        }, "tls-daemon");
+        Thread daemonThread = new Thread(() -> runTlsDaemonLoop(
+                options, gate, policy, tlsLog, auditLog, activeSessionRef, finalAdmin, finalMdns, watchdog), "tls-daemon");
         daemonThread.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             daemonThread.interrupt();
-            try {
-                gate.close();
-            } catch (IOException e) {
-                // ignore
-            }
+            watchdog.interrupt();
+            closeQuietly(finalAdmin);
+            closeQuietly(finalMdns);
+            closeQuietly(gate);
         }, "tls-shutdown"));
 
         Looper.loop();
         try {
             OpenGLRunner.shutdown();
         } catch (InterruptedException e) {
+            // ignore
+        }
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private static void runTlsDaemonLoop(Options options, TlsGate gate, ControlPolicy policy, TlsGate.Log tlsLog,
+                                         AuditLog auditLog, AtomicReference<ActiveSession> activeSessionRef,
+                                         AdminServer adminServer, MdnsAdvertiser mdns, Thread watchdog) {
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                DesktopConnection connection = null;
+                ActiveSession session = null;
+                try {
+                    connection = DesktopConnection.openTls(gate, options.getVideo(), options.getAudio(), options.getControl(),
+                            options.getSendDummyByte(), policy, tlsLog);
+                    if (connection == null) {
+                        continue;
+                    }
+                    session = new ActiveSession(connection);
+                    activeSessionRef.set(session);
+                    if (!gate.isArmed()) {
+                        // Disarmed concurrently right as session assembly completed
+                        if (activeSessionRef.compareAndSet(session, null)) {
+                            session.terminate();
+                        }
+                        session = null;
+                        continue;
+                    }
+                    auditLog.record(AuditLog.TYPE_SESSION_START, session.remoteIp, session.label, session.fingerprint,
+                            "Mirroring session started");
+                    if (adminServer != null) {
+                        adminServer.notifyStateChanged();
+                    }
+                    Ln.i("TLS session started");
+                    runSession(connection, options, null, true);
+                    Ln.i("TLS session ended, returning to idle");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Throwable t) {
+                    Ln.e("TLS session error", t);
+                    if (connection != null) {
+                        try {
+                            connection.close();
+                        } catch (IOException ignored) {
+                            // ignore
+                        }
+                    }
+                } finally {
+                    if (session != null) {
+                        boolean endedNormally = activeSessionRef.compareAndSet(session, null);
+                        if (endedNormally) {
+                            auditLog.record(AuditLog.TYPE_SESSION_END, session.remoteIp, session.label, session.fingerprint,
+                                    "Mirroring session ended");
+                        }
+                        if (adminServer != null) {
+                            adminServer.notifyStateChanged();
+                        }
+                    }
+                    gate.setAccepting(true);
+                }
+            }
+        } finally {
+            watchdog.interrupt();
+            closeQuietly(adminServer);
+            closeQuietly(mdns);
+            closeQuietly(gate);
+            Looper.getMainLooper().quitSafely();
+        }
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            c.close();
+        } catch (IOException ignored) {
             // ignore
         }
     }

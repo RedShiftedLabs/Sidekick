@@ -11,6 +11,7 @@
 #include "util/env.h"
 #include "util/file.h"
 #include "util/log.h"
+#include "util/mdns_macos.h"
 #include "util/net_intr.h"
 #include "util/process.h"
 #include "util/str.h"
@@ -1036,14 +1037,35 @@ run_server_tls(struct sc_server *server) {
     struct sc_tls_config cfg;
     sc_tls_config_load(NULL, &cfg);
 
-    char *host = cfg.host ? strdup(cfg.host) : NULL;
+    bool force_mdns = (params->tls_dst && strcmp(params->tls_dst, "auto") == 0)
+                      || (params->tls_mdns && params->tls_mdns[0] != '\0');
+    bool has_explicit_dst = params->tls_dst && params->tls_dst[0] != '\0'
+                            && strcmp(params->tls_dst, "auto") != 0;
+
+    if (params->tls_mdns && !sc_mdns_is_valid_name(params->tls_mdns)) {
+        LOGE("Invalid --tls-mdns anonymous instance name: '%s' "
+             "(expected 3..32 chars [a-z0-9-], no leading/trailing hyphen)",
+             params->tls_mdns);
+        sc_tls_config_destroy(&cfg);
+        goto error_connection_failed;
+    }
+
+    char *host = (!force_mdns && cfg.host) ? strdup(cfg.host) : NULL;
     uint16_t port = cfg.port ? cfg.port : SC_TLS_DEFAULT_PORT;
-    if (params->tls_dst && params->tls_dst[0] != '\0') {
+    if (has_explicit_dst) {
         free(host);
         host = NULL;
         if (!parse_host_port(params->tls_dst, &host, &port)) {
             sc_tls_config_destroy(&cfg);
             goto error_connection_failed;
+        }
+    }
+
+    char *mdns_name = NULL;
+    if (!has_explicit_dst) {
+        const char *m = params->tls_mdns ? params->tls_mdns : cfg.mdns_name;
+        if (m && m[0] != '\0') {
+            mdns_name = strdup(m);
         }
     }
 
@@ -1068,11 +1090,12 @@ run_server_tls(struct sc_server *server) {
     }
 
     uint8_t server_pin[SC_TLS_FINGERPRINT_LEN];
-    if (!host || !pin_str || !cert_path || !key_path) {
-        LOGE("Missing TLS configuration (host, pin, cert, or key). "
+    if ((!host && !mdns_name && !force_mdns) || !pin_str || !cert_path || !key_path) {
+        LOGE("Missing TLS configuration (host/mdns_name, pin, cert, or key). "
              "Run scripts/scrcpy-tls-pair.sh first or pass --tls=HOST:PORT "
              "--tls-pin=... --tls-cert=... --tls-key=...");
         free(host);
+        free(mdns_name);
         free(default_cert);
         free(default_key);
         sc_tls_config_destroy(&cfg);
@@ -1082,6 +1105,7 @@ run_server_tls(struct sc_server *server) {
     if (!sc_tls_parse_fingerprint(pin_str, server_pin)) {
         LOGE("Invalid TLS server SPKI SHA-256 fingerprint");
         free(host);
+        free(mdns_name);
         free(default_cert);
         free(default_key);
         sc_tls_config_destroy(&cfg);
@@ -1108,6 +1132,7 @@ run_server_tls(struct sc_server *server) {
     if (!auth_ok) {
         OPENSSL_cleanse(passphrase, sizeof(passphrase));
         free(host);
+        free(mdns_name);
         free(default_cert);
         free(default_key);
         sc_tls_config_destroy(&cfg);
@@ -1123,16 +1148,54 @@ run_server_tls(struct sc_server *server) {
 
     if (!tls_ctx) {
         free(host);
+        free(mdns_name);
         goto error_connection_failed;
     }
 
-    uint32_t addr;
-    if (!net_resolve_ipv4(host, &addr)) {
+    uint32_t addr = 0;
+    bool resolved_via_mdns = false;
+    if (!has_explicit_dst && (mdns_name || force_mdns || !host)) {
+        struct sc_mdns_result mdns_res;
+        int timeout_ms = host ? SC_MDNS_FALLBACK_TIMEOUT_MS
+                              : SC_MDNS_DEFAULT_TIMEOUT_MS;
+        LOGI("Discovering anonymous TLS daemon via Bonjour%s...",
+             mdns_name ? "" : " (auto-browse)");
+        if (sc_mdns_discover(mdns_name, timeout_ms, &mdns_res)) {
+            free(host);
+            host = strdup(mdns_res.host);
+            addr = mdns_res.ipv4;
+            port = mdns_res.port;
+            resolved_via_mdns = true;
+            LOGI("Discovered anonymous service '%s' at %s:%" PRIu16
+                 " in %" PRId64 " ms",
+                 mdns_res.instance_name, mdns_res.host, mdns_res.port,
+                 mdns_res.elapsed_ms);
+        } else if (host) {
+            LOGW("Anonymous mDNS discovery timed out; falling back to "
+                 "configured host %s:%" PRIu16, host, port);
+        } else {
+            LOGE("Could not discover anonymous TLS daemon via Bonjour "
+                 "(ensure phone is on the same Wi-Fi and daemon is armed)");
+            sc_tls_ctx_destroy(tls_ctx);
+            free(mdns_name);
+            goto error_connection_failed;
+        }
+    }
+    free(mdns_name);
+    mdns_name = NULL;
+
+    if (!host) {
+        sc_tls_ctx_destroy(tls_ctx);
+        goto error_connection_failed;
+    }
+
+    if (!resolved_via_mdns && !net_resolve_ipv4(host, &addr)) {
         sc_tls_ctx_destroy(tls_ctx);
         free(host);
         goto error_connection_failed;
     }
 
+    sc_tick tls_start = sc_tick_now();
     LOGI("Connecting over pinned mTLS 1.3 to %s:%" PRIu16 " (no ADB)...",
          host, port);
 
@@ -1161,6 +1224,9 @@ run_server_tls(struct sc_server *server) {
             goto fail_sockets;
         }
     }
+
+    LOGI("Pinned TLS 1.3 mTLS streams established in %" PRId64 " ms",
+         SC_TICK_TO_MS(sc_tick_now() - tls_start));
 
     sc_tls_ctx_destroy(tls_ctx);
     tls_ctx = NULL;

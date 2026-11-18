@@ -338,10 +338,34 @@ test_tls_pinning_and_roundtrip(void) {
     rmdir(tmpdir);
 }
 
+static void
+test_tls_config_mdns_load(void) {
+    char tmpfile[] = "/tmp/scrcpy-tls-cfg-XXXXXX";
+    int fd = mkstemp(tmpfile);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w");
+    assert(f != NULL);
+    fprintf(f, "# comment\n"
+               "mdns_name=s-abcdef0123456789\n"
+               "host=10.116.97.228\n"
+               "port=27183\n"
+               "pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    fclose(f);
+
+    struct sc_tls_config cfg;
+    assert(sc_tls_config_load(tmpfile, &cfg));
+    assert(cfg.mdns_name && strcmp(cfg.mdns_name, "s-abcdef0123456789") == 0);
+    assert(cfg.host && strcmp(cfg.host, "10.116.97.228") == 0);
+    assert(cfg.port == 27183);
+    sc_tls_config_destroy(&cfg);
+    unlink(tmpfile);
+}
+
 int
 main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_parse_fingerprint();
+    test_tls_config_mdns_load();
     test_tls_pinning_and_roundtrip();
     return 0;
 }

@@ -22,6 +22,7 @@ struct sc_tls_conn;
 struct sc_tls_config {
     char *host;
     uint16_t port;
+    char *mdns_name;
     char *pin;
     char *cert_path;
     char *key_path;

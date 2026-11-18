@@ -37,6 +37,7 @@ enum ScrcpyLauncher {
         let turnScreenOff = UserDefaults.standard.object(forKey: "turn_screen_off") as? Bool ?? true
         let extraArgs = UserDefaults.standard.string(forKey: "extra_scrcpy_args") ?? ""
         let binaryOverride = UserDefaults.standard.string(forKey: "scrcpy_binary_override") ?? ""
+        let profile = UserDefaults.standard.string(forKey: "streaming_profile") ?? "low_latency"
 
         var args: [String] = []
         let executable: String
@@ -50,6 +51,43 @@ enum ScrcpyLauncher {
         } else {
             executable = root.appending(path: "run").path(percentEncoded: false)
             args.append(contentsOf: ["build", "--tls-p2p"])
+        }
+
+        // Apply low-latency tuning options
+        switch profile {
+        case "native":
+            args.append(contentsOf: [
+                "--video-buffer=0",
+                "--audio-buffer=25",
+                "--audio-output-buffer=5",
+                "--max-fps=60"
+            ])
+        case "custom":
+            let customSize = UserDefaults.standard.integer(forKey: "custom_max_size")
+            if customSize > 0 {
+                args.append("--max-size=\(customSize)")
+            }
+            let customAudioBuf = UserDefaults.standard.integer(forKey: "custom_audio_buffer")
+            let audioBuf = customAudioBuf > 0 ? customAudioBuf : 20
+            args.append("--audio-buffer=\(audioBuf)")
+            args.append("--audio-output-buffer=5")
+            let customBitrate = UserDefaults.standard.string(forKey: "custom_bitrate") ?? ""
+            if !customBitrate.isEmpty {
+                args.append("--video-bit-rate=\(customBitrate)")
+            }
+            let customFps = UserDefaults.standard.integer(forKey: "custom_max_fps")
+            if customFps > 0 {
+                args.append("--max-fps=\(customFps)")
+            }
+            args.append("--video-buffer=0")
+        default: // "low_latency" (Recommended default)
+            args.append(contentsOf: [
+                "--max-size=1920",
+                "--video-buffer=0",
+                "--audio-buffer=20",
+                "--audio-output-buffer=5",
+                "--max-fps=60"
+            ])
         }
 
         if turnScreenOff {

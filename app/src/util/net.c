@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -297,6 +298,13 @@ net_set_tcp_nodelay(sc_socket socket, bool tcp_nodelay) {
         net_perror("setsockopt(TCP_NODELAY)");
         return false;
     }
+
+#if defined(IPTOS_LOWDELAY) && defined(IPPROTO_IP) && defined(IP_TOS)
+    if (tcp_nodelay) {
+        int tos = IPTOS_LOWDELAY;
+        setsockopt(raw_sock, IPPROTO_IP, IP_TOS, (const void *) &tos, sizeof(tos));
+    }
+#endif
 
     assert(ret == 0);
     return true;

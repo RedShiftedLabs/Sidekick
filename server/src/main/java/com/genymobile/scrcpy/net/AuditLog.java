@@ -33,6 +33,7 @@ public final class AuditLog {
     public static final String TYPE_ARMED = "ARMED";
     public static final String TYPE_DISARMED = "DISARMED";
     public static final String TYPE_CLIENT_REVOKED = "CLIENT_REVOKED";
+    public static final String TYPE_CLIENT_PAIRED = "CLIENT_PAIRED";
     public static final String TYPE_ADMIN_AUTH_FAILED = "ADMIN_AUTH_FAILED";
 
     private static final int DEFAULT_MAX_ENTRIES = 200;

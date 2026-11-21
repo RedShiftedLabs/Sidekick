@@ -11,64 +11,29 @@
 #include "options.h"
 #include "util/log.h"
 #include "util/sdl.h"
+#ifdef __APPLE__
+# include "util/ui_macos.h"
+#endif
 
 #define DISPLAY_MARGINS 96
 
 #define DOWNCAST(SINK) container_of(SINK, struct sc_screen, frame_sink)
 
+#ifdef __APPLE__
 static void
-configure_macos_window(SDL_Window *window) {
-    SDL_PropertiesID props = SDL_GetWindowProperties(window);
-    id nswindow = SDL_GetPointerProperty(
-        props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
-    if (!nswindow) {
+configure_macos_window(struct sc_screen *screen) {
+    if (!screen->window) {
         return;
     }
-
-    // NSWindowStyleMaskFullSizeContentView = 1 << 15
-    unsigned long (*get_mask)(id, SEL) =
-        (unsigned long (*)(id, SEL)) objc_msgSend;
-    void (*set_mask)(id, SEL, unsigned long) =
-        (void (*)(id, SEL, unsigned long)) objc_msgSend;
-    void (*set_bool)(id, SEL, BOOL) =
-        (void (*)(id, SEL, BOOL)) objc_msgSend;
-    void (*set_int)(id, SEL, long) =
-        (void (*)(id, SEL, long)) objc_msgSend;
-    BOOL (*responds_to)(id, SEL, SEL) =
-        (BOOL (*)(id, SEL, SEL)) objc_msgSend;
-    id (*get_btn)(id, SEL, unsigned long) =
-        (id (*)(id, SEL, unsigned long)) objc_msgSend;
-
-    unsigned long mask = get_mask(nswindow, sel_registerName("styleMask"));
-    unsigned long full_size_mask = 1UL << 15;
-    if (!(mask & full_size_mask)) {
-        set_mask(nswindow, sel_registerName("setStyleMask:"),
-                 mask | full_size_mask);
-    }
-
-    // Hide gray titlebar chrome, separator line, and title text
-    set_bool(nswindow, sel_registerName("setTitlebarAppearsTransparent:"), YES);
-    // NSWindowTitleHidden = 1
-    set_int(nswindow, sel_registerName("setTitleVisibility:"), 1);
-
-    SEL sel_sep = sel_registerName("setTitlebarSeparatorStyle:");
-    if (responds_to(nswindow, sel_registerName("respondsToSelector:"),
-                    sel_sep)) {
-        // NSTitlebarSeparatorStyleNone = 1
-        set_int(nswindow, sel_sep, 1);
-    }
-
-    // NSWindowCloseButton = 0, NSWindowMiniaturizeButton = 1, NSWindowZoomButton = 2
-    SEL sel_btn = sel_registerName("standardWindowButton:");
-    SEL sel_hide = sel_registerName("setHidden:");
-
-    for (unsigned long i = 0; i < 3; ++i) {
-        id btn = get_btn(nswindow, sel_btn, i);
-        if (btn) {
-            set_bool(btn, sel_hide, YES);
-        }
-    }
+    const char *title = SDL_GetWindowTitle(screen->window);
+    sc_ui_macos_configure_window(screen->window, screen->controller, title);
 }
+#else
+static inline void
+configure_macos_window(struct sc_screen *screen) {
+    (void) screen;
+}
+#endif
 
 static void
 set_aspect_ratio(struct sc_screen *screen, struct sc_size content_size) {
@@ -421,6 +386,10 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
         return;
     }
 
+#ifdef __APPLE__
+    sc_ui_macos_update_window(screen->window);
+#endif
+
     if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
         sc_screen_render(screen, true);
     } else {
@@ -666,7 +635,7 @@ sc_screen_init(struct sc_screen *screen,
         LOGE("Could not create window: %s", SDL_GetError());
         goto error_destroy_fps_counter;
     }
-    configure_macos_window(screen->window);
+    configure_macos_window(screen);
 
     screen->renderer = SDL_CreateRenderer(screen->window, NULL);
     if (!screen->renderer) {
@@ -715,9 +684,13 @@ sc_screen_init(struct sc_screen *screen,
     screen->is_icon_active = false;
     SDL_Surface *icon = sc_icon_load(SC_ICON_FILENAME_SCRCPY);
     if (icon) {
+#ifndef __APPLE__
         if (!SDL_SetWindowIcon(screen->window, icon)) {
             LOGW("Could not set window icon: %s", SDL_GetError());
         }
+#else
+        sc_ui_macos_apply_app_icon();
+#endif
 
         if (!params->video) {
             screen->content_size.width = icon->w;
@@ -794,7 +767,7 @@ sc_screen_init(struct sc_screen *screen,
         // Show the window immediately
         screen->window_shown = true;
         sc_sdl_show_window(screen->window);
-        configure_macos_window(screen->window);
+        configure_macos_window(screen);
 
         if (sc_screen_is_relative_mode(screen)) {
             // Capture mouse immediately if video mirroring is disabled
@@ -863,7 +836,7 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
 
     screen->window_shown = true;
     sc_sdl_show_window(screen->window);
-    configure_macos_window(screen->window);
+    configure_macos_window(screen);
     sc_screen_update_content_rect(screen);
 }
 
@@ -1276,7 +1249,7 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
         case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
             LOGD("Switched to windowed mode");
             assert(screen->video);
-            configure_macos_window(screen->window);
+            configure_macos_window(screen);
             if (is_windowed(screen)) {
                 apply_pending_resize(screen);
                 sc_screen_render(screen, true);

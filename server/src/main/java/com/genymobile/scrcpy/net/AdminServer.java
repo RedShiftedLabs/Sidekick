@@ -98,6 +98,8 @@ public final class AdminServer implements Closeable {
         Map<String, String> listAuthorizedClients();
 
         boolean revokeClient(String fingerprintHex) throws IOException;
+
+        boolean authorizeClient(String fingerprintHex, String label) throws IOException;
     }
 
     private final class Subscriber {
@@ -385,6 +387,22 @@ public final class AdminServer implements Closeable {
                 boolean removed = controller.revokeClient(target);
                 notifyStateChanged();
                 return "{\"ok\":true,\"removed\":" + removed + "}";
+            } catch (IOException e) {
+                return "{\"ok\":false,\"error\":\"io_error\"}";
+            }
+        }
+        if (cmd.startsWith("AUTHORIZE ")) {
+            String rest = cmd.substring(10).trim();
+            String[] parts = rest.split("\\s+", 2);
+            String target = parts[0].replace(":", "").toLowerCase(Locale.US);
+            String label = parts.length > 1 ? parts[1].trim() : "cloud-client";
+            if (!isValidHexFingerprint(target)) {
+                return "{\"ok\":false,\"error\":\"invalid_fingerprint\"}";
+            }
+            try {
+                boolean added = controller.authorizeClient(target, label);
+                notifyStateChanged();
+                return "{\"ok\":true,\"authorized\":" + added + "}";
             } catch (IOException e) {
                 return "{\"ok\":false,\"error\":\"io_error\"}";
             }

@@ -47,7 +47,12 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailDefaults
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import com.genymobile.scrcpy.companion.auth.GoogleUserProfile
+import com.genymobile.scrcpy.companion.cloud.CloudDevice
+import com.genymobile.scrcpy.companion.cloud.CloudSyncSnapshot
+import com.genymobile.scrcpy.companion.cloud.CloudSyncStatus
 import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
@@ -124,6 +129,11 @@ fun CompanionApp(
     onSetP2pEnabled: (Boolean) -> Unit = {},
     onStopP2pGroup: () -> Unit = {},
     onRequestP2pPermissions: () -> Unit = {},
+    googleUser: GoogleUserProfile? = null,
+    cloudSnapshot: CloudSyncSnapshot = CloudSyncSnapshot(),
+    onSignInGoogle: () -> Unit = {},
+    onSignInWithEmail: (String) -> Unit = {},
+    onSignOutGoogle: () -> Unit = {},
 ) {
     var selectedDest by rememberSaveable { mutableStateOf(Destination.STATUS) }
     var auditFilter by rememberSaveable { mutableStateOf(AuditFilter.ALL) }
@@ -289,6 +299,11 @@ fun CompanionApp(
                                 onSetP2pEnabled = onSetP2pEnabled,
                                 onStopP2pGroup = onStopP2pGroup,
                                 onRequestP2pPermissions = onRequestP2pPermissions,
+                                googleUser = googleUser,
+                                cloudSnapshot = cloudSnapshot,
+                                onSignInGoogle = onSignInGoogle,
+                                onSignInWithEmail = onSignInWithEmail,
+                                onSignOutGoogle = onSignOutGoogle,
                             )
                             Destination.CLIENTS -> ClientsDestination(
                                 snapshot = snapshot,
@@ -369,7 +384,14 @@ private fun StatusDestination(
     onSetP2pEnabled: (Boolean) -> Unit,
     onStopP2pGroup: () -> Unit,
     onRequestP2pPermissions: () -> Unit,
+    googleUser: GoogleUserProfile?,
+    cloudSnapshot: CloudSyncSnapshot,
+    onSignInGoogle: () -> Unit,
+    onSignInWithEmail: (String) -> Unit = {},
+    onSignOutGoogle: () -> Unit,
 ) {
+    var showGoogleEmailDialog by rememberSaveable { mutableStateOf(false) }
+    var googleEmailInput by rememberSaveable { mutableStateOf("") }
     val status = snapshot.status
     val activeSession = status?.activeSession
 
@@ -493,6 +515,144 @@ private fun StatusDestination(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Retry connection")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val googleCloudSection: @Composable () -> Unit = {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Google Account & Cloud Sync",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                    .semantics { heading() },
+            )
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (googleUser != null && !googleUser.email.contains("mirrorguard.local")) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = MaterialTheme.shapes.extraLarge,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = googleUser.displayName.take(1).uppercase(),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = googleUser.displayName,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = googleUser.email,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        googleEmailInput = googleUser.email
+                                        showGoogleEmailDialog = true
+                                    },
+                                    enabled = !actionBusy,
+                                ) {
+                                    Text("Switch")
+                                }
+                                OutlinedButton(
+                                    onClick = onSignOutGoogle,
+                                    enabled = !actionBusy,
+                                ) {
+                                    Text("Sign Out")
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val dotColor = when (cloudSnapshot.status) {
+                                CloudSyncStatus.SYNCED -> Color(0xFF4CAF50)
+                                CloudSyncStatus.CONNECTING -> Color(0xFFFF9800)
+                                CloudSyncStatus.OFFLINE -> Color(0xFF9E9E9E)
+                                CloudSyncStatus.ERROR -> Color(0xFFF44336)
+                                CloudSyncStatus.DISABLED -> Color(0xFF9E9E9E)
+                            }
+                            val syncText = when (cloudSnapshot.status) {
+                                CloudSyncStatus.SYNCED -> "Cloud Synced • ${cloudSnapshot.syncedDevicesCount} Peer Devices"
+                                CloudSyncStatus.CONNECTING -> "Connecting to Cloud Sync..."
+                                CloudSyncStatus.OFFLINE -> "Cloud Offline (Local mTLS active)"
+                                CloudSyncStatus.ERROR -> cloudSnapshot.errorMessage ?: "Sync error"
+                                CloudSyncStatus.DISABLED -> "Cloud Sync Inactive"
+                            }
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = dotColor,
+                                modifier = Modifier.size(8.dp),
+                            ) {}
+                            Text(
+                                text = syncText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (cloudSnapshot.peerDevices.isNotEmpty()) {
+                            Text(
+                                text = "Paired Peers: " + cloudSnapshot.peerDevices.joinToString { it.deviceName },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Connect your Google Account to automatically sync public keys and discover Relay on your Mac without USB cables.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = onSignInGoogle,
+                                enabled = !actionBusy,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Choose Account")
+                            }
+                            Button(
+                                onClick = { showGoogleEmailDialog = true },
+                                enabled = !actionBusy,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Enter Google Email")
+                            }
                         }
                     }
                 }
@@ -665,6 +825,7 @@ private fun StatusDestination(
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 primaryBanner()
+                googleCloudSection()
                 p2pSection()
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -680,9 +841,52 @@ private fun StatusDestination(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             primaryBanner()
+            googleCloudSection()
             p2pSection()
             telemetrySection()
         }
+    }
+
+    if (showGoogleEmailDialog) {
+        AlertDialog(
+            onDismissRequest = { showGoogleEmailDialog = false },
+            title = { Text("Connect Google Account") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter your Google Account email address to synchronize Relay with your Mac:",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    OutlinedTextField(
+                        value = googleEmailInput,
+                        onValueChange = { googleEmailInput = it },
+                        label = { Text("Google Email") },
+                        placeholder = { Text("name@gmail.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val email = googleEmailInput.trim()
+                        if (email.isNotEmpty()) {
+                            showGoogleEmailDialog = false
+                            onSignInWithEmail(email)
+                        }
+                    },
+                    enabled = googleEmailInput.trim().isNotEmpty(),
+                ) {
+                    Text("Connect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoogleEmailDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 

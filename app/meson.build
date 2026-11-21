@@ -75,6 +75,7 @@ src = [
     'src/util/timeout.c',
     'src/util/tls.c',
     'src/util/tls_auth_macos.m',
+    'src/util/ui_macos.m',
 ]
 
 feature_test_macros = [
@@ -122,7 +123,7 @@ dependencies = [
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
     dependency('openssl', static: static),
-    dependency('appleframeworks', modules: ['CoreBluetooth', 'CoreWLAN', 'Foundation', 'LocalAuthentication', 'Security']),
+    dependency('appleframeworks', modules: ['AppKit', 'CoreBluetooth', 'CoreWLAN', 'Foundation', 'LocalAuthentication', 'QuartzCore', 'Security']),
     cc.find_library('objc'),
 ]
 
@@ -187,10 +188,6 @@ executable('scrcpy', src,
 datadir = get_option('datadir') # by default 'share'
 
 install_man('scrcpy.1')
-install_data('data/scrcpy.png',
-             install_dir: datadir / 'icons/hicolor/256x256/apps')
-install_data('data/disconnected.png',
-             install_dir: datadir / 'icons/hicolor/256x256/apps')
 
 ### TESTS
 

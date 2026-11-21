@@ -8,9 +8,13 @@ struct Device: Identifiable, Sendable {
     let mdnsName: String?       // e.g. "s-02efe006a3f5c221"
     let host: String?            // from config file "host=" line
     let port: UInt16             // from config file "port=" line, default 27183
+    var isCloudSynced: Bool = false
+    var customName: String? = nil
 
     var displayName: String {
-        // Use mdnsName short part, or host, or directory name as fallback.
+        if let custom = customName, !custom.isEmpty {
+            return custom
+        }
         if let m = mdnsName {
             return m
         }

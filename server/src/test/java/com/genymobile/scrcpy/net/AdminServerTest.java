@@ -21,6 +21,7 @@ public class AdminServerTest {
 
     private static final String TEST_TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private static final String FP_ONE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private static final String FP_TWO = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     private static final TlsGate.Log QUIET_LOG = new TlsGate.Log() {
         @Override
@@ -96,6 +97,12 @@ public class AdminServerTest {
         @Override
         public boolean revokeClient(String fingerprintHex) {
             return clients.remove(fingerprintHex) != null;
+        }
+
+        @Override
+        public boolean authorizeClient(String fingerprintHex, String label) {
+            clients.put(fingerprintHex, label != null ? label : "paired-client");
+            return true;
         }
     }
 
@@ -209,6 +216,11 @@ public class AdminServerTest {
                 cmdW.write("REVOKE " + FP_ONE + "\n");
                 cmdW.flush();
                 Assert.assertTrue(cmdR.readLine().contains("\"removed\":true"));
+
+                // Authorize client works
+                cmdW.write("AUTHORIZE " + FP_TWO + " cloud-mac\n");
+                cmdW.flush();
+                Assert.assertTrue(cmdR.readLine().contains("\"authorized\":true"));
             }
         }
     }

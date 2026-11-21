@@ -83,6 +83,29 @@ struct SettingsView: View {
                 LabeledContent("Audio Codec", value: "Opus 48 kHz Stereo")
             }
 
+            Section("Google Account & Cloud Sync") {
+                if let user = AccountStore.shared.currentUser {
+                    LabeledContent("Signed In Account") {
+                        Text("\(user.displayName) (\(user.email))")
+                            .foregroundStyle(.primary)
+                    }
+                    LabeledContent("Sync Status") {
+                        Text(CloudSyncService.shared.syncState.label)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Manage Account & Cloud Sync…") {
+                        (NSApp.delegate as? AppDelegate)?.openAccountWindow()
+                    }
+                } else {
+                    Text("Sign in with Google to auto-sync public keys and endpoints across devices.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Sign in with Google…") {
+                        (NSApp.delegate as? AppDelegate)?.openAccountWindow()
+                    }
+                }
+            }
+
             Section("Devices") {
                 LabeledContent("Config directory") {
                     Text(DeviceStore.configRoot.path(percentEncoded: false))

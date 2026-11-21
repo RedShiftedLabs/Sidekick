@@ -66,9 +66,16 @@ struct DeviceRowView: View {
                 .animation(.easeInOut(duration: 0.3), value: device.reachability)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(device.displayName)
-                    .font(.system(.body, weight: .medium))
-                    .tracking(-0.2)
+                HStack(spacing: 4) {
+                    Text(device.displayName)
+                        .font(.system(.body, weight: .medium))
+                        .tracking(-0.2)
+                    if device.isCloudSynced {
+                        Image(systemName: "icloud.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
 
                 Text(device.reachability.label)
                     .font(.system(.caption))

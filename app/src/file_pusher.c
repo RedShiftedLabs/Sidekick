@@ -80,6 +80,11 @@ sc_file_pusher_destroy(struct sc_file_pusher *fp) {
 bool
 sc_file_pusher_request(struct sc_file_pusher *fp,
                        enum sc_file_pusher_action action, char *file) {
+    if (!fp) {
+        LOGW("File pusher not available");
+        return false;
+    }
+
     // start file_pusher if it's used for the first time
     if (!fp->initialized) {
         if (!sc_file_pusher_start(fp)) {

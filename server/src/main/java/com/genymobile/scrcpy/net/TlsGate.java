@@ -350,6 +350,51 @@ public final class TlsGate implements Closeable {
         return true;
     }
 
+    public synchronized boolean authorizeClient(String fingerprintHex, String label) throws IOException {
+        if (fingerprintHex == null || clientsFile == null) {
+            return false;
+        }
+        String target = fingerprintHex.replace(":", "").toLowerCase(Locale.US);
+        if (target.length() != 64) {
+            return false;
+        }
+        String cleanLabel = (label == null || label.trim().isEmpty()) ? "cloud-synced-client" : label.trim();
+
+        List<String> lines = new ArrayList<>();
+        if (clientsFile.isFile()) {
+            try (BufferedReader br = new BufferedReader(new FileReader(clientsFile))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                        String[] parts = trimmed.split("\\s+", 2);
+                        String hex = parts[0].replace(":", "").toLowerCase(Locale.US);
+                        if (hex.equals(target)) {
+                            lines.add(target + " " + cleanLabel);
+                            continue;
+                        }
+                    }
+                    lines.add(line);
+                }
+            }
+        }
+        boolean found = false;
+        for (String l : lines) {
+            if (l.trim().startsWith(target)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            lines.add(target + " " + cleanLabel);
+        }
+
+        writeFileAtomically(clientsFile, lines);
+        reloadAuthorizedClients();
+        recordAudit(AuditLog.TYPE_CLIENT_PAIRED, "cloud", cleanLabel, target, "Client authorized via cloud sync");
+        return true;
+    }
+
     public boolean isArmed() {
         if (armedFile == null) {
             return true;

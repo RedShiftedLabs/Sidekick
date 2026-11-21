@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MirrorGuard</string>
-    <string name="tile_label">MirrorGuard</string>
+    <string name="app_name">Relay</string>
+    <string name="tile_label">Relay</string>
     <string name="tile_subtitle_armed">Armed</string>
     <string name="tile_subtitle_disarmed">Kill switch on</string>
     <string name="tile_subtitle_offline">Offline</string>

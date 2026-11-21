@@ -24,7 +24,12 @@ final class MenuBarController {
             button.image = NSImage(systemSymbolName: "iphone.and.arrow.forward",
                                    accessibilityDescription: "MirrorGuard")
             button.image?.isTemplate = true
+            button.toolTip = "MirrorGuard"
         }
+        statusItem.autosaveName = "MirrorGuard"
+        UserDefaults.standard.set(true, forKey: "NSStatusItem Visible MirrorGuard")
+        statusItem.isVisible = true
+        statusItem.behavior = []
         statusItem.menu = menu
         rebuildMenu()
 
@@ -108,6 +113,39 @@ final class MenuBarController {
 
         menu.addItem(.separator())
 
+        // Google Account & Cloud Sync
+        if let user = AccountStore.shared.currentUser {
+            let accountItem = NSMenuItem(
+                title: "Signed in: \(user.displayName)",
+                action: #selector(openAccount),
+                keyEquivalent: ""
+            )
+            accountItem.image = NSImage(systemSymbolName: "person.crop.circle.badge.checkmark", accessibilityDescription: "Account")
+            accountItem.target = self
+            menu.addItem(accountItem)
+
+            let cloudItem = NSMenuItem(
+                title: "Cloud: \(CloudSyncService.shared.syncState.label)",
+                action: #selector(openAccount),
+                keyEquivalent: ""
+            )
+            cloudItem.image = NSImage(systemSymbolName: "icloud.fill", accessibilityDescription: "Cloud Sync")
+            cloudItem.target = self
+            menu.addItem(cloudItem)
+        } else {
+            let signInItem = NSMenuItem(
+                title: "Sign in with Google…",
+                action: #selector(openAccount),
+                keyEquivalent: "g"
+            )
+            signInItem.keyEquivalentModifierMask = [.command, .shift]
+            signInItem.image = NSImage(systemSymbolName: "person.crop.circle.badge.plus", accessibilityDescription: "Sign In")
+            signInItem.target = self
+            menu.addItem(signInItem)
+        }
+
+        menu.addItem(.separator())
+
         // Disconnect active session
         if activeSession?.isRunning == true {
             let disconnectItem = NSMenuItem(
@@ -137,11 +175,17 @@ final class MenuBarController {
               let device = deviceStore.device(id: deviceId) else { return }
         log.info("Menu bar connect: \(device.displayName, privacy: .public)")
         Task {
+            closeMainWindow()
             activeSession?.cancel()
             let session = await deviceStore.connect(device: device)
             activeSession = session
             rebuildMenu()
         }
+    }
+
+    func closeMainWindow() {
+        mainWindow?.orderOut(nil)
+        mainWindow = nil
     }
 
     @objc private func disconnectCurrent() {
@@ -155,7 +199,12 @@ final class MenuBarController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func openMainWindow() {
+    @objc private func openAccount() {
+        (NSApp.delegate as? AppDelegate)?.openAccountWindow()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         if let window = mainWindow {
             window.makeKeyAndOrderFront(nil)
@@ -165,9 +214,14 @@ final class MenuBarController {
             .environment(deviceStore)
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: hosting)
-        window.title = "MirrorGuard"
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable] as NSWindow.StyleMask
-        window.setContentSize(NSSize(width: 820, height: 560))
+        window.title = "Phone Mirroring"
+        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView] as NSWindow.StyleMask
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.setContentSize(NSSize(width: 410, height: 780))
         window.center()
         window.isReleasedWhenClosed = false
         self.mainWindow = window

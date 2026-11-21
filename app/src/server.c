@@ -30,6 +30,10 @@
 #define SC_ADB_PORT_DEFAULT 5555
 #define SC_SOCKET_NAME_PREFIX "scrcpy_"
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 static char *
 get_server_path(void) {
     char *server_path = sc_get_env("SCRCPY_SERVER_PATH");
@@ -38,6 +42,22 @@ get_server_path(void) {
         LOGD("Using SCRCPY_SERVER_PATH: %s", server_path);
         return server_path;
     }
+
+#ifdef __APPLE__
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    if (bundle) {
+        CFURLRef url = CFBundleCopyResourceURL(bundle, CFSTR("scrcpy-server"), NULL, NULL);
+        if (url) {
+            char path[1024];
+            if (CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof(path))) {
+                CFRelease(url);
+                LOGI("Using bundled scrcpy-server: %s", path);
+                return strdup(path);
+            }
+            CFRelease(url);
+        }
+    }
+#endif
 
 #ifndef PORTABLE
     LOGD("Using server: " SC_SERVER_PATH_DEFAULT);

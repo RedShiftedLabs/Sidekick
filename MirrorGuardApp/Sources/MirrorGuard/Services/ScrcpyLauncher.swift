@@ -42,9 +42,13 @@ enum ScrcpyLauncher {
         var args: [String] = []
         let executable: String
 
+        let bundleBin = Bundle.main.bundleURL.appending(path: "Contents/MacOS/scrcpy").path(percentEncoded: false)
         let defaultBin = root.appending(path: "build/app/scrcpy").path(percentEncoded: false)
         if !binaryOverride.isEmpty {
             executable = binaryOverride
+        } else if FileManager.default.isExecutableFile(atPath: bundleBin) {
+            executable = bundleBin
+            args.append("--tls")
         } else if FileManager.default.isExecutableFile(atPath: defaultBin) {
             executable = defaultBin
             args.append("--tls")
@@ -52,6 +56,9 @@ enum ScrcpyLauncher {
             executable = root.appending(path: "run").path(percentEncoded: false)
             args.append(contentsOf: ["build", "--tls"])
         }
+
+        // Set phone window title for top floating hover bar
+        args.append("--window-title=\(device.displayName)")
 
         // Apply low-latency tuning options
         switch profile {
@@ -105,8 +112,11 @@ enum ScrcpyLauncher {
         process.currentDirectoryURL = root
 
         var env = ProcessInfo.processInfo.environment
-        env["SCRCPY_SERVER_PATH"] = root.appending(path: "build/server/scrcpy-server").path(percentEncoded: false)
+        let bundleServer = Bundle.main.bundleURL.appending(path: "Contents/Resources/scrcpy-server").path(percentEncoded: false)
+        let defaultServer = root.appending(path: "build/server/scrcpy-server").path(percentEncoded: false)
+        env["SCRCPY_SERVER_PATH"] = FileManager.default.fileExists(atPath: bundleServer) ? bundleServer : defaultServer
         env["SCRCPY_ICON_DIR"] = root.appending(path: "app/data").path(percentEncoded: false)
+        env["SDL_MAC_BACKGROUND_APP"] = "1"
         let home = env["HOME"] ?? NSHomeDirectory()
         env["PATH"] = (env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin") + ":/opt/homebrew/bin:\(home)/Library/Android/sdk/platform-tools"
         process.environment = env

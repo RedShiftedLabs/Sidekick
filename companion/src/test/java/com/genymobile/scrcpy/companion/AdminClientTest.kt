@@ -90,6 +90,10 @@ class AdminClientTest {
                                 w.write("""{"ok":true,"removed":true}""" + "\n")
                                 w.flush()
                             }
+                            cmd.startsWith("AUTHORIZE ") -> {
+                                w.write("""{"ok":true,"authorized":true}""" + "\n")
+                                w.flush()
+                            }
                             cmd == "SUBSCRIBE" -> {
                                 w.write("""{"event":"STATE","status":{"ok":true,"armed":${armed.get()},"tlsPort":27183,"mdnsName":"s-1122334455667788","pairedCount":1,"uptimeMs":44,"activeSession":null}}""" + "\n")
                                 w.write("""{"event":"AUDIT","entry":{"id":1,"ts":1700000000000,"type":"REJECTED_UNPAIRED","ip":"10.0.0.7","label":"","fp":"deadbeef","detail":"blocked"}}""" + "\n")
@@ -117,6 +121,7 @@ class AdminClientTest {
             assertFalse(disarmed.armed)
 
             assertTrue(client.revokeClient(fp))
+            assertTrue(client.authorizeClient("2222222222222222222222222222222222222222222222222222222222222222", "cloud-mac"))
 
             val events = CopyOnWriteArrayList<PushEvent>()
             val latch = CountDownLatch(2)

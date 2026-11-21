@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,6 +20,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.genymobile.scrcpy.companion.auth.GoogleAuthManager
+import com.genymobile.scrcpy.companion.cloud.CloudSyncManager
 import com.genymobile.scrcpy.companion.data.AdminClient
 import com.genymobile.scrcpy.companion.data.AdminConfig
 import com.genymobile.scrcpy.companion.data.AdminConfigStore
@@ -29,7 +32,7 @@ import com.genymobile.scrcpy.companion.p2p.BleGattP2pServer
 import com.genymobile.scrcpy.companion.service.MonitorService
 import com.genymobile.scrcpy.companion.tile.ArmTileService
 import com.genymobile.scrcpy.companion.ui.CompanionApp
-import com.genymobile.scrcpy.companion.ui.theme.MirrorGuardTheme
+import com.genymobile.scrcpy.companion.ui.theme.RelayTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -58,16 +61,87 @@ class MainActivity : ComponentActivity() {
         requestNotificationsAndStartMonitor()
 
         setContent {
-            MirrorGuardTheme {
+            RelayTheme {
                 val snapshot by MonitorStateBus.snapshot.collectAsState()
                 val snackbarHostState = remember { SnackbarHostState() }
                 val uiScope = rememberCoroutineScope()
                 var actionBusy by remember { mutableStateOf(false) }
 
+                val authManager = remember { GoogleAuthManager(this@MainActivity) }
+                val cloudSyncManager = remember { CloudSyncManager(this@MainActivity) }
+                val googleUser by authManager.currentUser.collectAsState()
+                val cloudSnapshot by cloudSyncManager.state.collectAsState()
+
+                val accountPickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) { result ->
+                    if (result.resultCode == RESULT_OK) {
+                        val accountName = result.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)
+                        if (!accountName.isNullOrBlank()) {
+                            val user = authManager.signInWithEmail(accountName)
+                            uiScope.launch {
+                                snackbarHostState.showSnackbar("Connected Google Account: ${user.email}")
+                            }
+                        }
+                    }
+                }
+
+                LaunchedEffect(googleUser) {
+                    val user = googleUser
+                    if (user != null) {
+                        val cfg = withContext(Dispatchers.IO) { configStore.load() }
+                        if (cfg.isConfigured) {
+                            cloudSyncManager.updateAdminClient(AdminClient(cfg))
+                        }
+                        cloudSyncManager.startSync(user)
+                    } else {
+                        cloudSyncManager.stopSync()
+                    }
+                }
+
                 CompanionApp(
                     snapshot = snapshot,
                     snackbarHostState = snackbarHostState,
                     actionBusy = actionBusy,
+                    googleUser = googleUser,
+                    cloudSnapshot = cloudSnapshot,
+                    onSignInGoogle = {
+                        try {
+                            val intent = android.accounts.AccountManager.newChooseAccountIntent(
+                                null,
+                                null,
+                                arrayOf("com.google"),
+                                null,
+                                null,
+                                null,
+                                null
+                            )
+                            accountPickerLauncher.launch(intent)
+                        } catch (e: Exception) {
+                            uiScope.launch {
+                                actionBusy = true
+                                val result = authManager.signIn()
+                                result.onSuccess {
+                                    snackbarHostState.showSnackbar("Signed in as ${it.displayName}")
+                                }.onFailure {
+                                    snackbarHostState.showSnackbar("Select account or enter Google email")
+                                }
+                                actionBusy = false
+                            }
+                        }
+                    },
+                    onSignInWithEmail = { email ->
+                        val user = authManager.signInWithEmail(email)
+                        uiScope.launch {
+                            snackbarHostState.showSnackbar("Connected Google Account: ${user.email}")
+                        }
+                    },
+                    onSignOutGoogle = {
+                        authManager.signOut()
+                        uiScope.launch {
+                            snackbarHostState.showSnackbar("Signed out of Google")
+                        }
+                    },
                     onRefresh = {
                         uiScope.launch { refreshNow(snackbarHostState) }
                     },

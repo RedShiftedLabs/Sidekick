@@ -70,7 +70,7 @@ private val FallbackDarkColorScheme = darkColorScheme(
 )
 
 @Composable
-fun MirrorGuardTheme(
+fun RelayTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit,
@@ -89,4 +89,13 @@ fun MirrorGuardTheme(
         colorScheme = colorScheme,
         content = content,
     )
+}
+
+@Composable
+fun MirrorGuardTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    dynamicColor: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    RelayTheme(darkTheme = darkTheme, dynamicColor = dynamicColor, content = content)
 }

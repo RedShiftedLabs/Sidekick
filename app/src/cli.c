@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 #include "options.h"
 #include "util/log.h"
@@ -3021,6 +3024,30 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
 
   unsigned selectors = !!opts->serial + !!opts->tcpip_dst + opts->select_tcpip +
                        opts->select_usb + opts->tls;
+#ifdef __APPLE__
+  if (selectors == 0) {
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFURLRef bundle_url = bundle ? CFBundleCopyBundleURL(bundle) : NULL;
+    bool is_app_bundle = false;
+    if (bundle_url) {
+      char bpath[1024];
+      if (CFURLGetFileSystemRepresentation(bundle_url, true, (UInt8 *)bpath,
+                                           sizeof(bpath))) {
+        if (strstr(bpath, ".app")) {
+          is_app_bundle = true;
+        }
+      }
+      CFRelease(bundle_url);
+    }
+    if (is_app_bundle) {
+      LOGI("Running as macOS application bundle: enabling default TLS mirroring");
+      opts->tls = true;
+      opts->turn_screen_off = true;
+      opts->video_buffer = 0;
+      selectors = 1;
+    }
+  }
+#endif
   if (selectors > 1) {
     LOGE("At most one device selector option may be passed, among:\n"
          "  --serial (-s)\n"

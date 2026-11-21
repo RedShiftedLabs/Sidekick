@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import os
 
 private let log = Logger(subsystem: "com.mirrorguard.mac", category: "devices")
@@ -8,6 +9,8 @@ private let log = Logger(subsystem: "com.mirrorguard.mac", category: "devices")
 @Observable
 @MainActor
 final class DeviceStore {
+
+    static let shared = DeviceStore()
 
     // MARK: - Public state (observed by SwiftUI)
     private(set) var devices: [Device] = []
@@ -77,9 +80,11 @@ final class DeviceStore {
         }
     }
 
-    // MARK: - Connect
+    // MARK: - Connect & Disconnect
     @discardableResult
     func connect(device: Device) async -> ConnectionSession {
+        (NSApp.delegate as? AppDelegate)?.closeMainWindow()
+        activeSession?.cancel()
         if let idx = devices.firstIndex(where: { $0.id == device.id }) {
             devices[idx].isConnecting = true
         }
@@ -90,6 +95,39 @@ final class DeviceStore {
         }
         log.info("Launching scrcpy for device \(device.displayName, privacy: .public)")
         let session = await ScrcpyLauncher.launch(device: device)
+        activeSession = session
+        Task {
+            await session.waitForExit()
+            if self.activeSession === session {
+                self.activeSession = nil
+            }
+        }
         return session
+    }
+
+    func disconnect() {
+        activeSession?.cancel()
+        activeSession = nil
+    }
+
+    // MARK: - Cloud Discovered Devices
+    func updateCloudDevices(_ cloudDevices: [CloudPeerDevice]) {
+        for peer in cloudDevices where peer.platform == "android" {
+            if let existingIdx = devices.firstIndex(where: { $0.host == peer.ip || $0.mdnsName == peer.spkiSha256 }) {
+                devices[existingIdx].reachability = (peer.presence == "online") ? .reachable : .unreachable
+            } else {
+                let newDevice = Device(
+                    id: UUID(),
+                    configDir: Self.configRoot,
+                    mdnsName: peer.spkiSha256,
+                    host: peer.ip.isEmpty ? nil : peer.ip,
+                    port: UInt16(peer.port > 0 ? peer.port : 27183),
+                    isCloudSynced: true,
+                    customName: peer.deviceName
+                )
+                devices.append(newDevice)
+                log.info("Discovered new peer Android device via Cloud Sync: \(peer.deviceName)")
+            }
+        }
     }
 }

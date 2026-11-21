@@ -303,24 +303,32 @@ bool sc_adb_reverse_remove(struct sc_intr *intr, const char *serial,
 
 bool sc_adb_push(struct sc_intr *intr, const char *serial, const char *local,
                  const char *remote, unsigned flags) {
-  assert(serial);
-  const char *const argv[] =
-      SC_ADB_COMMAND("-s", serial, "push", local, remote);
-
-  sc_pid pid = sc_adb_execute(argv, flags);
-
-  return process_check_success_intr(intr, pid, "adb push", flags);
+  if (serial && strncmp(serial, "tls://", 6) != 0) {
+    const char *const argv[] =
+        SC_ADB_COMMAND("-s", serial, "push", local, remote);
+    sc_pid pid = sc_adb_execute(argv, flags);
+    return process_check_success_intr(intr, pid, "adb push", flags);
+  } else {
+    const char *const argv[] =
+        SC_ADB_COMMAND("push", local, remote);
+    sc_pid pid = sc_adb_execute(argv, flags);
+    return process_check_success_intr(intr, pid, "adb push", flags);
+  }
 }
 
 bool sc_adb_install(struct sc_intr *intr, const char *serial, const char *local,
                     unsigned flags) {
-  assert(serial);
-  const char *const argv[] =
-      SC_ADB_COMMAND("-s", serial, "install", "-r", local);
-
-  sc_pid pid = sc_adb_execute(argv, flags);
-
-  return process_check_success_intr(intr, pid, "adb install", flags);
+  if (serial && strncmp(serial, "tls://", 6) != 0) {
+    const char *const argv[] =
+        SC_ADB_COMMAND("-s", serial, "install", "-r", local);
+    sc_pid pid = sc_adb_execute(argv, flags);
+    return process_check_success_intr(intr, pid, "adb install", flags);
+  } else {
+    const char *const argv[] =
+        SC_ADB_COMMAND("install", "-r", local);
+    sc_pid pid = sc_adb_execute(argv, flags);
+    return process_check_success_intr(intr, pid, "adb install", flags);
+  }
 }
 
 bool sc_adb_tcpip(struct sc_intr *intr, const char *serial, uint16_t port,

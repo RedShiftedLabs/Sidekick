@@ -76,6 +76,14 @@ class AdminClient(private val config: AdminConfig) {
             ?: throw IOException("Invalid REVOKE response")
     }
 
+    fun authorizeClient(fingerprintHex: String, label: String = "cloud-synced-client"): Boolean {
+        val clean = fingerprintHex.replace(":", "").lowercase()
+        val cleanLabel = label.trim().ifEmpty { "cloud-synced-client" }
+        val line = sendCommand("AUTHORIZE $clean $cleanLabel")
+        return AdminProtocol.parseBooleanField(line, "authorized")
+            ?: throw IOException("Invalid AUTHORIZE response")
+    }
+
     /**
      * Opens a persistent loopback SUBSCRIBE stream and delivers live STATE and AUDIT events
      * until the socket closes, an I/O error occurs, or [onSocketOpened] is closed externally.

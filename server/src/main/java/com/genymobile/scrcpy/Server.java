@@ -373,6 +373,11 @@ public final class Server {
                 }
                 return removed;
             }
+
+            @Override
+            public boolean authorizeClient(String fingerprintHex, String label) throws IOException {
+                return gate.authorizeClient(fingerprintHex, label);
+            }
         };
     }
 

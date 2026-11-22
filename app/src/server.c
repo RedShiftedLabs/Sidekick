@@ -1026,7 +1026,7 @@ parse_host_port(const char *dst, char **host_out, uint16_t *port_out) {
 
 static sc_socket
 connect_tls_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
-                   struct sc_tls_ctx *ctx, uint8_t role) {
+                   struct sc_tls_ctx *ctx, uint8_t role, int timeout_ms) {
     sc_socket sock = net_socket();
     if (sock == SC_SOCKET_NONE) {
         return SC_SOCKET_NONE;
@@ -1034,7 +1034,8 @@ connect_tls_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
 
     net_set_tcp_nodelay(sock, true);
 
-    if (!net_connect_intr(intr, sock, addr, port)) {
+    int conn_timeout = timeout_ms > 0 ? timeout_ms : 1500;
+    if (!net_connect_intr_timeout(intr, sock, addr, port, conn_timeout)) {
         net_close(sock);
         return SC_SOCKET_NONE;
     }
@@ -1296,54 +1297,99 @@ run_server_tls(struct sc_server *server) {
                 host = NULL;
             }
         }
-    } else if (!has_explicit_dst && (mdns_name || force_mdns || !host)) {
-        struct sc_mdns_result mdns_res;
-        int timeout_ms = host ? SC_MDNS_FALLBACK_TIMEOUT_MS
-                              : SC_MDNS_DEFAULT_TIMEOUT_MS;
-        LOGI("Discovering anonymous TLS daemon via Bonjour%s...",
-             mdns_name ? "" : " (auto-browse)");
-        if (sc_mdns_discover(mdns_name, timeout_ms, &mdns_res)) {
-            free(host);
-            host = strdup(mdns_res.host);
-            addr = mdns_res.ipv4;
-            port = mdns_res.port;
-            resolved_via_mdns = true;
-            LOGI("Discovered anonymous service '%s' at %s:%" PRIu16
-                 " in %" PRId64 " ms",
-                 mdns_res.instance_name, mdns_res.host, mdns_res.port,
-                 mdns_res.elapsed_ms);
-        } else if (host) {
-            LOGW("Anonymous mDNS discovery timed out; trying configured host %s:%" PRIu16
-                 " (will fall back to BLE P2P if unreachable)", host, port);
-        } else {
-            // Routerless auto-fallback: try signed BLE + Wi-Fi P2P if paired
-            uint8_t ble_key[SC_P2P_KEY_LEN];
-            if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
-                LOGW("LAN mDNS unavailable; falling back to signed BLE Wi-Fi P2P...");
-                bool p2p_ok = sc_p2p_macos_connect(ble_key, ble_counter_path,
-                                                   SC_P2P_DEFAULT_TIMEOUT_MS,
-                                                   &p2p_session);
-                OPENSSL_cleanse(ble_key, sizeof(ble_key));
-                if (p2p_ok) {
-                    p2p_active = true;
-                    addr = p2p_session.ipv4;
-                    port = p2p_session.tls_port;
-                    resolved_via_mdns = true;
-                    if (asprintf(&host, "%u.%u.%u.%u",
-                                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
-                                 (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
-                        host = NULL;
+    } else if (!has_explicit_dst) {
+        bool candidate_found = false;
+
+        // Quick probe 1: USB forward on 127.0.0.1 (0.1 ms check)
+        sc_socket test_sock = net_socket();
+        if (test_sock != SC_SOCKET_NONE) {
+            if (net_connect_timeout(test_sock, 0x7F000001, port, 50)) {
+                net_close(test_sock);
+                free(host);
+                host = strdup("127.0.0.1");
+                addr = 0x7F000001;
+                resolved_via_mdns = true;
+                candidate_found = true;
+                LOGI("Discovered active USB forward at 127.0.0.1:%" PRIu16 " (< 1 ms)", port);
+            } else {
+                net_close(test_sock);
+            }
+        }
+
+        // Quick probe 2: Wi-Fi Gateway (Personal Hotspot mode: < 2 ms check)
+        if (!candidate_found) {
+            uint32_t gw_ip = 0;
+            if (sc_p2p_macos_wifi_gateway_ipv4(&gw_ip) && gw_ip != 0 && gw_ip != 0x7F000001) {
+                test_sock = net_socket();
+                if (test_sock != SC_SOCKET_NONE) {
+                    if (net_connect_timeout(test_sock, gw_ip, port, 100)) {
+                        net_close(test_sock);
+                        addr = gw_ip;
+                        free(host);
+                        if (asprintf(&host, "%u.%u.%u.%u",
+                                     (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                     (addr >> 8) & 0xFF, addr & 0xFF) != -1) {
+                            resolved_via_mdns = true;
+                            candidate_found = true;
+                            LOGI("Discovered active Wi-Fi Gateway at %s:%" PRIu16 " (< 2 ms)", host, port);
+                        }
+                    } else {
+                        net_close(test_sock);
                     }
                 }
             }
-            if (!p2p_active) {
-                LOGE("Could not discover anonymous TLS daemon via Bonjour or BLE P2P "
-                     "(ensure daemon is armed)");
-                sc_tls_ctx_destroy(tls_ctx);
-                free(mdns_name);
-                free(ble_key_path);
-                free(ble_counter_path);
-                goto error_connection_failed;
+        }
+
+        // If neither fast local candidate matched, run Bonjour mDNS discovery
+        if (!candidate_found && (mdns_name || force_mdns || !host)) {
+            struct sc_mdns_result mdns_res;
+            int timeout_ms = host ? SC_MDNS_FALLBACK_TIMEOUT_MS
+                                  : SC_MDNS_DEFAULT_TIMEOUT_MS;
+            LOGI("Discovering anonymous TLS daemon via Bonjour%s...",
+                 mdns_name ? "" : " (auto-browse)");
+            if (sc_mdns_discover(mdns_name, timeout_ms, &mdns_res)) {
+                free(host);
+                host = strdup(mdns_res.host);
+                addr = mdns_res.ipv4;
+                port = mdns_res.port;
+                resolved_via_mdns = true;
+                LOGI("Discovered anonymous service '%s' at %s:%" PRIu16
+                     " in %" PRId64 " ms",
+                     mdns_res.instance_name, mdns_res.host, mdns_res.port,
+                     mdns_res.elapsed_ms);
+            } else if (host) {
+                LOGW("Anonymous mDNS discovery timed out; trying configured host %s:%" PRIu16
+                     " (will fall back to BLE P2P if unreachable)", host, port);
+            } else {
+                // Routerless auto-fallback: try signed BLE + Wi-Fi P2P if paired
+                uint8_t ble_key[SC_P2P_KEY_LEN];
+                if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
+                    LOGW("LAN mDNS unavailable; falling back to signed BLE Wi-Fi P2P...");
+                    bool p2p_ok = sc_p2p_macos_connect(ble_key, ble_counter_path,
+                                                       SC_P2P_DEFAULT_TIMEOUT_MS,
+                                                       &p2p_session);
+                    OPENSSL_cleanse(ble_key, sizeof(ble_key));
+                    if (p2p_ok) {
+                        p2p_active = true;
+                        addr = p2p_session.ipv4;
+                        port = p2p_session.tls_port;
+                        resolved_via_mdns = true;
+                        if (asprintf(&host, "%u.%u.%u.%u",
+                                     (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                     (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                            host = NULL;
+                        }
+                    }
+                }
+                if (!p2p_active) {
+                    LOGE("Could not discover anonymous TLS daemon via Bonjour or BLE P2P "
+                         "(ensure daemon is armed)");
+                    sc_tls_ctx_destroy(tls_ctx);
+                    free(mdns_name);
+                    free(ble_key_path);
+                    free(ble_counter_path);
+                    goto error_connection_failed;
+                }
             }
         }
     }
@@ -1400,18 +1446,56 @@ run_server_tls(struct sc_server *server) {
             continue;
         }
         sc_socket sock = SC_SOCKET_NONE;
-        int max_attempts = (!opened_first_stream && p2p_active) ? 3 : 1;
-        for (int attempt = 0; attempt < max_attempts; ++attempt) {
-            sock = connect_tls_stream(&server->intr, addr, port, tls_ctx,
-                                      streams[i].role);
-            if (sock != SC_SOCKET_NONE) {
-                break;
+        if (!opened_first_stream && !has_explicit_dst && !p2p_active) {
+            // Priority Candidate 1: USB forward / loopback (instant: < 1 ms)
+            uint32_t loopback_ip = 0x7F000001;
+            sc_socket usb_sock = connect_tls_stream(&server->intr, loopback_ip, port, tls_ctx, streams[i].role, 500);
+            if (usb_sock != SC_SOCKET_NONE) {
+                LOGI("Connected instantly over USB forward / loopback at 127.0.0.1:%" PRIu16, port);
+                sock = usb_sock;
+                addr = loopback_ip;
+                free(host);
+                host = strdup("127.0.0.1");
             }
-            if (attempt + 1 < max_attempts) {
-                LOGW("P2P mTLS initial stream attempt %d failed; retrying in 250 ms...",
-                     attempt + 1);
-                if (!sc_server_sleep(server, sc_tick_now() + SC_TICK_FROM_MS(250))) {
+
+            // Priority Candidate 2: Wi-Fi Default Gateway (hotspot direct: < 2 ms)
+            if (sock == SC_SOCKET_NONE) {
+                uint32_t gw_ip = 0;
+                if (sc_p2p_macos_wifi_gateway_ipv4(&gw_ip) && gw_ip != 0 && gw_ip != loopback_ip) {
+                    sc_socket gw_sock = connect_tls_stream(&server->intr, gw_ip, port, tls_ctx, streams[i].role, 500);
+                    if (gw_sock != SC_SOCKET_NONE) {
+                        sock = gw_sock;
+                        addr = gw_ip;
+                        free(host);
+                        if (asprintf(&host, "%u.%u.%u.%u",
+                                     (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
+                                     (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
+                            host = NULL;
+                        }
+                        LOGI("Connected over Wi-Fi Gateway at %s:%" PRIu16, host ? host : "(ip)", port);
+                    }
+                }
+            }
+
+            // Priority Candidate 3: Configured or mDNS-resolved address
+            if (sock == SC_SOCKET_NONE && addr != 0 && addr != loopback_ip) {
+                sock = connect_tls_stream(&server->intr, addr, port, tls_ctx,
+                                          streams[i].role, 1000);
+            }
+        } else {
+            int max_attempts = (!opened_first_stream && p2p_active) ? 3 : 1;
+            for (int attempt = 0; attempt < max_attempts; ++attempt) {
+                sock = connect_tls_stream(&server->intr, addr, port, tls_ctx,
+                                          streams[i].role, 2000);
+                if (sock != SC_SOCKET_NONE) {
                     break;
+                }
+                if (attempt + 1 < max_attempts) {
+                    LOGW("P2P mTLS initial stream attempt %d failed; retrying in 250 ms...",
+                         attempt + 1);
+                    if (!sc_server_sleep(server, sc_tick_now() + SC_TICK_FROM_MS(250))) {
+                        break;
+                    }
                 }
             }
         }
@@ -1442,7 +1526,7 @@ run_server_tls(struct sc_server *server) {
                     tls_start = sc_tick_now();
                     for (int attempt = 0; attempt < 3; ++attempt) {
                         sock = connect_tls_stream(&server->intr, addr, port,
-                                                  tls_ctx, streams[i].role);
+                                                  tls_ctx, streams[i].role, 2000);
                         if (sock != SC_SOCKET_NONE) {
                             break;
                         }

@@ -14,6 +14,10 @@
 #include "util/log.h"
 #include "util/sdl.h"
 
+#ifdef __APPLE__
+# include "util/tls_auth_macos.h"
+#endif
+
 void
 sc_input_manager_init(struct sc_input_manager *im,
                       const struct sc_input_manager_params *params) {
@@ -554,6 +558,15 @@ sc_input_manager_process_key(struct sc_input_manager *im,
 
         if (control && !im->camera) {
             switch (sdl_keycode) {
+                case SDLK_U:
+                    if (!repeat && down && !paused) {
+#ifdef __APPLE__
+                        sc_tls_macos_unlock_device_async(im->controller);
+#else
+                        LOGW("Touch ID unlock is only supported on macOS");
+#endif
+                    }
+                    return;
                 case SDLK_H:
                     if (im->kp && !shift && !repeat && !paused) {
                         action_home(im, action);

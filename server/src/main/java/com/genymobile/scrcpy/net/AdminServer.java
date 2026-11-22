@@ -382,6 +382,16 @@ public final class AdminServer implements Closeable {
             notifyStateChanged();
             return "{\"ok\":true,\"killed\":" + killed + "}";
         }
+        if ("SHUTDOWN".equals(cmd)) {
+            new Thread(() -> {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException ignored) {}
+                log.info("Admin SHUTDOWN received; terminating shell daemon process");
+                System.exit(0);
+            }, "Admin-Shutdown").start();
+            return "{\"ok\":true,\"shutdown\":true}";
+        }
         if (cmd.startsWith("REVOKE ")) {
             String target = cmd.substring(7).trim().replace(":", "").toLowerCase(Locale.US);
             if (!isValidHexFingerprint(target)) {

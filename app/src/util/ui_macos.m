@@ -7,6 +7,7 @@
 
 #import "controller.h"
 #import "control_msg.h"
+#import "tls_auth_macos.h"
 #import "util/log.h"
 #import "events.h"
 
@@ -53,6 +54,20 @@ inject_single_keycode(struct sc_controller *controller, enum android_keycode key
         },
     };
     sc_controller_push_msg(controller, &msg_up);
+}
+
+static void
+set_display_power(struct sc_controller *controller, bool on) {
+    if (!controller) {
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_SET_DISPLAY_POWER,
+        .set_display_power = {
+            .on = on,
+        },
+    };
+    sc_controller_push_msg(controller, &msg);
 }
 
 @interface MirrorGuardDraggableToolbar : NSVisualEffectView
@@ -141,6 +156,7 @@ inject_single_keycode(struct sc_controller *controller, enum android_keycode key
 @property (nonatomic, strong) MirrorGuardHomeBarView *homeBar;
 @property (nonatomic, strong) NSTimer *initialHideTimer;
 @property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, assign) BOOL physicalDisplayOn;
 @end
 
 @implementation MirrorGuardOverlayController
@@ -193,6 +209,40 @@ inject_single_keycode(struct sc_controller *controller, enum android_keycode key
 
     appMenuItem.submenu = appMenu;
     [mainMenu addItem:appMenuItem];
+
+    // Device Menu
+    NSMenuItem *deviceMenuItem = [[NSMenuItem alloc] init];
+    NSMenu *deviceMenu = [[NSMenu alloc] initWithTitle:@"Device"];
+
+    NSMenuItem *unlockItem = [[NSMenuItem alloc] initWithTitle:@"Unlock Phone with Touch ID (⌘U)"
+                                                        action:@selector(onUnlockClicked:)
+                                                 keyEquivalent:@""];
+    unlockItem.target = self;
+    [deviceMenu addItem:unlockItem];
+    [deviceMenu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *dispOffItem = [[NSMenuItem alloc] initWithTitle:@"Turn Physical Phone Screen Off (⌘O)"
+                                                         action:@selector(onDisplayPowerOff:)
+                                                  keyEquivalent:@""];
+    dispOffItem.target = self;
+    [deviceMenu addItem:dispOffItem];
+
+    NSMenuItem *dispOnItem = [[NSMenuItem alloc] initWithTitle:@"Turn Physical Phone Screen On (⇧⌘O)"
+                                                        action:@selector(onDisplayPowerOn:)
+                                                 keyEquivalent:@""];
+    dispOnItem.target = self;
+    [deviceMenu addItem:dispOnItem];
+
+    [deviceMenu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *powerBtnItem = [[NSMenuItem alloc] initWithTitle:@"Press Phone Power Button (⌘P)"
+                                                          action:@selector(onPowerClicked:)
+                                                   keyEquivalent:@""];
+    powerBtnItem.target = self;
+    [deviceMenu addItem:powerBtnItem];
+
+    deviceMenuItem.submenu = deviceMenu;
+    [mainMenu addItem:deviceMenuItem];
 
     // Window Menu
     NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
@@ -268,7 +318,7 @@ sc_ui_macos_apply_app_icon(void) {
     // Build Floating Top Hover Toolbar
     NSRect contentBounds = contentView.bounds;
     CGFloat toolbarHeight = 36.0;
-    CGFloat toolbarWidth = MIN(360.0, contentBounds.size.width - 32.0);
+    CGFloat toolbarWidth = MIN(390.0, contentBounds.size.width - 24.0);
     NSRect toolbarFrame = NSMakeRect((contentBounds.size.width - toolbarWidth) / 2.0,
                                      contentBounds.size.height - toolbarHeight - 10.0,
                                      toolbarWidth,
@@ -360,7 +410,7 @@ sc_ui_macos_apply_app_icon(void) {
 
     // Center: Device Name & Secure Lock Dot
     CGFloat centerStartX = startX + (btnSize + spacing) * 3 + 10.0;
-    CGFloat rightActionsWidth = 110.0;
+    CGFloat rightActionsWidth = 145.0;
     CGFloat titleWidth = _toolbar.bounds.size.width - centerStartX - rightActionsWidth;
 
     NSTextField *titleLabel = [NSTextField labelWithString:_deviceTitle];
@@ -377,15 +427,26 @@ sc_ui_macos_apply_app_icon(void) {
     CGFloat actionSpacing = 4.0;
     CGFloat rightEdge = _toolbar.bounds.size.width - 12.0;
 
-    // Power / Screen Off
+    // Physical Phone Display Power (Turn Screen Off / On)
     NSButton *powerBtn = [self createActionButtonWithIcon:@"display"
                                                  fallback:@"P"
                                                     frame:NSMakeRect(rightEdge - actionBtnSize,
                                                                      (_toolbar.bounds.size.height - actionBtnSize) / 2.0,
                                                                      actionBtnSize, actionBtnSize)
-                                                   action:@selector(onPowerClicked:)];
-    powerBtn.toolTip = @"Turn Screen Off / Power";
+                                                   action:@selector(onDisplayPowerToggle:)];
+    powerBtn.toolTip = @"Toggle Physical Phone Screen Off/On (Cmd+O / Cmd+Shift+O)";
     [_toolbar addSubview:powerBtn];
+    rightEdge -= (actionBtnSize + actionSpacing);
+
+    // Unlock with Touch ID
+    NSButton *unlockBtn = [self createActionButtonWithIcon:@"touchid"
+                                                  fallback:@"U"
+                                                     frame:NSMakeRect(rightEdge - actionBtnSize,
+                                                                      (_toolbar.bounds.size.height - actionBtnSize) / 2.0,
+                                                                      actionBtnSize, actionBtnSize)
+                                                    action:@selector(onUnlockClicked:)];
+    unlockBtn.toolTip = @"Unlock Phone with Touch ID (⌘U)";
+    [_toolbar addSubview:unlockBtn];
     rightEdge -= (actionBtnSize + actionSpacing);
 
     // Back
@@ -507,7 +568,7 @@ sc_ui_macos_apply_app_icon(void) {
     NSRect bounds = contentView.bounds;
 
     CGFloat toolbarHeight = 36.0;
-    CGFloat toolbarWidth = MIN(360.0, bounds.size.width - 32.0);
+    CGFloat toolbarWidth = MIN(390.0, bounds.size.width - 24.0);
     _toolbar.frame = NSMakeRect((bounds.size.width - toolbarWidth) / 2.0,
                                 bounds.size.height - toolbarHeight - 10.0,
                                 toolbarWidth,
@@ -750,6 +811,30 @@ sc_ui_macos_apply_app_icon(void) {
 
 - (void)onPowerClicked:(id)sender {
     [self injectKeycode:AKEYCODE_POWER];
+}
+
+- (void)onDisplayPowerOff:(id)sender {
+    _physicalDisplayOn = NO;
+    set_display_power(self.controller, false);
+    LOGI("Physical phone display turned OFF (Cmd+O)");
+}
+
+- (void)onDisplayPowerOn:(id)sender {
+    _physicalDisplayOn = YES;
+    set_display_power(self.controller, true);
+    LOGI("Physical phone display turned ON (Cmd+Shift+O)");
+}
+
+- (void)onDisplayPowerToggle:(id)sender {
+    _physicalDisplayOn = !_physicalDisplayOn;
+    set_display_power(self.controller, _physicalDisplayOn);
+    LOGI("Physical phone display toggled %s", _physicalDisplayOn ? "ON" : "OFF");
+}
+
+- (void)onUnlockClicked:(id)sender {
+    if (self.controller) {
+        sc_tls_macos_unlock_device_async(self.controller);
+    }
 }
 
 - (void)injectKeycode:(enum android_keycode)keycode {

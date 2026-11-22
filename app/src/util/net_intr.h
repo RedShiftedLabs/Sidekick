@@ -12,6 +12,10 @@
 #include "util/net.h"
 
 bool
+net_connect_intr_timeout(struct sc_intr *intr, sc_socket socket, uint32_t addr,
+                         uint16_t port, int timeout_ms);
+
+bool
 net_connect_intr(struct sc_intr *intr, sc_socket socket, uint32_t addr,
                  uint16_t port);
 

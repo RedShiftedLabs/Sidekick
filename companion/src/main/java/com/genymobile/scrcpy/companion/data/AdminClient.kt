@@ -84,6 +84,15 @@ class AdminClient(private val config: AdminConfig) {
             ?: throw IOException("Invalid AUTHORIZE response")
     }
 
+    fun shutdownDaemon(): Boolean {
+        return try {
+            val line = sendCommand("SHUTDOWN")
+            AdminProtocol.parseBooleanField(line, "shutdown") ?: true
+        } catch (_: Exception) {
+            true // connection close is expected on daemon exit
+        }
+    }
+
     /**
      * Opens a persistent loopback SUBSCRIBE stream and delivers live STATE and AUDIT events
      * until the socket closes, an I/O error occurs, or [onSocketOpened] is closed externally.

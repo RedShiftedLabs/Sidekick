@@ -20,8 +20,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import android.provider.Settings
 import com.genymobile.scrcpy.companion.auth.GoogleAuthManager
 import com.genymobile.scrcpy.companion.cloud.CloudSyncManager
+import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbManager
+import com.genymobile.scrcpy.companion.engine.shizuku.ShizukuManager
 import com.genymobile.scrcpy.companion.data.AdminClient
 import com.genymobile.scrcpy.companion.data.AdminConfig
 import com.genymobile.scrcpy.companion.data.AdminConfigStore
@@ -34,6 +40,7 @@ import com.genymobile.scrcpy.companion.tile.ArmTileService
 import com.genymobile.scrcpy.companion.ui.CompanionApp
 import com.genymobile.scrcpy.companion.ui.theme.RelayTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -58,6 +65,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         configStore = AdminConfigStore(this)
 
+        handleIntent(intent)
         requestNotificationsAndStartMonitor()
 
         setContent {
@@ -69,6 +77,8 @@ class MainActivity : ComponentActivity() {
 
                 val authManager = remember { GoogleAuthManager(this@MainActivity) }
                 val cloudSyncManager = remember { CloudSyncManager(this@MainActivity) }
+                val localAdbManager = remember { LocalAdbManager(this@MainActivity) }
+                val shizukuManager = remember { ShizukuManager(this@MainActivity) }
                 val googleUser by authManager.currentUser.collectAsState()
                 val cloudSnapshot by cloudSyncManager.state.collectAsState()
 
@@ -140,6 +150,26 @@ class MainActivity : ComponentActivity() {
                         authManager.signOut()
                         uiScope.launch {
                             snackbarHostState.showSnackbar("Signed out of Google")
+                        }
+                    },
+                    localAdbPort = localAdbManager.getSavedPort(),
+                    isLocalAdbPaired = localAdbManager.isPaired(),
+                    isShizukuAvailable = shizukuManager.isRunning() && shizukuManager.hasPermission(),
+                    onReviveDaemonShell = { port ->
+                        uiScope.launch {
+                            actionBusy = true
+                            val res = if (shizukuManager.isRunning() && shizukuManager.hasPermission()) {
+                                shizukuManager.spawnDaemon()
+                            } else {
+                                localAdbManager.spawnDaemon(port)
+                            }
+                            res.onSuccess { msg ->
+                                snackbarHostState.showSnackbar("Daemon resurrected: $msg")
+                                refreshNow(snackbarHostState)
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("Resurrection failed: ${err.message}")
+                            }
+                            actionBusy = false
                         }
                     },
                     onRefresh = {
@@ -387,6 +417,28 @@ class MainActivity : ComponentActivity() {
         } else {
             snackbarHostState.showSnackbar(successMsg)
             true
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action == "com.genymobile.scrcpy.companion.action.REVIVE_DAEMON") {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val localAdbManager = LocalAdbManager(applicationContext)
+                val shizukuManager = ShizukuManager(applicationContext)
+                Log.i("MainActivity", "Handling external REVIVE_DAEMON intent...")
+                val res = if (shizukuManager.isRunning() && shizukuManager.hasPermission()) {
+                    shizukuManager.spawnDaemon()
+                } else {
+                    localAdbManager.spawnDaemon()
+                }
+                Log.i("MainActivity", "REVIVE_DAEMON result: $res")
+            }
         }
     }
 

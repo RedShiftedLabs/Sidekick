@@ -405,6 +405,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 case ControlMessage.TYPE_COLLAPSE_PANELS:
                     Device.collapsePanels();
                     return true;
+                case ControlMessage.TYPE_DISMISS_KEYGUARD:
+                    Device.dismissKeyguard();
+                    return true;
                 case ControlMessage.TYPE_GET_CLIPBOARD:
                     getClipboard(msg.getCopyKey());
                     return true;

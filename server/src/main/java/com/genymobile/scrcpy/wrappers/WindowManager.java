@@ -42,6 +42,16 @@ public final class WindowManager {
         this.manager = manager;
     }
 
+    public void dismissKeyguard() {
+        try {
+            Method method = manager.getClass().getMethod("dismissKeyguard",
+                    Class.forName("com.android.internal.policy.IKeyguardDismissCallback"), CharSequence.class);
+            method.invoke(manager, null, null);
+        } catch (Throwable t) {
+            Ln.w("Could not dismiss keyguard", t);
+        }
+    }
+
     private Method getGetRotationMethod() throws NoSuchMethodException {
         if (getRotationMethod == null) {
             Class<?> cls = manager.getClass();

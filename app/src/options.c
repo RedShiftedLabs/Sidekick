@@ -49,7 +49,8 @@ const struct scrcpy_options scrcpy_options_default = {
     },
     .tunnel_host = 0,
     .tunnel_port = 0,
-    .shortcut_mods = SC_SHORTCUT_MOD_LALT | SC_SHORTCUT_MOD_LSUPER,
+    .shortcut_mods = SC_SHORTCUT_MOD_LALT | SC_SHORTCUT_MOD_RALT |
+                     SC_SHORTCUT_MOD_LSUPER | SC_SHORTCUT_MOD_RSUPER,
     .min_size_alignment = 1,
     .max_size = 0,
     .video_bit_rate = 0,
@@ -81,7 +82,7 @@ const struct scrcpy_options scrcpy_options_default = {
     .control = true,
     .video_playback = true,
     .audio_playback = true,
-    .turn_screen_off = false,
+    .turn_screen_off = true,
     .key_inject_mode = SC_KEY_INJECT_MODE_MIXED,
     .window_aspect_ratio_lock = true,
     .window_borderless = false,

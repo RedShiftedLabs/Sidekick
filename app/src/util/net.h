@@ -44,6 +44,9 @@ sc_socket
 net_socket(void);
 
 bool
+net_connect_timeout(sc_socket socket, uint32_t addr, uint16_t port, int timeout_ms);
+
+bool
 net_connect(sc_socket socket, uint32_t addr, uint16_t port);
 
 bool

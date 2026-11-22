@@ -96,8 +96,9 @@ When the Pixel is connected via USB for development mode:
 
 #### Hardware Discovery & 5 GHz ADB Overlay Fix:
 1. **Pixel 6a RSDB Architecture:** The Google Pixel 6a houses a **Real Simultaneous Dual Band (RSDB)** chip (Broadcom BCM4389). It can connect to campus Wi-Fi on 2.4 GHz while simultaneously broadcasting a 5 GHz hotspot on a separate radio chain.
-2. **ADB Overlay Enforcement:** Using Android's `WifiResourceCache`, we disabled 2.4 GHz fallback and forced non-DFS 5 GHz channels:
+2. **ADB Overlay Enforcement:** Using Android's `WifiResourceCache`, we disabled dual-band bridged mode, disabled 2.4 GHz SoftAP, and forced non-DFS 5 GHz channels:
    ```bash
+   adb shell cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false
    adb shell cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false
    adb shell cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165'
    ```

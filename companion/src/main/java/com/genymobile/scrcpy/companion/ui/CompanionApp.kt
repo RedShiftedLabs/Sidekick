@@ -134,6 +134,10 @@ fun CompanionApp(
     onSignInGoogle: () -> Unit = {},
     onSignInWithEmail: (String) -> Unit = {},
     onSignOutGoogle: () -> Unit = {},
+    onReviveDaemonShell: (Int) -> Unit = {},
+    localAdbPort: Int = 5555,
+    isLocalAdbPaired: Boolean = false,
+    isShizukuAvailable: Boolean = false,
 ) {
     var selectedDest by rememberSaveable { mutableStateOf(Destination.STATUS) }
     var auditFilter by rememberSaveable { mutableStateOf(AuditFilter.ALL) }
@@ -304,6 +308,10 @@ fun CompanionApp(
                                 onSignInGoogle = onSignInGoogle,
                                 onSignInWithEmail = onSignInWithEmail,
                                 onSignOutGoogle = onSignOutGoogle,
+                                onReviveDaemonShell = onReviveDaemonShell,
+                                localAdbPort = localAdbPort,
+                                isLocalAdbPaired = isLocalAdbPaired,
+                                isShizukuAvailable = isShizukuAvailable,
                             )
                             Destination.CLIENTS -> ClientsDestination(
                                 snapshot = snapshot,
@@ -389,6 +397,10 @@ private fun StatusDestination(
     onSignInGoogle: () -> Unit,
     onSignInWithEmail: (String) -> Unit = {},
     onSignOutGoogle: () -> Unit,
+    onReviveDaemonShell: (Int) -> Unit = {},
+    localAdbPort: Int = 5555,
+    isLocalAdbPaired: Boolean = false,
+    isShizukuAvailable: Boolean = false,
 ) {
     var showGoogleEmailDialog by rememberSaveable { mutableStateOf(false) }
     var googleEmailInput by rememberSaveable { mutableStateOf("") }
@@ -660,6 +672,112 @@ private fun StatusDestination(
         }
     }
 
+    val dualEngineSection: @Composable () -> Unit = {
+        var showPairDialog by rememberSaveable { mutableStateOf(false) }
+        var portInput by rememberSaveable { mutableStateOf(localAdbPort.toString()) }
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Autonomous Daemon & Dual Engine",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                    .semantics { heading() },
+            )
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // Mode 1: Shell Engine
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_key),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Mode 1: Shell Engine (Local ADB & Shizuku)",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            val shizukuText = if (isShizukuAvailable) "Shizuku Active" else "Shizuku Idle"
+                            val adbText = if (isLocalAdbPaired) "Local ADB Paired ($localAdbPort)" else "Local ADB Ready ($localAdbPort)"
+                            Text(
+                                text = "$adbText • $shizukuText • 60 FPS Native",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onReviveDaemonShell(portInput.toIntOrNull() ?: localAdbPort) },
+                            enabled = !actionBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Revive Daemon")
+                        }
+                        OutlinedButton(
+                            onClick = { showPairDialog = true },
+                            enabled = !actionBusy
+                        ) {
+                            Text("Port ($portInput)")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showPairDialog) {
+            AlertDialog(
+                onDismissRequest = { showPairDialog = false },
+                title = { Text("Local ADB Port") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Enter local adbd port (default 5555, or from Developer Options -> Wireless Debugging):",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = { portInput = it },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        showPairDialog = false
+                        onReviveDaemonShell(portInput.toIntOrNull() ?: localAdbPort)
+                    }) {
+                        Text("Connect & Revive")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPairDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+    }
+
     val p2pSection: @Composable () -> Unit = {
         val p2p = snapshot.p2p
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -826,6 +944,7 @@ private fun StatusDestination(
             ) {
                 primaryBanner()
                 googleCloudSection()
+                dualEngineSection()
                 p2pSection()
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -842,6 +961,7 @@ private fun StatusDestination(
         ) {
             primaryBanner()
             googleCloudSection()
+            dualEngineSection()
             p2pSection()
             telemetrySection()
         }

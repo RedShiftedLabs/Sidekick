@@ -114,6 +114,7 @@ public final class ControlPolicy {
             case ControlMessage.TYPE_ROTATE_DEVICE:
             case ControlMessage.TYPE_RESET_VIDEO:
             case ControlMessage.TYPE_RESIZE_DISPLAY:
+            case ControlMessage.TYPE_DISMISS_KEYGUARD:
                 return (groups & GROUP_CORE) != 0;
             case ControlMessage.TYPE_GET_CLIPBOARD:
             case ControlMessage.TYPE_SET_CLIPBOARD:

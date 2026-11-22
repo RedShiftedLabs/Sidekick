@@ -105,6 +105,10 @@ public final class Device {
         ServiceManager.getStatusBarManager().collapsePanels();
     }
 
+    public static void dismissKeyguard() {
+        ServiceManager.getWindowManager().dismissKeyguard();
+    }
+
     public static String getClipboardText() {
         ClipboardManager clipboardManager = ServiceManager.getClipboardManager();
         if (clipboardManager == null) {

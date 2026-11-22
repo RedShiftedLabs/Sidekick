@@ -31,6 +31,8 @@ import com.genymobile.scrcpy.companion.data.DaemonStatus
 import com.genymobile.scrcpy.companion.data.MonitorStateBus
 import com.genymobile.scrcpy.companion.data.P2pUiState
 import com.genymobile.scrcpy.companion.data.PushEvent
+import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbManager
+import com.genymobile.scrcpy.companion.engine.shizuku.ShizukuManager
 import com.genymobile.scrcpy.companion.p2p.BleCommandProcessor
 import com.genymobile.scrcpy.companion.p2p.BleGattP2pServer
 import com.genymobile.scrcpy.companion.p2p.BleP2pCrypto
@@ -91,6 +93,8 @@ class MonitorService : Service() {
     private lateinit var p2pController: WifiP2pGroupController
     private lateinit var bleProcessor: BleCommandProcessor
     private lateinit var bleServer: BleGattP2pServer
+    private lateinit var localAdbManager: LocalAdbManager
+    private lateinit var shizukuManager: ShizukuManager
 
     @Volatile
     private var hadActiveSession = false
@@ -107,6 +111,8 @@ class MonitorService : Service() {
         super.onCreate()
         createChannels()
         configStore = AdminConfigStore(this)
+        localAdbManager = LocalAdbManager(this)
+        shizukuManager = ShizukuManager(this)
         p2pController = WifiP2pGroupController(this, scope) { groupSnap ->
             publishP2pUiState(groupSnap)
         }
@@ -177,6 +183,17 @@ class MonitorService : Service() {
                 bleProcessor.reloadCounter()
                 bleServer.stop()
                 restartMonitorLoop()
+            }
+            ACTION_REVIVE_DAEMON -> {
+                scope.launch {
+                    Log.i(TAG, "Explicit daemon resurrection requested via intent")
+                    val res = if (shizukuManager.isRunning() && shizukuManager.hasPermission()) {
+                        shizukuManager.spawnDaemon()
+                    } else {
+                        localAdbManager.spawnDaemon()
+                    }
+                    Log.i(TAG, "Resurrection result: $res")
+                }
             }
             else -> {
                 if (monitorJob == null || monitorJob?.isActive != true) {
@@ -278,6 +295,18 @@ class MonitorService : Service() {
                     updateNotifications(null)
                     requestTileRefresh()
                     publishP2pUiState(p2pController.currentSnapshot)
+
+                    // Autonomous resurrection: if daemon dropped, revive it via Local ADB or Shizuku
+                    if (localAdbManager.isPaired()) {
+                        Log.i("MonitorService", "Daemon offline; attempting autonomous resurrection via Local ADB...")
+                        val res = localAdbManager.spawnDaemon()
+                        Log.i("MonitorService", "Autonomous resurrection result: $res")
+                    } else if (shizukuManager.isRunning() && shizukuManager.hasPermission()) {
+                        Log.i("MonitorService", "Daemon offline; attempting autonomous resurrection via Shizuku...")
+                        val res = shizukuManager.spawnDaemon()
+                        Log.i("MonitorService", "Autonomous resurrection result: $res")
+                    }
+
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                 }
@@ -338,10 +367,9 @@ class MonitorService : Service() {
         val notification = buildMonitorNotification(status)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            val desiredType = if (hasConnectedDevicePermission()) {
-                baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                baseType
+            var desiredType = baseType
+            if (hasConnectedDevicePermission()) {
+                desiredType = desiredType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             }
             try {
                 startForeground(NOTIFICATION_ID_MONITOR, notification, desiredType)
@@ -612,6 +640,7 @@ class MonitorService : Service() {
         const val ACTION_KILL_AND_DISARM = "com.genymobile.scrcpy.companion.action.KILL_AND_DISARM"
         const val ACTION_STOP_P2P = "com.genymobile.scrcpy.companion.action.STOP_P2P"
         const val ACTION_REFRESH_P2P = "com.genymobile.scrcpy.companion.action.REFRESH_P2P"
+        const val ACTION_REVIVE_DAEMON = "com.genymobile.scrcpy.companion.action.REVIVE_DAEMON"
 
         private const val CHANNEL_ACTIVE_SESSION = "active_session"
         private const val CHANNEL_MONITOR = "daemon_monitor"

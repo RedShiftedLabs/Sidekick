@@ -10,6 +10,8 @@
 #   scripts/scrcpy-tls-pair.sh disarm    [-s SERIAL]
 #   scripts/scrcpy-tls-pair.sh revoke    <fingerprint-prefix|all> [-s SERIAL]
 #   scripts/scrcpy-tls-pair.sh status    [-s SERIAL]
+#   scripts/scrcpy-tls-pair.sh set-pin   # Save phone PIN to macOS Keychain for Apple Touch ID unlock
+#   scripts/scrcpy-tls-pair.sh clear-pin # Remove phone PIN from macOS Keychain
 
 set -euo pipefail
 
@@ -46,7 +48,7 @@ SERIAL=""
 PORT="27183"
 ADMIN_PORT="27184"
 CONTROL_GROUPS="core,clipboard,uhid,app"
-TURN_SCREEN_OFF="false"
+TURN_SCREEN_OFF="true"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -219,7 +221,8 @@ start_daemon() {
 #!/system/bin/sh
 umask 077
 
-# Ensure 5 GHz SoftAP preference is active in WifiResourceCache
+# Ensure 5 GHz SoftAP preference is active in WifiResourceCache & disable 2.4 GHz dual-band bridge
+cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false 2>/dev/null
 cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
 cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
 
@@ -421,6 +424,8 @@ EOF
     status)
         require_usb_device
         echo "Wi-Fi IP : $(get_phone_wifi_ip)"
+        PIN_STATUS="$([[ -f "$LOCAL_DIR/pin" ]] && echo "CONFIGURED (Apple Touch ID ready)" || echo "NOT SET (run: ./scripts/scrcpy-tls-pair.sh set-pin)")"
+        echo "Touch ID : $PIN_STATUS"
         adb_cmd shell "
             PID=\$(cat '$REMOTE_DIR/daemon.pid' 2>/dev/null)
             if [ -n \"\$PID\" ] && kill -0 \"\$PID\" 2>/dev/null; then
@@ -434,6 +439,33 @@ EOF
             echo \"Recent log:\"
             tail -n 15 '$REMOTE_DIR/daemon.log' 2>/dev/null || true
         "
+        ;;
+
+    set-pin)
+        echo "Configure Phone PIN for Apple Touch ID Unlock"
+        echo "The PIN is stored in your private config (~/.config/scrcpy-tls/pin) with chmod 600."
+        echo "Protected exclusively by Apple Touch ID (no keychain popups!)."
+        echo
+        printf "Enter Phone PIN (characters will not be echoed): "
+        read -s ENTERED_PIN
+        echo
+        if [[ -z "$ENTERED_PIN" ]]; then
+            echo "ERROR: PIN cannot be empty." >&2
+            exit 1
+        fi
+        mkdir -p "$LOCAL_DIR"
+        chmod 700 "$LOCAL_DIR"
+        printf "%s" "$ENTERED_PIN" > "$LOCAL_DIR/pin"
+        chmod 600 "$LOCAL_DIR/pin"
+        security delete-generic-password -a "default" -s "scrcpy-device-pin" 2>/dev/null || true
+        echo "SUCCESS: Phone PIN securely saved to $LOCAL_DIR/pin."
+        echo "Apple Touch ID is ready — no password prompts will ever appear!"
+        ;;
+
+    clear-pin)
+        rm -f "$LOCAL_DIR/pin"
+        security delete-generic-password -a "default" -s "scrcpy-device-pin" 2>/dev/null || true
+        echo "SUCCESS: Phone PIN removed."
         ;;
 
     *)

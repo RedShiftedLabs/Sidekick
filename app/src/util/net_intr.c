@@ -1,17 +1,23 @@
 #include "net_intr.h"
 
 bool
-net_connect_intr(struct sc_intr *intr, sc_socket socket, uint32_t addr,
-                 uint16_t port) {
+net_connect_intr_timeout(struct sc_intr *intr, sc_socket socket, uint32_t addr,
+                         uint16_t port, int timeout_ms) {
     if (!sc_intr_set_socket(intr, socket)) {
         // Already interrupted
         return false;
     }
 
-    bool ret = net_connect(socket, addr, port);
+    bool ret = net_connect_timeout(socket, addr, port, timeout_ms);
 
     sc_intr_set_socket(intr, SC_SOCKET_NONE);
     return ret;
+}
+
+bool
+net_connect_intr(struct sc_intr *intr, sc_socket socket, uint32_t addr,
+                 uint16_t port) {
+    return net_connect_intr_timeout(intr, socket, addr, port, 0);
 }
 
 bool

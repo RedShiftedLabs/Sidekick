@@ -6,11 +6,13 @@
 #include <string.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -118,7 +120,7 @@ net_socket(void) {
 }
 
 bool
-net_connect(sc_socket socket, uint32_t addr, uint16_t port) {
+net_connect_timeout(sc_socket socket, uint32_t addr, uint16_t port, int timeout_ms) {
     sc_raw_socket raw_sock = unwrap(socket);
 
     SOCKADDR_IN sin;
@@ -126,12 +128,54 @@ net_connect(sc_socket socket, uint32_t addr, uint16_t port) {
     sin.sin_addr.s_addr = htonl(addr);
     sin.sin_port = htons(port);
 
-    if (connect(raw_sock, (SOCKADDR *) &sin, sizeof(sin)) == SOCKET_ERROR) {
-        net_perror("connect");
+    if (timeout_ms <= 0) {
+        if (connect(raw_sock, (SOCKADDR *) &sin, sizeof(sin)) == SOCKET_ERROR) {
+            net_perror("connect");
+            return false;
+        }
+        return true;
+    }
+
+    int flags = fcntl(raw_sock, F_GETFL, 0);
+    if (flags != -1) {
+        fcntl(raw_sock, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    int res = connect(raw_sock, (SOCKADDR *) &sin, sizeof(sin));
+    if (res < 0) {
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd = {
+                .fd = raw_sock,
+                .events = POLLOUT,
+                .revents = 0,
+            };
+            int poll_res = poll(&pfd, 1, timeout_ms);
+            if (poll_res > 0 && (pfd.revents & POLLOUT)) {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                if (getsockopt(raw_sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+                    if (flags != -1) {
+                        fcntl(raw_sock, F_SETFL, flags);
+                    }
+                    return true;
+                }
+            }
+        }
+        if (flags != -1) {
+            fcntl(raw_sock, F_SETFL, flags);
+        }
         return false;
     }
 
+    if (flags != -1) {
+        fcntl(raw_sock, F_SETFL, flags);
+    }
     return true;
+}
+
+bool
+net_connect(sc_socket socket, uint32_t addr, uint16_t port) {
+    return net_connect_timeout(socket, addr, port, 0);
 }
 
 bool

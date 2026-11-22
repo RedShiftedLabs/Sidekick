@@ -3042,7 +3042,7 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
     if (is_app_bundle) {
       LOGI("Running as macOS application bundle: enabling default TLS mirroring");
       opts->tls = true;
-      opts->turn_screen_off = true;
+      opts->turn_screen_off = false;
       opts->video_buffer = SC_TICK_FROM_MS(25);
       selectors = 1;
     }

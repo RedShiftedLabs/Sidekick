@@ -1306,14 +1306,15 @@ run_server_tls(struct sc_server *server) {
             bool connected = net_connect_timeout(test_sock, 0x7F000001, port, 50);
             if (!connected) {
                 // If adb is connected over USB, establish adb forward on port 27183
-                char fwd_cmd[128];
+                char fwd_cmd[256];
                 snprintf(fwd_cmd, sizeof(fwd_cmd), "adb forward tcp:%" PRIu16 " tcp:%" PRIu16 " >/dev/null 2>&1", port, port);
-                if (system(fwd_cmd) == 0) {
-                    net_close(test_sock);
-                    test_sock = net_socket();
-                    if (test_sock != SC_SOCKET_NONE) {
-                        connected = net_connect_timeout(test_sock, 0x7F000001, port, 80);
-                    }
+                if (system(fwd_cmd) != 0) {
+                    system("/opt/homebrew/bin/adb forward tcp:27183 tcp:27183 >/dev/null 2>&1");
+                }
+                net_close(test_sock);
+                test_sock = net_socket();
+                if (test_sock != SC_SOCKET_NONE) {
+                    connected = net_connect_timeout(test_sock, 0x7F000001, port, 100);
                 }
             }
             if (connected) {

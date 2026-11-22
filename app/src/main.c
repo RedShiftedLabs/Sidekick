@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "cli.h"
 #include "events.h"
@@ -17,6 +18,19 @@
 #include "version.h"
 
 static int main_scrcpy(int argc, char *argv[]) {
+#ifdef __APPLE__
+  const char *old_path = getenv("PATH");
+  const char *home = getenv("HOME");
+  char new_path[1024];
+  if (home) {
+    snprintf(new_path, sizeof(new_path), "%s:/opt/homebrew/bin:/usr/local/bin:%s/Library/Android/sdk/platform-tools",
+             old_path ? old_path : "/usr/bin:/bin", home);
+  } else {
+    snprintf(new_path, sizeof(new_path), "%s:/opt/homebrew/bin:/usr/local/bin",
+             old_path ? old_path : "/usr/bin:/bin");
+  }
+  setenv("PATH", new_path, 1);
+#endif
 
   printf("scrcpy " SCRCPY_VERSION " <https://github.com/Genymobile/scrcpy>\n");
 

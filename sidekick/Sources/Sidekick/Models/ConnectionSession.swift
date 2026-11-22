@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "connection")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "connection")
 
 /// A single log line from a process's stdout/stderr.
 struct LogLine: Identifiable, Sendable {

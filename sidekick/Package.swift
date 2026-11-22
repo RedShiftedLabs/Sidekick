@@ -2,15 +2,15 @@
 import PackageDescription
 
 let package = Package(
-    name: "MirrorGuard",
+    name: "Sidekick",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "MirrorGuard", targets: ["MirrorGuard"]),
+        .executable(name: "Sidekick", targets: ["Sidekick"]),
     ],
     targets: [
         .executableTarget(
-            name: "MirrorGuard",
-            path: "Sources/MirrorGuard",
+            name: "Sidekick",
+            path: "Sources/Sidekick",
             swiftSettings: [
                 .enableUpcomingFeature("ExistentialAny"),
             ]

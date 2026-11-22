@@ -11,7 +11,7 @@ struct DeviceListView: View {
             DeviceRowView(device: device)
                 .tag(device.id)
         }
-        .navigationTitle("MirrorGuard")
+        .navigationTitle("Sidekick")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {

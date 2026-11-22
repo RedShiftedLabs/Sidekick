@@ -10,7 +10,7 @@ local.properties
 /scrcpy-server
 /work/
 /output/
-MirrorGuardApp/.build/
+sidekick/.build/
 MirrorGuard.app/
 Pixel 6a.app/
 Sidekick.app/

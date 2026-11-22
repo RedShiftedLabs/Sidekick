@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "cloud")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "cloud")
 
 public struct CloudPeerDevice: Identifiable, Sendable, Codable {
     public var id: String { deviceId }
@@ -109,7 +109,7 @@ public final class CloudSyncService {
     private let deviceId: String
 
     public var backendUrl: String {
-        get { UserDefaults.standard.string(forKey: "cloud_sync_backend_url") ?? "mock://mirrorguard-cloud.local" }
+        get { UserDefaults.standard.string(forKey: "cloud_sync_backend_url") ?? "mock://sidekick-cloud.local" }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "cloud_sync_backend_url") }
     }
 

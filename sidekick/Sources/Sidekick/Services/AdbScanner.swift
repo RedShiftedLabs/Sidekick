@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "pairing")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "pairing")
 
 struct AdbDevice: Hashable, Sendable {
     let serial: String

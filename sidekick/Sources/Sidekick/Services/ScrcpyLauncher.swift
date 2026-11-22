@@ -1,12 +1,12 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "connection")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "connection")
 
 /// Launches the compiled scrcpy binary for a device.
 enum ScrcpyLauncher {
 
-    /// Returns the workspace root (parent of MirrorGuardApp/).
+    /// Returns the workspace root (parent of sidekick/).
     static var workspaceRoot: URL {
         // First check bundle URL after resolving symlinks
         var url = Bundle.main.bundleURL.resolvingSymlinksInPath()
@@ -21,7 +21,7 @@ enum ScrcpyLauncher {
         }
 
         // Well-known repository locations
-        let fallback = "/Users/redshifted/Downloads/scrcpy-master 3"
+        let fallback = "/Users/redshifted/sidekick"
         if FileManager.default.fileExists(atPath: "\(fallback)/build/app/scrcpy") {
             return URL(fileURLWithPath: fallback)
         }

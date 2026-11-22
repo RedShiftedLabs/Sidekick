@@ -3,7 +3,7 @@ import SwiftUI
 import CryptoKit
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "account")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "account")
 
 @Observable
 @MainActor
@@ -20,7 +20,7 @@ public final class AccountStore {
         currentUser != nil
     }
 
-    private let userDefaultsKey = "mirrorguard_google_profile_json"
+    private let userDefaultsKey = "sidekick_google_profile_json"
 
     public init() {
         restoreSession()

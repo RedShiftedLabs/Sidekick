@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "menubar")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "menubar")
 
 /// Owns the NSStatusItem (menu bar extra) and updates it reactively.
 @MainActor
@@ -22,12 +22,12 @@ final class MenuBarController {
 
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "iphone.and.arrow.forward",
-                                   accessibilityDescription: "MirrorGuard")
+                                   accessibilityDescription: "Sidekick")
             button.image?.isTemplate = true
-            button.toolTip = "MirrorGuard"
+            button.toolTip = "Sidekick"
         }
-        statusItem.autosaveName = "MirrorGuard"
-        UserDefaults.standard.set(true, forKey: "NSStatusItem Visible MirrorGuard")
+        statusItem.autosaveName = "Sidekick"
+        UserDefaults.standard.set(true, forKey: "NSStatusItem Visible Sidekick")
         statusItem.isVisible = true
         statusItem.behavior = []
         statusItem.menu = menu
@@ -60,10 +60,10 @@ final class MenuBarController {
         menu.removeAllItems()
 
         // Title
-        let titleItem = NSMenuItem(title: "MirrorGuard", action: nil, keyEquivalent: "")
+        let titleItem = NSMenuItem(title: "Sidekick", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         titleItem.attributedTitle = NSAttributedString(
-            string: "MirrorGuard",
+            string: "Sidekick",
             attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]
         )
         menu.addItem(titleItem)
@@ -103,7 +103,7 @@ final class MenuBarController {
 
         // Open main window
         let openItem = NSMenuItem(
-            title: "Open MirrorGuard…",
+            title: "Open Sidekick…",
             action: #selector(openMainWindow),
             keyEquivalent: "o"
         )
@@ -160,7 +160,7 @@ final class MenuBarController {
 
         // Quit
         let quitItem = NSMenuItem(
-            title: "Quit MirrorGuard",
+            title: "Quit Sidekick",
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )

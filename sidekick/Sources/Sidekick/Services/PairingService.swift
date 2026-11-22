@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "pairing")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "pairing")
 
 /// Runs scripts/scrcpy-tls-pair.sh pair -s <serial> and streams output.
 enum PairingService {

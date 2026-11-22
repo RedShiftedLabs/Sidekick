@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "appdelegate")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "appdelegate")
 
 /// Pure AppKit application entry point and lifecycle manager.
 /// Controls window presentation to guarantee a true single-window iPhone Mirroring experience.

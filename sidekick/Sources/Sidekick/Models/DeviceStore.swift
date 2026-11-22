@@ -2,7 +2,7 @@ import Foundation
 import AppKit
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "devices")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "devices")
 
 /// Observable view-model that owns the list of paired devices.
 /// All mutable state is on the main actor (main-actor-by-default is set in Package.swift).

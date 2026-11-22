@@ -2,7 +2,7 @@ import Foundation
 import os
 import Network
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "devices")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "devices")
 
 private actor ProbeSession {
     private var isResumed = false
@@ -64,7 +64,7 @@ enum MdnsProber {
         return await withCheckedContinuation { continuation in
             let session = ProbeSession(continuation: continuation)
             let connection = NWConnection(to: endpoint, using: .tcp)
-            let queue = DispatchQueue(label: "com.mirrorguard.probe.\(deviceId).\(host)")
+            let queue = DispatchQueue(label: "com.sidekick.probe.\(deviceId).\(host)")
 
             Task {
                 await session.setConnection(connection)

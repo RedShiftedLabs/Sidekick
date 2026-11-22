@@ -3,7 +3,7 @@ import AuthenticationServices
 import CryptoKit
 import os
 
-private let log = Logger(subsystem: "com.mirrorguard.mac", category: "auth")
+private let log = Logger(subsystem: "com.sidekick.mac", category: "auth")
 
 public struct UserProfile: Codable, Sendable, Identifiable {
     public var id: String { uid }
@@ -19,8 +19,8 @@ public final class GoogleAuthService: NSObject, ASWebAuthenticationPresentationC
 
     public static let shared = GoogleAuthService()
 
-    private let callbackScheme = "com.mirrorguard.mac"
-    private let defaultClientId = "mirrorguard-mac-client.apps.googleusercontent.com"
+    private let callbackScheme = "com.sidekick.mac"
+    private let defaultClientId = "sidekick-mac-client.apps.googleusercontent.com"
     private var presentationAnchorWindow: NSWindow?
 
     override private init() {
@@ -108,7 +108,7 @@ public final class GoogleAuthService: NSObject, ASWebAuthenticationPresentationC
             // Developer fallback for offline/local testing
             let devUser = UserProfile(
                 uid: "google-mac-dev-\(UUID().uuidString.prefix(8))",
-                email: "user@mirrorguard.local",
+                email: "user@sidekick.local",
                 displayName: NSFullUserName().isEmpty ? "Mac User (\(Host.current().localizedName ?? "Mac"))" : NSFullUserName(),
                 avatarUrl: nil,
                 idToken: "dev-mac-token"

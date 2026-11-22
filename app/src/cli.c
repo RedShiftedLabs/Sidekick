@@ -3044,6 +3044,14 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
       opts->tls = true;
       opts->turn_screen_off = false;
       opts->video_buffer = SC_TICK_FROM_MS(25);
+      opts->audio_buffer = SC_TICK_FROM_MS(80);
+      opts->audio_output_buffer = SC_TICK_FROM_MS(20);
+      if (!opts->max_size) {
+        opts->max_size = 1920;
+      }
+      if (!opts->video_bit_rate) {
+        opts->video_bit_rate = 8000000;
+      }
       selectors = 1;
     }
   }

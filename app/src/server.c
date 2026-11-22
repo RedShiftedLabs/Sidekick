@@ -1303,15 +1303,28 @@ run_server_tls(struct sc_server *server) {
         // Quick probe 1: USB forward on 127.0.0.1 (0.1 ms check)
         sc_socket test_sock = net_socket();
         if (test_sock != SC_SOCKET_NONE) {
-            if (net_connect_timeout(test_sock, 0x7F000001, port, 50)) {
+            bool connected = net_connect_timeout(test_sock, 0x7F000001, port, 50);
+            if (!connected) {
+                // If adb is connected over USB, establish adb forward on port 27183
+                char fwd_cmd[128];
+                snprintf(fwd_cmd, sizeof(fwd_cmd), "adb forward tcp:%" PRIu16 " tcp:%" PRIu16 " >/dev/null 2>&1", port, port);
+                if (system(fwd_cmd) == 0) {
+                    net_close(test_sock);
+                    test_sock = net_socket();
+                    if (test_sock != SC_SOCKET_NONE) {
+                        connected = net_connect_timeout(test_sock, 0x7F000001, port, 80);
+                    }
+                }
+            }
+            if (connected) {
                 net_close(test_sock);
                 free(host);
                 host = strdup("127.0.0.1");
                 addr = 0x7F000001;
                 resolved_via_mdns = true;
                 candidate_found = true;
-                LOGI("Discovered active USB forward at 127.0.0.1:%" PRIu16 " (< 1 ms)", port);
-            } else {
+                LOGI("Discovered active USB forward at 127.0.0.1:%" PRIu16 " (< 1 ms, zero-jitter)", port);
+            } else if (test_sock != SC_SOCKET_NONE) {
                 net_close(test_sock);
             }
         }

@@ -93,52 +93,22 @@ class ShizukuManager(private val context: Context) {
     }
 
     /**
-     * Enforces non-DFS 5 GHz Wi-Fi 6 (Channel 161, 80 MHz, 1.2 Gbps) for zero-stutter mirroring.
-     *
-     * 1. Sets Android overlays in WifiResourceCache: disables bridged 2.4 GHz SoftAP,
-     *    forces 5 GHz channels 36-48 and 149-165.
-     * 2. Checks if client STA is occupying 5 GHz (e.g. enterprise campus AP on DFS ch 56).
-     *    If so, temporarily disables client Wi-Fi so the RSDB chip frees its 5 GHz radio chain.
-     * 3. Verifies that the Hotspot is operating on 5 GHz (> 5000 MHz). If running on 2.4 GHz,
-     *    smoothly toggles the hotspot so it locks onto 5805 MHz (Channel 161).
+     * Enforces non-DFS 5 GHz Wi-Fi 6 (Channel 161, 80 MHz, 1.2 Gbps) in Android's WifiResourceCache.
+     * Leaves client Wi-Fi completely untouched so the RSDB chip can simultaneously bridge
+     * Campus WLAN (2.4 GHz) to the Mac while streaming on 5 GHz.
      */
     suspend fun enforce5GHzStreamingPosture(): Result<String> = withContext(Dispatchers.IO) {
         val script = """
-            # 1. Enforce 5 GHz overlays in WifiResourceCache
             cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false 2>/dev/null
             cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
+            cmd wifi force-overlay-config-value bool config_wifiSoftap5ghzSupported enabled true 2>/dev/null
             cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
-
-            # 2. Check if client STA is occupying 5 GHz (> 5000 MHz)
-            STA_FREQ=$(dumpsys wifi 2>/dev/null | grep -i 'mWifiInfo SSID' | grep -o 'Frequency: [0-9]*' | head -n 1 | awk '{print ${'$'}2}')
-            if [ -n "${'$'}STA_FREQ" ] && [ "${'$'}STA_FREQ" -gt 5000 ]; then
-                cmd wifi set-wifi-enabled disabled 2>/dev/null
-            fi
-
-            # 3. Check current SoftAP frequency
-            AP_FREQ=$(dumpsys wifi 2>/dev/null | grep -A 3 'mCurrentSoftApInfoMap' | grep -o 'frequency= [0-9]*' | head -n 1 | awk '{print ${'$'}2}')
-            if [ -z "${'$'}AP_FREQ" ] || [ "${'$'}AP_FREQ" -lt 5000 ]; then
-                wm dismiss-keyguard 2>/dev/null
-                am start -a android.settings.TETHER_SETTINGS >/dev/null 2>&1
-                sleep 1
-                input tap 200 680 2>/dev/null
-                sleep 1
-                input tap 916 415 2>/dev/null
-                sleep 2
-                input tap 916 415 2>/dev/null
-                input keyevent BACK 2>/dev/null
-                input keyevent BACK 2>/dev/null
-            fi
-            echo "5GHz streaming posture enforced (AP_FREQ=${'$'}AP_FREQ, STA_FREQ=${'$'}STA_FREQ)"
+            echo "5GHz SoftAP overlay enforced (Client Wi-Fi untouched for RSDB bridge)"
         """.trimIndent()
         executeCommand(script)
     }
 
     suspend fun restoreWifiClientPosture(): Result<String> = withContext(Dispatchers.IO) {
-        val script = """
-            cmd wifi set-wifi-enabled enabled 2>/dev/null
-            echo "Client Wi-Fi posture restored"
-        """.trimIndent()
-        executeCommand(script)
+        Result.success("Client Wi-Fi untouched")
     }
 }

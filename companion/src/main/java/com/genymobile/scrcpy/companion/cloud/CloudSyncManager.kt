@@ -1,6 +1,10 @@
 package com.genymobile.scrcpy.companion.cloud
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.util.Log
 import com.genymobile.scrcpy.companion.auth.GoogleUserProfile
@@ -19,7 +23,6 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.NetworkInterface
 import java.net.URL
@@ -66,6 +69,8 @@ class CloudSyncManager(
     private var syncJob: Job? = null
     private var adminClient: AdminClient? = null
     private var currentUser: GoogleUserProfile? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     var backendUrl: String
         get() = prefs.getString(KEY_BACKEND_URL, DEFAULT_BACKEND_URL) ?: DEFAULT_BACKEND_URL
@@ -82,6 +87,9 @@ class CloudSyncManager(
     fun startSync(user: GoogleUserProfile) {
         this.currentUser = user
         syncJob?.cancel()
+        unregisterNetworkCallback()
+        registerNetworkCallback(user)
+
         syncJob = scope.launch {
             Log.i(TAG, "Starting Cloud Sync loop for user ${user.email} (${user.uid})")
             _state.value = _state.value.copy(status = CloudSyncStatus.CONNECTING)
@@ -105,9 +113,51 @@ class CloudSyncManager(
     fun stopSync() {
         syncJob?.cancel()
         syncJob = null
+        unregisterNetworkCallback()
         this.currentUser = null
         _state.value = CloudSyncSnapshot(status = CloudSyncStatus.DISABLED)
         Log.i(TAG, "Cloud Sync stopped")
+    }
+
+    private fun registerNetworkCallback(user: GoogleUserProfile) {
+        val cm = connectivityManager ?: return
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    Log.d(TAG, "Network became available, triggering sync cycle")
+                    scope.launch {
+                        try {
+                            performSync(user)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Network trigger sync error: ${e.message}")
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    Log.d(TAG, "Network lost, updating CloudSync status to OFFLINE")
+                    _state.value = _state.value.copy(
+                        status = CloudSyncStatus.OFFLINE,
+                        errorMessage = "Network disconnected"
+                    )
+                }
+            }
+            cm.registerNetworkCallback(request, callback)
+            this.networkCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register network callback: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        try {
+            connectivityManager?.unregisterNetworkCallback(callback)
+        } catch (_: Exception) {}
+        this.networkCallback = null
     }
 
     private suspend fun performSync(user: GoogleUserProfile) {
@@ -161,6 +211,43 @@ class CloudSyncManager(
     }
 
     private fun publishDevice(device: CloudDevice) {
+        if (backendUrl.contains(".firebaseio.com")) {
+            val roomId = "user-" + device.userId
+            val endpoint = "$backendUrl/relay/$roomId/devices/${device.deviceId}.json"
+            val url = URL(endpoint)
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                connectTimeout = 5000
+                readTimeout = 5000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val json = JSONObject().apply {
+                put("deviceId", device.deviceId)
+                put("device_id", device.deviceId)
+                put("userId", device.userId)
+                put("user_id", device.userId)
+                put("deviceName", device.deviceName)
+                put("device_name", device.deviceName)
+                put("platform", device.platform)
+                put("spkiSha256", device.spkiSha256)
+                put("spki_sha256", device.spkiSha256)
+                put("ip", device.ip)
+                put("port", device.port)
+                put("presence", device.presence)
+                put("lastHeartbeatMs", device.lastHeartbeatMs)
+                put("last_heartbeat_ms", device.lastHeartbeatMs)
+            }
+            conn.outputStream.use { os ->
+                os.write(json.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw java.io.IOException("Firebase device publish HTTP $code: ${conn.responseMessage}")
+            }
+            return
+        }
+
         if (backendUrl.isEmpty() || backendUrl.startsWith("mock://") || backendUrl == DEFAULT_BACKEND_URL) {
             // In dev / mock mode, store locally in shared preferences cache for offline testing
             saveMockDevice(device)
@@ -168,14 +255,19 @@ class CloudSyncManager(
         }
 
         val json = JSONObject().apply {
+            put("deviceId", device.deviceId)
             put("device_id", device.deviceId)
+            put("userId", device.userId)
             put("user_id", device.userId)
+            put("deviceName", device.deviceName)
             put("device_name", device.deviceName)
             put("platform", device.platform)
+            put("spkiSha256", device.spkiSha256)
             put("spki_sha256", device.spkiSha256)
             put("ip", device.ip)
             put("port", device.port)
             put("presence", device.presence)
+            put("lastHeartbeatMs", device.lastHeartbeatMs)
             put("last_heartbeat_ms", device.lastHeartbeatMs)
         }
 
@@ -205,6 +297,49 @@ class CloudSyncManager(
     }
 
     private fun fetchPeerDevices(userId: String): List<CloudDevice> {
+        if (backendUrl.contains(".firebaseio.com")) {
+            val roomId = "user-" + userId
+            val endpoint = "$backendUrl/relay/$roomId/devices.json"
+            val url = URL(endpoint)
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw java.io.IOException("Firebase fetch peers HTTP $code")
+            }
+            val response = conn.inputStream.use { stream ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText()
+            }
+            if (response.trim().isEmpty() || response.trim() == "null") {
+                return emptyList()
+            }
+            val obj = JSONObject(response)
+            val result = mutableListOf<CloudDevice>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key == deviceId) continue
+                val item = obj.optJSONObject(key) ?: continue
+                result.add(
+                    CloudDevice(
+                        deviceId = item.optString("deviceId").ifEmpty { item.optString("device_id", key) },
+                        userId = item.optString("userId").ifEmpty { item.optString("user_id", userId) },
+                        deviceName = item.optString("deviceName").ifEmpty { item.optString("device_name", "Unknown Device") },
+                        platform = item.optString("platform", "unknown"),
+                        spkiSha256 = item.optString("spkiSha256").ifEmpty { item.optString("spki_sha256", "") },
+                        ip = item.optString("ip", ""),
+                        port = if (item.has("port")) item.optInt("port", 27183) else 27183,
+                        presence = item.optString("presence", "online"),
+                        lastHeartbeatMs = if (item.has("lastHeartbeatMs")) item.optLong("lastHeartbeatMs") else item.optLong("last_heartbeat_ms", System.currentTimeMillis())
+                    )
+                )
+            }
+            return result
+        }
+
         if (backendUrl.isEmpty() || backendUrl.startsWith("mock://") || backendUrl == DEFAULT_BACKEND_URL) {
             return loadMockPeerDevices(userId)
         }
@@ -236,15 +371,15 @@ class CloudSyncManager(
             val obj = array.getJSONObject(i)
             result.add(
                 CloudDevice(
-                    deviceId = obj.optString("device_id"),
-                    userId = obj.optString("user_id"),
-                    deviceName = obj.optString("device_name", "Unknown Device"),
+                    deviceId = obj.optString("deviceId").ifEmpty { obj.optString("device_id") },
+                    userId = obj.optString("userId").ifEmpty { obj.optString("user_id") },
+                    deviceName = obj.optString("deviceName").ifEmpty { obj.optString("device_name", "Unknown Device") },
                     platform = obj.optString("platform", "unknown"),
-                    spkiSha256 = obj.optString("spki_sha256", ""),
+                    spkiSha256 = obj.optString("spkiSha256").ifEmpty { obj.optString("spki_sha256", "") },
                     ip = obj.optString("ip", ""),
-                    port = obj.optInt("port", 27183),
+                    port = if (obj.has("port")) obj.optInt("port", 27183) else 27183,
                     presence = obj.optString("presence", "online"),
-                    lastHeartbeatMs = obj.optLong("last_heartbeat_ms", System.currentTimeMillis())
+                    lastHeartbeatMs = if (obj.has("lastHeartbeatMs")) obj.optLong("lastHeartbeatMs") else obj.optLong("last_heartbeat_ms", System.currentTimeMillis())
                 )
             )
         }
@@ -327,7 +462,33 @@ class CloudSyncManager(
     }
 
     private fun getLocalServerSpki(): String {
-        return prefs.getString(KEY_SERVER_SPKI, "") ?: ""
+        var spki = prefs.getString(KEY_SERVER_SPKI, "") ?: ""
+        if (spki.length == 64) return spki
+
+        // Check if loopback daemon reports serverSpki
+        try {
+            val status = adminClient?.fetchStatus()
+            if (status != null && status.serverSpki.length == 64) {
+                spki = status.serverSpki
+                prefs.edit().putString(KEY_SERVER_SPKI, spki).apply()
+                return spki
+            }
+        } catch (_: Exception) {}
+
+        // Fallback: check /data/local/tmp/scrcpy-tls/server.spki
+        try {
+            val spkiFile = File("/data/local/tmp/scrcpy-tls/server.spki")
+            if (spkiFile.isFile) {
+                val text = spkiFile.readText().trim()
+                if (text.length == 64) {
+                    spki = text
+                    prefs.edit().putString(KEY_SERVER_SPKI, spki).apply()
+                    return spki
+                }
+            }
+        } catch (_: Exception) {}
+
+        return spki
     }
 
     companion object {

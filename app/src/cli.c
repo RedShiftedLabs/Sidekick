@@ -3043,7 +3043,7 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
       LOGI("Running as macOS application bundle: enabling default TLS mirroring");
       opts->tls = true;
       opts->turn_screen_off = true;
-      opts->video_buffer = 0;
+      opts->video_buffer = SC_TICK_FROM_MS(25);
       selectors = 1;
     }
   }
@@ -3076,6 +3076,11 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
   if (opts->tls && otg) {
     LOGE("--tls is incompatible with --otg");
     return false;
+  }
+
+  if (opts->tls && opts->video_buffer == 0) {
+    // Provide 25ms smoothing buffer for wireless mTLS video to eliminate jitter
+    opts->video_buffer = SC_TICK_FROM_MS(25);
   }
 
   if (!opts->window) {
@@ -3124,7 +3129,7 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
            "--audio-buffer to set a custom value)");
       opts->audio_buffer = SC_TICK_FROM_MS(120);
     } else {
-      opts->audio_buffer = SC_TICK_FROM_MS(50);
+      opts->audio_buffer = SC_TICK_FROM_MS(80);
     }
   }
 

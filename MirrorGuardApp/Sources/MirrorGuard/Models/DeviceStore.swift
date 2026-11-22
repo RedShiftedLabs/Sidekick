@@ -128,6 +128,49 @@ final class DeviceStore {
                 devices.append(newDevice)
                 log.info("Discovered new peer Android device via Cloud Sync: \(peer.deviceName)")
             }
+
+            // Auto-sync connection config for online Android peers
+            if peer.presence == "online" && !peer.ip.isEmpty {
+                writeCloudDeviceConfig(peer: peer)
+            }
         }
+    }
+
+    private func writeCloudDeviceConfig(peer: CloudPeerDevice) {
+        let configFile = Self.configRoot.appendingPathComponent("config")
+        let host = peer.ip
+        let port = peer.port > 0 ? peer.port : 27183
+        let pin = peer.spkiSha256
+
+        if let existing = try? String(contentsOf: configFile, encoding: .utf8) {
+            if existing.contains("host=\(host)") && existing.contains("pin=\(pin)") {
+                return
+            }
+        }
+
+        let certPath = Self.configRoot.appendingPathComponent("client.crt").path
+        let keyPath = Self.configRoot.appendingPathComponent("client.key").path
+        let bleKeyPath = Self.configRoot.appendingPathComponent("ble.key").path
+
+        var lines: [String] = [
+            "# scrcpy pinned mTLS 1.3 client configuration (Cloud Auto-Synced)",
+            "host=\(host)",
+            "port=\(port)",
+        ]
+        if !pin.isEmpty {
+            lines.append("pin=\(pin)")
+        }
+        lines.append("cert=\(certPath)")
+        lines.append("key=\(keyPath)")
+        if FileManager.default.fileExists(atPath: bleKeyPath) {
+            lines.append("ble_key=\(bleKeyPath)")
+        }
+        if !peer.spkiSha256.isEmpty {
+            lines.append("mdns_name=\(peer.spkiSha256)")
+        }
+
+        let content = lines.joined(separator: "\n") + "\n"
+        try? content.write(to: configFile, atomically: true, encoding: .utf8)
+        log.info("Auto-synced connection config for \(peer.deviceName) at \(host):\(port)")
     }
 }

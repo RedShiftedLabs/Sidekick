@@ -31,6 +31,7 @@ data class DaemonStatus(
     val pairedCount: Int,
     val uptimeMs: Long,
     val activeSession: ActiveSession?,
+    val serverSpki: String = "",
 )
 
 data class PairedClient(

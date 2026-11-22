@@ -15,6 +15,66 @@ public struct CloudPeerDevice: Identifiable, Sendable, Codable {
     public let port: Int
     public let presence: String
     public let lastHeartbeatMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId, device_id
+        case userId, user_id
+        case deviceName, device_name
+        case platform
+        case spkiSha256, spki_sha256
+        case ip
+        case port
+        case presence
+        case lastHeartbeatMs, last_heartbeat_ms
+    }
+
+    public init(deviceId: String, userId: String, deviceName: String, platform: String, spkiSha256: String, ip: String, port: Int, presence: String, lastHeartbeatMs: Int64) {
+        self.deviceId = deviceId
+        self.userId = userId
+        self.deviceName = deviceName
+        self.platform = platform
+        self.spkiSha256 = spkiSha256
+        self.ip = ip
+        self.port = port
+        self.presence = presence
+        self.lastHeartbeatMs = lastHeartbeatMs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
+            ?? c.decodeIfPresent(String.self, forKey: .device_id) ?? UUID().uuidString
+        self.userId = try c.decodeIfPresent(String.self, forKey: .userId)
+            ?? c.decodeIfPresent(String.self, forKey: .user_id) ?? ""
+        self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+            ?? c.decodeIfPresent(String.self, forKey: .device_name) ?? "Unknown Device"
+        self.platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? "unknown"
+        self.spkiSha256 = try c.decodeIfPresent(String.self, forKey: .spkiSha256)
+            ?? c.decodeIfPresent(String.self, forKey: .spki_sha256) ?? ""
+        self.ip = try c.decodeIfPresent(String.self, forKey: .ip) ?? ""
+        self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 27183
+        self.presence = try c.decodeIfPresent(String.self, forKey: .presence) ?? "online"
+        self.lastHeartbeatMs = try c.decodeIfPresent(Int64.self, forKey: .lastHeartbeatMs)
+            ?? c.decodeIfPresent(Int64.self, forKey: .last_heartbeat_ms) ?? 0
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(deviceId, forKey: .deviceId)
+        try container.encode(deviceId, forKey: .device_id)
+        try container.encode(userId, forKey: .userId)
+        try container.encode(userId, forKey: .user_id)
+        try container.encode(deviceName, forKey: .deviceName)
+        try container.encode(deviceName, forKey: .device_name)
+        try container.encode(platform, forKey: .platform)
+        try container.encode(spkiSha256, forKey: .spkiSha256)
+        try container.encode(spkiSha256, forKey: .spki_sha256)
+        try container.encode(ip, forKey: .ip)
+        try container.encode(port, forKey: .port)
+        try container.encode(presence, forKey: .presence)
+        try container.encode(lastHeartbeatMs, forKey: .lastHeartbeatMs)
+        try container.encode(lastHeartbeatMs, forKey: .last_heartbeat_ms)
+    }
 }
 
 public enum CloudSyncState: Sendable {
@@ -121,6 +181,20 @@ public final class CloudSyncService {
     }
 
     private func publishDevice(_ device: CloudPeerDevice) async throws {
+        if backendUrl.contains(".firebaseio.com") {
+            let roomId = "user-" + device.userId
+            guard let url = URL(string: "\(backendUrl)/relay/\(roomId)/devices/\(device.deviceId).json") else { return }
+            var request = URLRequest(url: url)
+            request.httpMethod = "PUT"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(device)
+            let (_, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw NSError(domain: "CloudSync", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+            }
+            return
+        }
+
         if backendUrl.starts(with: "mock://") || backendUrl.isEmpty {
             // Dev/Mock local mode: persist to local cache
             if let data = try? JSONEncoder().encode(device) {
@@ -147,6 +221,21 @@ public final class CloudSyncService {
     }
 
     private func fetchPeers(userId: String) async throws -> [CloudPeerDevice] {
+        if backendUrl.contains(".firebaseio.com") {
+            let roomId = "user-" + userId
+            guard let url = URL(string: "\(backendUrl)/relay/\(roomId)/devices.json") else { return [] }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw NSError(domain: "CloudSync", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+            }
+            if let dict = try? JSONDecoder().decode([String: CloudPeerDevice].self, from: data) {
+                return dict.values.filter { $0.deviceId != self.deviceId }
+            }
+            return []
+        }
+
         if backendUrl.starts(with: "mock://") || backendUrl.isEmpty {
             return loadMockPeers(userId: userId)
         }
@@ -190,8 +279,23 @@ public final class CloudSyncService {
     }
 
     private func localClientSpki() -> String {
-        let certPath = DeviceStore.configRoot.appendingPathComponent("client.crt")
+        let configRoot = DeviceStore.configRoot
+        let spkiPath = configRoot.appendingPathComponent("client.spki")
+        if let spki = try? String(contentsOf: spkiPath, encoding: .utf8) {
+            let trimmed = spki.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count == 64 {
+                return trimmed
+            }
+        }
+
+        let certPath = configRoot.appendingPathComponent("client.crt")
         guard let data = try? Data(contentsOf: certPath) else { return "" }
+        if let cert = SecCertificateCreateWithData(nil, data as CFData),
+           let key = SecCertificateCopyKey(cert),
+           let keyData = SecKeyCopyExternalRepresentation(key, nil) as Data? {
+            let hash = SHA256.hash(data: keyData)
+            return hash.map { String(format: "%02x", $0) }.joined()
+        }
         let hash = SHA256.hash(data: data)
         return hash.map { String(format: "%02x", $0) }.joined()
     }

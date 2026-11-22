@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import CryptoKit
 import os
 
 private let log = Logger(subsystem: "com.mirrorguard.mac", category: "account")
@@ -26,11 +27,15 @@ public final class AccountStore {
     }
 
     public func restoreSession() {
-        if let raw = UserDefaults.standard.string(forKey: userDefaultsKey),
+        let raw = UserDefaults.standard.string(forKey: userDefaultsKey)
+            ?? UserDefaults.standard.string(forKey: "user_profile")
+            ?? UserDefaults.standard.string(forKey: "UserProfile")
+        if let raw = raw,
            let data = raw.data(using: .utf8),
            let profile = try? JSONDecoder().decode(UserProfile.self, from: data) {
             self.currentUser = profile
             log.info("Restored Google session for \(profile.email)")
+            CloudSyncService.shared.start(user: profile)
         }
     }
 
@@ -57,25 +62,32 @@ public final class AccountStore {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let name = displayName ?? trimmed.components(separatedBy: "@").first?.capitalized ?? "User"
+        let hash = SHA256.hash(data: Data(trimmed.lowercased().utf8))
+        let userHash = hash.map { String(format: "%02x", $0) }.joined().prefix(16)
         let profile = UserProfile(
-            uid: UUID().uuidString,
+            uid: "google-\(userHash)",
             email: trimmed,
             displayName: name,
             avatarUrl: nil,
-            idToken: "google-token-\(UUID().uuidString)"
+            idToken: "google-token-\(userHash)"
         )
         self.currentUser = profile
         if let data = try? JSONEncoder().encode(profile),
            let str = String(data: data, encoding: .utf8) {
             UserDefaults.standard.set(str, forKey: userDefaultsKey)
+            UserDefaults.standard.set(str, forKey: "user_profile")
+            UserDefaults.standard.set(str, forKey: "UserProfile")
         }
-        log.info("Direct Google sign-in successful: \(profile.displayName) (\(profile.email))")
+        log.info("Direct Google sign-in successful: \(profile.displayName) (\(profile.email)) -> \(profile.uid)")
         CloudSyncService.shared.start(user: profile)
     }
 
     public func signOut() {
         currentUser = nil
         UserDefaults.standard.removeObject(forKey: userDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: "user_profile")
+        UserDefaults.standard.removeObject(forKey: "UserProfile")
+        CloudSyncService.shared.stop()
         log.info("Signed out of Google account")
     }
 }

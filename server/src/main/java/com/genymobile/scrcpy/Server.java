@@ -334,6 +334,11 @@ public final class Server {
             }
 
             @Override
+            public String getServerSpki() {
+                return gate != null ? gate.getServerSpkiSha256() : "";
+            }
+
+            @Override
             public long getStartedAtMs() {
                 return daemonStartedAtMs;
             }

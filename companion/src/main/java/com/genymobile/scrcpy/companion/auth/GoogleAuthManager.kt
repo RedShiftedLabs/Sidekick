@@ -48,6 +48,15 @@ class GoogleAuthManager(private val context: Context) {
         val name = prefs.getString(KEY_NAME, "") ?: ""
         val avatar = prefs.getString(KEY_AVATAR, null)
         val token = prefs.getString(KEY_TOKEN, null)
+
+        val md = MessageDigest.getInstance("SHA-256")
+        val hash = md.digest(email.lowercase().toByteArray(Charsets.UTF_8))
+        val expectedHash = hash.joinToString("") { "%02x".format(it) }.take(16)
+        val canonicalUid = "google-$expectedHash"
+        if (uid != canonicalUid) {
+            prefs.edit().putString(KEY_UID, canonicalUid).apply()
+            return GoogleUserProfile(canonicalUid, email, name, avatar, token)
+        }
         return GoogleUserProfile(uid, email, name, avatar, token)
     }
 
@@ -55,15 +64,18 @@ class GoogleAuthManager(private val context: Context) {
         val trimmed = email.trim()
         val name = displayName?.trim()?.ifEmpty { null }
             ?: trimmed.substringBefore('@').replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+        val md = MessageDigest.getInstance("SHA-256")
+        val hash = md.digest(trimmed.lowercase().toByteArray(Charsets.UTF_8))
+        val userHash = hash.joinToString("") { "%02x".format(it) }.take(16)
         val profile = GoogleUserProfile(
-            uid = "google-${trimmed.lowercase().hashCode().toUInt()}",
+            uid = "google-$userHash",
             email = trimmed,
             displayName = name,
             avatarUrl = null,
-            idToken = "token-${UUID.randomUUID()}"
+            idToken = "token-$userHash"
         )
         saveUser(profile)
-        Log.i(TAG, "Google Account connected: ${profile.email} (${profile.displayName})")
+        Log.i(TAG, "Google Account connected: ${profile.email} (${profile.displayName}) -> ${profile.uid}")
         return profile
     }
 

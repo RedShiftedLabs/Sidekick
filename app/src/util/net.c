@@ -306,6 +306,11 @@ net_set_tcp_nodelay(sc_socket socket, bool tcp_nodelay) {
     }
 #endif
 
+    // Expand socket receive and send buffers to 512 KB to avoid TCP window collapse during 1080p60 bursts
+    int buf_size = 512 * 1024;
+    setsockopt(raw_sock, SOL_SOCKET, SO_RCVBUF, (const void *) &buf_size, sizeof(buf_size));
+    setsockopt(raw_sock, SOL_SOCKET, SO_SNDBUF, (const void *) &buf_size, sizeof(buf_size));
+
     assert(ret == 0);
     return true;
 }

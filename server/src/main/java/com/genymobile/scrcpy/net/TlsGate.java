@@ -22,6 +22,7 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -117,6 +118,7 @@ public final class TlsGate implements Closeable {
 
     private volatile boolean accepting = true;
     private volatile String assemblyFingerprint;
+    private volatile String serverSpkiSha256 = "";
     private volatile Map<String, byte[]> pinnedFingerprints = Collections.emptyMap();
     private volatile Map<String, String> pinnedLabels = Collections.emptyMap();
     private volatile AuditLog auditLog;
@@ -175,6 +177,10 @@ public final class TlsGate implements Closeable {
         return serverSocket.getLocalPort();
     }
 
+    public String getServerSpkiSha256() {
+        return serverSpkiSha256 != null ? serverSpkiSha256 : "";
+    }
+
     public void setAuditLog(AuditLog auditLog) {
         this.auditLog = auditLog;
     }
@@ -216,6 +222,16 @@ public final class TlsGate implements Closeable {
         KeyStore ks = KeyStore.getInstance("PKCS12");
         try (InputStream in = new FileInputStream(keystoreFile)) {
             ks.load(in, password);
+        }
+
+        Enumeration<String> aliases = ks.aliases();
+        while (aliases.hasMoreElements()) {
+            String alias = aliases.nextElement();
+            Certificate cert = ks.getCertificate(alias);
+            if (cert instanceof X509Certificate) {
+                this.serverSpkiSha256 = toHex(spkiSha256((X509Certificate) cert));
+                break;
+            }
         }
 
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
@@ -505,6 +521,8 @@ public final class TlsGate implements Closeable {
     private void handleHandshake(SSLSocket socket, String ip) {
         try {
             socket.setTcpNoDelay(true);
+            socket.setSendBufferSize(512 * 1024);
+            socket.setReceiveBufferSize(512 * 1024);
             socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
 
             // Parse NOTHING before the TLS 1.3 mTLS handshake succeeds
@@ -539,7 +557,10 @@ public final class TlsGate implements Closeable {
             socket.setKeepAlive(true);
             resetFailures(ip);
 
-            String label = pinnedLabels.getOrDefault(fpHex, "paired-client");
+            String label = pinnedLabels.get(fpHex);
+            if (label == null) {
+                label = "paired-client";
+            }
             Peer peer = new Peer(socket, role, fpHex, label, ip);
             if (!accepting || !isArmed() || !readyQueue.offer(peer)) {
                 closeQuietly(socket);
@@ -571,7 +592,14 @@ public final class TlsGate implements Closeable {
         if (throttles.size() > MAX_TRACKED_IPS) {
             throttles.clear();
         }
-        IpThrottle state = throttles.computeIfAbsent(ip, k -> new IpThrottle());
+        IpThrottle state = throttles.get(ip);
+        if (state == null) {
+            state = new IpThrottle();
+            IpThrottle prev = throttles.putIfAbsent(ip, state);
+            if (prev != null) {
+                state = prev;
+            }
+        }
         synchronized (state) {
             state.failures++;
             if (state.failures >= RATE_LIMIT_THRESHOLD) {

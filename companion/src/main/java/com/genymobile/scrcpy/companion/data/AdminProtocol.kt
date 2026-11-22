@@ -79,6 +79,7 @@ object AdminProtocol {
         val mdnsName = (map["mdnsName"] as? String).orEmpty()
         val pairedCount = (map["pairedCount"] as? Long)?.toInt() ?: 0
         val uptimeMs = (map["uptimeMs"] as? Long) ?: 0L
+        val serverSpki = (map["serverSpki"] as? String).orEmpty()
 
         @Suppress("UNCHECKED_CAST")
         val sessMap = map["activeSession"] as? Map<String, Any?>
@@ -99,6 +100,7 @@ object AdminProtocol {
             pairedCount = pairedCount,
             uptimeMs = uptimeMs,
             activeSession = session,
+            serverSpki = serverSpki,
         )
     }
 

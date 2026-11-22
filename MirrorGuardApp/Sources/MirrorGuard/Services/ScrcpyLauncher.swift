@@ -64,9 +64,9 @@ enum ScrcpyLauncher {
         switch profile {
         case "native":
             args.append(contentsOf: [
-                "--video-buffer=0",
-                "--audio-buffer=25",
-                "--audio-output-buffer=5",
+                "--video-buffer=25",
+                "--audio-buffer=80",
+                "--audio-output-buffer=20",
                 "--max-fps=60"
             ])
         case "custom":
@@ -75,9 +75,9 @@ enum ScrcpyLauncher {
                 args.append("--max-size=\(customSize)")
             }
             let customAudioBuf = UserDefaults.standard.integer(forKey: "custom_audio_buffer")
-            let audioBuf = customAudioBuf > 0 ? customAudioBuf : 20
+            let audioBuf = customAudioBuf > 0 ? customAudioBuf : 80
             args.append("--audio-buffer=\(audioBuf)")
-            args.append("--audio-output-buffer=5")
+            args.append("--audio-output-buffer=20")
             let customBitrate = UserDefaults.standard.string(forKey: "custom_bitrate") ?? ""
             if !customBitrate.isEmpty {
                 args.append("--video-bit-rate=\(customBitrate)")
@@ -86,13 +86,13 @@ enum ScrcpyLauncher {
             if customFps > 0 {
                 args.append("--max-fps=\(customFps)")
             }
-            args.append("--video-buffer=0")
+            args.append("--video-buffer=25")
         default: // "low_latency" (Recommended default)
             args.append(contentsOf: [
                 "--max-size=1920",
-                "--video-buffer=0",
-                "--audio-buffer=20",
-                "--audio-output-buffer=5",
+                "--video-buffer=25",
+                "--audio-buffer=80",
+                "--audio-output-buffer=20",
                 "--max-fps=60"
             ])
         }

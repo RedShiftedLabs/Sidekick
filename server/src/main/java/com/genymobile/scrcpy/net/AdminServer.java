@@ -100,6 +100,10 @@ public final class AdminServer implements Closeable {
         boolean revokeClient(String fingerprintHex) throws IOException;
 
         boolean authorizeClient(String fingerprintHex, String label) throws IOException;
+
+        default String getServerSpki() {
+            return "";
+        }
     }
 
     private final class Subscriber {
@@ -422,6 +426,7 @@ public final class AdminServer implements Closeable {
                 .append(",\"tlsPort\":").append(controller.getTlsPort())
                 .append(",\"mdnsName\":\"").append(AuditLog.escapeJson(mdns != null ? mdns : "")).append('"')
                 .append(",\"pairedCount\":").append(clients.size())
+                .append(",\"serverSpki\":\"").append(AuditLog.escapeJson(controller.getServerSpki())).append('"')
                 .append(",\"uptimeMs\":").append(uptimeMs)
                 .append(",\"activeSession\":");
         if (active == null) {

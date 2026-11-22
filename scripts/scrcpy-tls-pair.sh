@@ -218,6 +218,11 @@ start_daemon() {
     adb_cmd shell "cat > '$REMOTE_DIR/start-daemon.sh' << 'EOF'
 #!/system/bin/sh
 umask 077
+
+# Ensure 5 GHz SoftAP preference is active in WifiResourceCache
+cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
+cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
+
 CLASSPATH=$REMOTE_DIR/scrcpy-server.jar \
 nohup app_process / com.genymobile.scrcpy.Server $SERVER_VERSION \
   log_level=info \
@@ -234,6 +239,9 @@ nohup app_process / com.genymobile.scrcpy.Server $SERVER_VERSION \
   tls_admin_port=$ADMIN_PORT \
   tls_admin_token_file=$REMOTE_DIR/companion.token \
   tls_audit_file=$REMOTE_DIR/audit.jsonl \
+  max_size=1920 \
+  max_fps=60 \
+  video_bit_rate=8000000 \
   </dev/null >$REMOTE_DIR/daemon.log 2>&1 &
 echo \$! > $REMOTE_DIR/daemon.pid
 EOF
@@ -308,6 +316,12 @@ case "$CMD" in
         adb_cmd push "$TMPDIR_WORK/clients.txt" "$REMOTE_DIR/clients.txt" >/dev/null
         adb_cmd push "$TMPDIR_WORK/armed" "$REMOTE_DIR/armed" >/dev/null
         adb_cmd shell "chmod 600 '$REMOTE_DIR/server.p12' '$REMOTE_DIR/keystore.pass' '$REMOTE_DIR/clients.txt' '$REMOTE_DIR/armed' && chmod 644 '$REMOTE_DIR/scrcpy-server.jar'"
+
+        printf '%s\n' "$CLIENT_FP" > "$LOCAL_DIR/client.spki"
+        chmod 600 "$LOCAL_DIR/client.spki"
+        printf '%s\n' "$SERVER_FP" > "$LOCAL_DIR/server.spki"
+        chmod 600 "$LOCAL_DIR/server.spki"
+        adb_cmd shell "printf '%s\n' '$SERVER_FP' > '$REMOTE_DIR/server.spki' 2>/dev/null && chmod 644 '$REMOTE_DIR/server.spki' 2>/dev/null || true"
 
         # 4. Generate fresh 256-bit BLE P2P key & write Mac client config (mdns_name populated by start_daemon)
         openssl rand -hex 32 > "$LOCAL_DIR/ble.key"

@@ -101,10 +101,10 @@ sc_audio_regulator_pull(struct sc_audio_regulator *ar, uint8_t *out,
         // dropped to keep the latency minimal. However, this would cause very
         // audible glitches, so let the clock compensation restore the target
         // latency.
-#ifdef SC_AUDIO_REGULATOR_DEBUG
-        LOGD("[Audio] Buffer underflow, inserting silence: %" PRIu32 " samples",
-             silence);
-#endif
+        if (played) {
+            LOGW("[Audio] Buffer underflow, inserting silence: %" PRIu32 " samples",
+                 silence);
+        }
         memset(out + TO_BYTES(read), 0, TO_BYTES(silence));
 
         bool received = atomic_load_explicit(&ar->received,
@@ -152,7 +152,17 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
         // More than 100ms: consider it as a discontinuity
         // (typically because silence packets were not captured)
         uint32_t can_read = sc_audiobuf_can_read(&ar->buf);
-        if (input_samples + can_read < ar->target_buffering) {
+        if (pts - ar->next_expected_pts > 500000) {
+            // Track transition (>500ms): clear any stale underrun buffer so the new track starts fresh without trimming
+            sc_mutex_lock(&ar->mutex);
+            uint32_t stale = sc_audiobuf_can_read(&ar->buf);
+            if (stale) {
+                sc_audiobuf_read(&ar->buf, NULL, stale);
+            }
+            sc_mutex_unlock(&ar->mutex);
+            // Re-arm pre-roll so the new track starts from a complete, full target buffer cushion
+            atomic_store_explicit(&ar->played, false, memory_order_relaxed);
+        } else if (input_samples + can_read < ar->target_buffering) {
             // Adjust buffering to the target value directly
             uint32_t silence = ar->target_buffering - can_read - input_samples;
             sc_audiobuf_write_silence(&ar->buf, silence);
@@ -246,14 +256,15 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
                                              memory_order_relaxed);
         ar->underflow_report += underflow;
 
-        max_buffered_samples = ar->target_buffering * 11 / 10
-                             + 60 * ar->sample_rate / 1000 /* 60 ms */;
+        // Allow up to 250ms of buffering margin for wireless Wi-Fi packet bunching
+        max_buffered_samples = ar->target_buffering * 12 / 10
+                             + 250 * ar->sample_rate / 1000 /* 250 ms */;
     } else {
         // Playback not started yet, do not accumulate more than
         // max_initial_buffering samples, this would cause unnecessary delay
         // (and glitches to compensate) on start.
         max_buffered_samples = ar->target_buffering
-                             + 10 * ar->sample_rate / 1000 /* 10 ms */;
+                             + 50 * ar->sample_rate / 1000 /* 50 ms */;
     }
 
     uint32_t can_read = sc_audiobuf_can_read(&ar->buf);
@@ -273,7 +284,7 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
 
         if (skip_samples) {
             if (played) {
-                LOGD("[Audio] Buffering threshold exceeded, skipping %" PRIu32
+                LOGW("[Audio] Buffering threshold exceeded, skipping %" PRIu32
                      " samples", skip_samples);
 #ifdef SC_AUDIO_REGULATOR_DEBUG
             } else {
@@ -326,11 +337,12 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
         float avg = sc_average_get(&ar->avg_buffering);
         int diff = ar->target_buffering - avg;
 
-        // Enable compensation when the difference exceeds +/- 4ms.
-        // Disable compensation when the difference is lower than +/- 1ms.
+        // Over wireless, timing fluctuations within 20ms are normal packet jitter.
+        // Enable compensation when clock drift exceeds +/- 25ms, disable below 10ms.
+        // This avoids continuous resampling and robotic/metallic pitch shifting.
         int threshold = ar->compensation_active
-                      ? ar->sample_rate     / 1000  /* 1ms */
-                      : ar->sample_rate * 4 / 1000; /* 4ms */
+                      ? ar->sample_rate * 10 / 1000  /* 10ms */
+                      : ar->sample_rate * 25 / 1000; /* 25ms */
 
         if (abs(diff) < threshold) {
             // Do not compensate for small values, the error is just noise

@@ -12,4 +12,7 @@ local.properties
 /output/
 MirrorGuardApp/.build/
 MirrorGuard.app/
+Pixel 6a.app/
+Sidekick.app/
+*.app/
 .vscode/

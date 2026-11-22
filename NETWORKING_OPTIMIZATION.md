@@ -163,8 +163,10 @@ When the Pixel is connected via USB for development mode:
 * Pixel broadcasts 5 GHz Hotspot on Channel 161.
 * Mac joins "Pixel 6a" network.
 * Mac gets internet bridged through the phone (from campus Wi-Fi or cellular data).
-* Launch mirroring via `Pixel 6a.app` or CLI:
+* Launch mirroring via `Sidekick.app` or CLI:
   ```bash
+  open /Users/redshifted/sidekick/Sidekick.app
+  # or CLI:
   ./build/app/scrcpy --tls --audio-buffer=80 --video-buffer=25
   ```
 

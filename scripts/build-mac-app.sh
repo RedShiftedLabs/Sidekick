@@ -1,34 +1,26 @@
 #!/usr/bin/env bash
-# Build MirrorGuard.app native macOS bundle
+# Build Sidekick.app native macOS bundle
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-APP_DIR="${ROOT_DIR}/MirrorGuardApp"
-BUILD_DIR="${APP_DIR}/.build/debug"
 
-DEVICE_NAME="$(cat "${HOME}/.config/scrcpy-tls/model" 2>/dev/null | tr -d '\r\n' || echo "Pixel 6a")"
-if [[ -z "${DEVICE_NAME}" ]]; then
-    DEVICE_NAME="Pixel 6a"
-fi
-BUNDLE_DIR="${ROOT_DIR}/${DEVICE_NAME}.app"
+BUNDLE_NAME="Sidekick"
+BUNDLE_DIR="${ROOT_DIR}/${BUNDLE_NAME}.app"
 
 echo "==> Building scrcpy native engine with ninja..."
 ninja -C "${ROOT_DIR}/build"
 
-echo "==> Packaging ${BUNDLE_DIR}..."
-rm -rf "${BUNDLE_DIR}" "${ROOT_DIR}/MirrorGuard.app"
+echo "==> Cleaning old app bundles..."
+rm -rf "${ROOT_DIR}/MirrorGuard.app" "${ROOT_DIR}/Pixel 6a.app" "${BUNDLE_DIR}"
+
 mkdir -p "${BUNDLE_DIR}/Contents/MacOS"
 mkdir -p "${BUNDLE_DIR}/Contents/Resources"
 
-echo "==> Packaging native scrcpy engine as ${DEVICE_NAME}..."
-cp "${ROOT_DIR}/build/app/scrcpy" "${BUNDLE_DIR}/Contents/MacOS/${DEVICE_NAME}"
-chmod +x "${BUNDLE_DIR}/Contents/MacOS/${DEVICE_NAME}"
-ln -sf "${DEVICE_NAME}" "${BUNDLE_DIR}/Contents/MacOS/MirrorGuard"
-ln -sf "${DEVICE_NAME}" "${BUNDLE_DIR}/Contents/MacOS/scrcpy"
-
-# Symlink MirrorGuard.app -> ${DEVICE_NAME}.app for backwards compatibility
-ln -sfn "${DEVICE_NAME}.app" "${ROOT_DIR}/MirrorGuard.app"
+echo "==> Packaging native scrcpy engine as ${BUNDLE_NAME}..."
+cp "${ROOT_DIR}/build/app/scrcpy" "${BUNDLE_DIR}/Contents/MacOS/${BUNDLE_NAME}"
+chmod +x "${BUNDLE_DIR}/Contents/MacOS/${BUNDLE_NAME}"
+ln -sf "${BUNDLE_NAME}" "${BUNDLE_DIR}/Contents/MacOS/scrcpy"
 
 if [[ -f "${ROOT_DIR}/build/server/scrcpy-server" ]]; then
     echo "==> Bundling scrcpy-server into ${BUNDLE_DIR}/Contents/Resources/scrcpy-server..."
@@ -37,7 +29,7 @@ fi
 
 # Copy MacOSside.icns / AppIcon.icns
 if [[ -f "${ROOT_DIR}/app/data/MacOSside.icns" ]]; then
-    echo "==> Using custom MacOSside.icns for ${DEVICE_NAME}..."
+    echo "==> Using custom MacOSside.icns for ${BUNDLE_NAME}..."
     cp "${ROOT_DIR}/app/data/MacOSside.icns" "${BUNDLE_DIR}/Contents/Resources/AppIcon.icns"
     cp "${ROOT_DIR}/app/data/MacOSside.icns" "${BUNDLE_DIR}/Contents/Resources/MacOSside.icns"
 elif [[ -f "${ROOT_DIR}/app/data/AppIcon.icns" ]]; then
@@ -53,15 +45,15 @@ cat << EOF > "${BUNDLE_DIR}/Contents/Info.plist"
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>${DEVICE_NAME}</string>
+    <string>${BUNDLE_NAME}</string>
     <key>CFBundleIdentifier</key>
-    <string>com.mirrorguard.mac</string>
+    <string>com.sidekick.mac</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>${DEVICE_NAME}</string>
+    <string>${BUNDLE_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>${DEVICE_NAME}</string>
+    <string>${BUNDLE_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -79,11 +71,13 @@ cat << EOF > "${BUNDLE_DIR}/Contents/Info.plist"
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>MirrorGuard uses Bluetooth LE to discover and wake paired Android devices for secure routerless screen mirroring.</string>
+    <string>Sidekick uses Bluetooth LE to discover and wake paired Android devices for secure routerless screen mirroring.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MirrorGuard connects to paired Android devices over local Wi-Fi and Wi-Fi Direct.</string>
+    <string>Sidekick connects to paired Android devices over local Wi-Fi and Wi-Fi Direct.</string>
 </dict>
 </plist>
 EOF
 
-echo "==> MirrorGuard.app bundle created at ${BUNDLE_DIR}"
+codesign --force --sign - "${BUNDLE_DIR}" 2>/dev/null || true
+
+echo "==> ${BUNDLE_NAME}.app bundle created at ${BUNDLE_DIR}"

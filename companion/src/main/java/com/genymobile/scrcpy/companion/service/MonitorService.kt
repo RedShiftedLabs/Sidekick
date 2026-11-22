@@ -407,15 +407,16 @@ class MonitorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val activeSession = status?.activeSession
         val (title, text, icon) = when {
             status == null -> Triple(
                 getString(R.string.app_name),
                 "Daemon offline or not linked",
                 R.drawable.ic_shield_off,
             )
-            status.activeSession != null -> Triple(
+            activeSession != null -> Triple(
                 "Mirroring active",
-                "Connected to ${status.activeSession.label} (${status.activeSession.remoteIp})",
+                "Connected to ${activeSession.label} (${activeSession.remoteIp})",
                 R.drawable.ic_cast_connected,
             )
             status.armed -> Triple(
@@ -560,13 +561,37 @@ class MonitorService : Service() {
         val activeNow = status?.activeSession != null
 
         if (activeNow) {
+            val wasAlreadyActive = hadActiveSession
             hadActiveSession = true
             p2pController.onTlsSessionStarted()
+
+            // When a streaming session begins or is active, automatically enforce 5 GHz posture
+            if (!wasAlreadyActive) {
+                scope.launch {
+                    Log.i(TAG, "Streaming session active: automatically enforcing 5 GHz posture via Shizuku...")
+                    if (shizukuManager.isRunning() && shizukuManager.hasPermission()) {
+                        val r = shizukuManager.enforce5GHzStreamingPosture()
+                        Log.i(TAG, "Shizuku 5GHz result: $r")
+                    } else if (localAdbManager.isPaired()) {
+                        val r = localAdbManager.enforce5GHzStreamingPosture()
+                        Log.i(TAG, "Local ADB 5GHz result: $r")
+                    }
+                }
+            }
         } else if (hadActiveSession) {
             hadActiveSession = false
             // Tear down short-lived P2P group immediately when the mTLS session ends
             if (p2pController.currentSnapshot.active) {
                 p2pController.stopGroup()
+            }
+            // Restore client Wi-Fi posture so device reconnects to campus WLAN
+            scope.launch {
+                Log.i(TAG, "Streaming session ended: restoring client Wi-Fi posture...")
+                if (shizukuManager.isRunning() && shizukuManager.hasPermission()) {
+                    shizukuManager.restoreWifiClientPosture()
+                } else if (localAdbManager.isPaired()) {
+                    localAdbManager.restoreWifiClientPosture()
+                }
             }
         }
 

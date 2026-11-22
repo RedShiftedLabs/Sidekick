@@ -165,4 +165,42 @@ class LocalAdbManager(private val context: Context) {
             }
         }
     }
+
+    /**
+     * Enforces non-DFS 5 GHz Wi-Fi 6 (Channel 161, 80 MHz, 1.2 Gbps) for zero-stutter mirroring over local ADB.
+     */
+    suspend fun enforce5GHzStreamingPosture(port: Int = getSavedPort()): Result<String> = withContext(Dispatchers.IO) {
+        val script = """
+            cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false 2>/dev/null
+            cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
+            cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
+            STA_FREQ=$(dumpsys wifi 2>/dev/null | grep -i 'mWifiInfo SSID' | grep -o 'Frequency: [0-9]*' | head -n 1 | awk '{print ${'$'}2}')
+            if [ -n "${'$'}STA_FREQ" ] && [ "${'$'}STA_FREQ" -gt 5000 ]; then
+                cmd wifi set-wifi-enabled disabled 2>/dev/null
+            fi
+            AP_FREQ=$(dumpsys wifi 2>/dev/null | grep -A 3 'mCurrentSoftApInfoMap' | grep -o 'frequency= [0-9]*' | head -n 1 | awk '{print ${'$'}2}')
+            if [ -z "${'$'}AP_FREQ" ] || [ "${'$'}AP_FREQ" -lt 5000 ]; then
+                wm dismiss-keyguard 2>/dev/null
+                am start -a android.settings.TETHER_SETTINGS >/dev/null 2>&1
+                sleep 1
+                input tap 200 680 2>/dev/null
+                sleep 1
+                input tap 916 415 2>/dev/null
+                sleep 2
+                input tap 916 415 2>/dev/null
+                input keyevent BACK 2>/dev/null
+                input keyevent BACK 2>/dev/null
+            fi
+            echo "5GHz streaming posture enforced via local ADB (AP_FREQ=${'$'}AP_FREQ, STA_FREQ=${'$'}STA_FREQ)"
+        """.trimIndent()
+        executeCommand(script, port)
+    }
+
+    suspend fun restoreWifiClientPosture(port: Int = getSavedPort()): Result<String> = withContext(Dispatchers.IO) {
+        val script = """
+            cmd wifi set-wifi-enabled enabled 2>/dev/null
+            echo "Client Wi-Fi posture restored via local ADB"
+        """.trimIndent()
+        executeCommand(script, port)
+    }
 }

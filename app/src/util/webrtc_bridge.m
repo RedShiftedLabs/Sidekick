@@ -83,15 +83,26 @@ sc_webrtc_bridge_create(const struct sc_webrtc_config *config) {
     }
 
     if (config) {
-        bridge->config = *config;
-        if (!bridge->config.stun_server || strlen(bridge->config.stun_server) == 0) {
-            bridge->config.stun_server = SC_WEBRTC_DEFAULT_STUN;
-        }
-        if (bridge->config.timeout_ms <= 0) {
-            bridge->config.timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS;
-        }
+        bridge->config.stun_server = (config->stun_server && config->stun_server[0] != '\0')
+            ? strdup(config->stun_server) : strdup(SC_WEBRTC_DEFAULT_STUN);
+        bridge->config.cloud_backend = (config->cloud_backend && config->cloud_backend[0] != '\0')
+            ? strdup(config->cloud_backend) : strdup("");
+        bridge->config.user_id = (config->user_id && config->user_id[0] != '\0')
+            ? strdup(config->user_id) : strdup("");
+        bridge->config.peer_device_id = (config->peer_device_id && config->peer_device_id[0] != '\0')
+            ? strdup(config->peer_device_id) : strdup("android_peer");
+        bridge->config.ble_key_path = (config->ble_key_path && config->ble_key_path[0] != '\0')
+            ? strdup(config->ble_key_path) : strdup("");
+        bridge->config.ble_counter_path = (config->ble_counter_path && config->ble_counter_path[0] != '\0')
+            ? strdup(config->ble_counter_path) : strdup("");
+        bridge->config.timeout_ms = config->timeout_ms > 0 ? config->timeout_ms : SC_WEBRTC_DEFAULT_TIMEOUT_MS;
     } else {
-        bridge->config.stun_server = SC_WEBRTC_DEFAULT_STUN;
+        bridge->config.stun_server = strdup(SC_WEBRTC_DEFAULT_STUN);
+        bridge->config.cloud_backend = strdup("");
+        bridge->config.user_id = strdup("");
+        bridge->config.peer_device_id = strdup("android_peer");
+        bridge->config.ble_key_path = strdup("");
+        bridge->config.ble_counter_path = strdup("");
         bridge->config.timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS;
     }
 
@@ -241,40 +252,59 @@ dc_message_cb(int id, const char *message, int size, void *ptr) {
 static bool
 exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
     @autoreleasepool {
-        NSString *backend = bridge->config.cloud_backend ? [NSString stringWithUTF8String:bridge->config.cloud_backend] : @"";
-        NSString *userId = bridge->config.user_id ? [NSString stringWithUTF8String:bridge->config.user_id] : @"";
-        NSString *peerId = bridge->config.peer_device_id ? [NSString stringWithUTF8String:bridge->config.peer_device_id] : @"";
-
-        if (backend.length == 0) {
+        NSString *backend = (bridge->config.cloud_backend && strlen(bridge->config.cloud_backend) > 0)
+            ? [NSString stringWithUTF8String:bridge->config.cloud_backend] : nil;
+        if (!backend || backend.length == 0) {
             backend = [[NSUserDefaults standardUserDefaults] stringForKey:@"cloud_sync_backend_url"];
         }
-        if (backend.length == 0) {
+        if (!backend || backend.length == 0) {
             const char *env_backend = getenv("SCRCPY_CLOUD_BACKEND");
-            if (env_backend) {
+            if (env_backend && strlen(env_backend) > 0) {
                 backend = [NSString stringWithUTF8String:env_backend];
             }
         }
-        if (backend.length == 0) {
+        if (!backend || backend.length == 0) {
             backend = @"mock://sidekick-cloud.local";
         }
 
-        if (userId.length == 0) {
+        NSString *userId = (bridge->config.user_id && strlen(bridge->config.user_id) > 0)
+            ? [NSString stringWithUTF8String:bridge->config.user_id] : nil;
+        if (!userId || userId.length == 0) {
             userId = [[NSUserDefaults standardUserDefaults] stringForKey:@"cloud_sync_user_id"];
-            if (userId.length == 0) {
+            if (!userId || userId.length == 0) {
                 NSString *profileJson = [[NSUserDefaults standardUserDefaults] stringForKey:@"sidekick_google_profile_json"];
                 if (profileJson.length > 0) {
                     NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:[profileJson dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-                    if ([dict isKindOfClass:[NSDictionary class]] && dict[@"uid"]) {
-                        userId = dict[@"uid"];
+                    if ([dict isKindOfClass:[NSDictionary class]]) {
+                        id rawUid = dict[@"uid"];
+                        if ([rawUid isKindOfClass:[NSString class]] && [(NSString *)rawUid length] > 0) {
+                            userId = (NSString *)rawUid;
+                        } else if ([rawUid isKindOfClass:[NSNumber class]]) {
+                            userId = [(NSNumber *)rawUid stringValue];
+                        }
                     }
                 }
             }
         }
-        if (userId.length == 0) {
+        if (!userId || userId.length == 0) {
             userId = @"default";
         }
 
-        NSString *roomId = [NSString stringWithFormat:@"user-%@", userId];
+        NSString *peerId = (bridge->config.peer_device_id && strlen(bridge->config.peer_device_id) > 0)
+            ? [NSString stringWithUTF8String:bridge->config.peer_device_id] : nil;
+        if (!peerId || peerId.length == 0) {
+            peerId = @"android_peer";
+        }
+
+        NSString *safeUserId = [userId stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]] ?: @"default";
+        NSString *safePeerId = [peerId stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]] ?: @"android_peer";
+        NSString *roomId = [NSString stringWithFormat:@"user-%@", safeUserId];
+
+        NSString *localSdp = (bridge->local_sdp && strlen(bridge->local_sdp) > 0)
+            ? [NSString stringWithUTF8String:bridge->local_sdp] : nil;
+        if (!localSdp) {
+            localSdp = @"";
+        }
 
         if ([backend hasPrefix:@"mock://"]) {
             LOGI("WebRTC signaling: local mock IPC relay mode (room: %s)", [roomId UTF8String]);
@@ -286,11 +316,15 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
             NSString *candMacPath = [tmpDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_candidates_macos.json", roomId]];
             NSString *candAndroidPath = [tmpDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_candidates_android.json", roomId]];
 
+            // Clean up any stale answer/candidates from previous runs for this room
+            [[NSFileManager defaultManager] removeItemAtPath:answerPath error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:candAndroidPath error:nil];
+
             // 1. Write local offer
             NSDictionary *offerDict = @{
-                @"sdp": [NSString stringWithUTF8String:bridge->local_sdp ? bridge->local_sdp : ""],
+                @"sdp": localSdp ?: @"",
                 @"type": @"offer",
-                @"peerId": peerId,
+                @"peerId": (peerId && peerId.length > 0) ? peerId : @"android_peer",
                 @"timestamp": @((int64_t)([[NSDate date] timeIntervalSince1970] * 1000))
             };
             NSData *offerData = [NSJSONSerialization dataWithJSONObject:offerDict options:NSJSONWritingPrettyPrinted error:nil];
@@ -300,14 +334,19 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
             pthread_mutex_lock(&bridge->mutex);
             NSMutableArray *candList = [NSMutableArray array];
             for (size_t i = 0; i < bridge->candidate_count; ++i) {
+                NSString *cSdp = (bridge->candidates[i] && strlen(bridge->candidates[i]) > 0)
+                    ? [NSString stringWithUTF8String:bridge->candidates[i]] : nil;
+                NSString *cMid = (bridge->candidate_mids[i] && strlen(bridge->candidate_mids[i]) > 0)
+                    ? [NSString stringWithUTF8String:bridge->candidate_mids[i]] : nil;
                 [candList addObject:@{
-                    @"sdp": [NSString stringWithUTF8String:bridge->candidates[i]],
-                    @"sdpMid": [NSString stringWithUTF8String:bridge->candidate_mids[i]],
-                    @"sdpMLineIndex": @(0)
+                    @"sdp": cSdp ?: @"",
+                    @"sdpMid": cMid ?: @"0",
+                    @"sdpMLineIndex": @(0),
+                    @"peerId": (peerId && peerId.length > 0) ? peerId : @"android_peer"
                 }];
             }
             pthread_mutex_unlock(&bridge->mutex);
-            NSData *candData = [NSJSONSerialization dataWithJSONObject:@{@"candidates": candList} options:0 error:nil];
+            NSData *candData = [NSJSONSerialization dataWithJSONObject:@{@"candidates": candList ?: @[]} options:0 error:nil];
             [candData writeToFile:candMacPath atomically:YES];
 
             // 3. Poll for mock answer
@@ -317,31 +356,45 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
                     NSData *ansData = [NSData dataWithContentsOfFile:answerPath];
                     if (ansData) {
                         NSDictionary *json = [NSJSONSerialization JSONObjectWithData:ansData options:0 error:nil];
-                        if ([json isKindOfClass:[NSDictionary class]] && json[@"sdp"]) {
-                            NSString *ansSdp = json[@"sdp"];
-                            LOGI("Discovered local mock WebRTC SDP answer");
-                            bridge->remote_sdp = strdup([ansSdp UTF8String]);
-                            bridge->remote_sdp_type = strdup("answer");
-                            rtcSetRemoteDescription(bridge->pc, bridge->remote_sdp, "answer");
+                        if ([json isKindOfClass:[NSDictionary class]]) {
+                            id rawSdp = json[@"sdp"];
+                            if ([rawSdp isKindOfClass:[NSString class]] && [(NSString *)rawSdp length] > 0) {
+                                NSString *ansSdp = (NSString *)rawSdp;
+                                LOGI("Discovered local mock WebRTC SDP answer");
+                                pthread_mutex_lock(&bridge->mutex);
+                                free(bridge->remote_sdp);
+                                bridge->remote_sdp = strdup([ansSdp UTF8String]);
+                                free(bridge->remote_sdp_type);
+                                bridge->remote_sdp_type = strdup("answer");
+                                pthread_mutex_unlock(&bridge->mutex);
+                                rtcSetRemoteDescription(bridge->pc, bridge->remote_sdp, "answer");
 
-                            // Also read remote candidates if available
-                            if ([[NSFileManager defaultManager] fileExistsAtPath:candAndroidPath]) {
-                                NSData *cData = [NSData dataWithContentsOfFile:candAndroidPath];
-                                if (cData) {
-                                    NSDictionary *cJson = [NSJSONSerialization JSONObjectWithData:cData options:0 error:nil];
-                                    NSArray *cArr = cJson[@"candidates"];
-                                    if ([cArr isKindOfClass:[NSArray class]]) {
-                                        for (NSDictionary *c in cArr) {
-                                            NSString *sdp = c[@"sdp"];
-                                            NSString *mid = c[@"sdpMid"] ?: @"0";
-                                            if (sdp.length > 0) {
-                                                rtcAddRemoteCandidate(bridge->pc, [sdp UTF8String], [mid UTF8String]);
+                                // Also read remote candidates if available
+                                if ([[NSFileManager defaultManager] fileExistsAtPath:candAndroidPath]) {
+                                    NSData *cData = [NSData dataWithContentsOfFile:candAndroidPath];
+                                    if (cData) {
+                                        NSDictionary *cJson = [NSJSONSerialization JSONObjectWithData:cData options:0 error:nil];
+                                        if ([cJson isKindOfClass:[NSDictionary class]]) {
+                                            id cArr = cJson[@"candidates"];
+                                            if ([cArr isKindOfClass:[NSArray class]]) {
+                                                for (id c in (NSArray *)cArr) {
+                                                    if ([c isKindOfClass:[NSDictionary class]]) {
+                                                        id rawCSdp = c[@"sdp"];
+                                                        id rawCMid = c[@"sdpMid"];
+                                                        if ([rawCSdp isKindOfClass:[NSString class]] && [(NSString *)rawCSdp length] > 0) {
+                                                            NSString *sdp = (NSString *)rawCSdp;
+                                                            NSString *mid = ([rawCMid isKindOfClass:[NSString class]] || [rawCMid isKindOfClass:[NSNumber class]])
+                                                                ? [NSString stringWithFormat:@"%@", rawCMid] : @"0";
+                                                            rtcAddRemoteCandidate(bridge->pc, [sdp UTF8String], [mid UTF8String]);
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                return true;
                             }
-                            return true;
                         }
                     }
                 }
@@ -353,17 +406,26 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
         NSString *offerUrlStr = [NSString stringWithFormat:@"%@/relay/%@/signaling/offer.json", backend, roomId];
         NSString *answerUrlStr = [NSString stringWithFormat:@"%@/relay/%@/signaling/answer.json", backend, roomId];
         NSString *macCandidatesUrlStr = [NSString stringWithFormat:@"%@/relay/%@/signaling/candidates/macos.json", backend, roomId];
-        NSString *remoteCandidatesUrlStr = [NSString stringWithFormat:@"%@/relay/%@/signaling/candidates/%@.json", backend, roomId, peerId];
+        NSString *remoteCandidatesUrlStr = [NSString stringWithFormat:@"%@/relay/%@/signaling/candidates/%@.json", backend, roomId, safePeerId];
+
+        NSURL *offerUrl = [NSURL URLWithString:offerUrlStr];
+        NSURL *answerUrl = [NSURL URLWithString:answerUrlStr];
+        NSURL *macCandidatesUrl = [NSURL URLWithString:macCandidatesUrlStr];
+        NSURL *remoteCandidatesUrl = [NSURL URLWithString:remoteCandidatesUrlStr];
+        if (!offerUrl || !answerUrl || !macCandidatesUrl || !remoteCandidatesUrl) {
+            LOGE("Invalid WebRTC signaling URL constructed");
+            return false;
+        }
 
         // 1. Post local SDP offer
-        NSMutableURLRequest *offerReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:offerUrlStr]];
+        NSMutableURLRequest *offerReq = [NSMutableURLRequest requestWithURL:offerUrl];
         [offerReq setHTTPMethod:@"PUT"];
         [offerReq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
 
         NSDictionary *offerDict = @{
-            @"sdp": [NSString stringWithUTF8String:bridge->local_sdp ? bridge->local_sdp : ""],
+            @"sdp": localSdp ?: @"",
             @"type": @"offer",
-            @"peerId": peerId,
+            @"peerId": (peerId && peerId.length > 0) ? peerId : @"android_peer",
             @"timestamp": @((int64_t)([[NSDate date] timeIntervalSince1970] * 1000))
         };
         NSData *offerBody = [NSJSONSerialization dataWithJSONObject:offerDict options:0 error:nil];
@@ -383,7 +445,12 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
                 dispatch_semaphore_signal(sem);
             }];
         [task resume];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        intptr_t semRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        if (semRes != 0) {
+            [task cancel];
+            LOGW("CloudSync offer publish timed out");
+            return false;
+        }
 
         if (!offerSuccess) {
             LOGW("Could not dispatch SDP offer via CloudSync");
@@ -394,19 +461,23 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
         pthread_mutex_lock(&bridge->mutex);
         NSMutableArray *candList = [NSMutableArray array];
         for (size_t i = 0; i < bridge->candidate_count; ++i) {
+            NSString *cSdp = (bridge->candidates[i] && strlen(bridge->candidates[i]) > 0)
+                ? [NSString stringWithUTF8String:bridge->candidates[i]] : nil;
+            NSString *cMid = (bridge->candidate_mids[i] && strlen(bridge->candidate_mids[i]) > 0)
+                ? [NSString stringWithUTF8String:bridge->candidate_mids[i]] : nil;
             [candList addObject:@{
-                @"sdp": [NSString stringWithUTF8String:bridge->candidates[i]],
-                @"sdpMid": [NSString stringWithUTF8String:bridge->candidate_mids[i]],
+                @"sdp": cSdp ?: @"",
+                @"sdpMid": cMid ?: @"0",
                 @"sdpMLineIndex": @(0),
                 @"peerId": @"macos"
             }];
         }
         pthread_mutex_unlock(&bridge->mutex);
 
-        NSMutableURLRequest *candReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:macCandidatesUrlStr]];
+        NSMutableURLRequest *candReq = [NSMutableURLRequest requestWithURL:macCandidatesUrl];
         [candReq setHTTPMethod:@"PUT"];
         [candReq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        NSData *candBody = [NSJSONSerialization dataWithJSONObject:@{@"candidates": candList} options:0 error:nil];
+        NSData *candBody = [NSJSONSerialization dataWithJSONObject:@{@"candidates": candList ?: @[]} options:0 error:nil];
         [candReq setHTTPBody:candBody];
         NSURLSessionDataTask *candTask = [[NSURLSession sharedSession] dataTaskWithRequest:candReq
             completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { (void)d; (void)r; (void)e; }];
@@ -414,61 +485,90 @@ exchange_signaling_cloud(struct sc_webrtc_bridge *bridge) {
 
         // 3. Poll for remote SDP answer
         sc_tick deadline = sc_tick_now() + SC_TICK_FROM_MS(bridge->config.timeout_ms);
-        __block NSString *answerSdp = nil;
+        NSString *answerSdp = nil;
 
         while (sc_tick_now() < deadline && !bridge->stopped) {
-            NSMutableURLRequest *pollReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:answerUrlStr]];
+            NSMutableURLRequest *pollReq = [NSMutableURLRequest requestWithURL:answerUrl];
             [pollReq setHTTPMethod:@"GET"];
 
             dispatch_semaphore_t pollSem = dispatch_semaphore_create(0);
+            __block NSString *pollSdp = nil;
             NSURLSessionDataTask *pollTask = [[NSURLSession sharedSession] dataTaskWithRequest:pollReq
                 completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
                     if (!error && data && [(NSHTTPURLResponse *)response statusCode] == 200) {
                         NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                        if ([json isKindOfClass:[NSDictionary class]] && json[@"sdp"]) {
-                            answerSdp = json[@"sdp"];
+                        if ([json isKindOfClass:[NSDictionary class]]) {
+                            id raw = json[@"sdp"];
+                            if ([raw isKindOfClass:[NSString class]] && [(NSString *)raw length] > 0) {
+                                pollSdp = (NSString *)raw;
+                            }
                         }
                     }
                     dispatch_semaphore_signal(pollSem);
                 }];
             [pollTask resume];
-            dispatch_semaphore_wait(pollSem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
+            intptr_t pollWait = dispatch_semaphore_wait(pollSem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
+            if (pollWait != 0) {
+                [pollTask cancel];
+            } else if (pollSdp && pollSdp.length > 0) {
+                answerSdp = pollSdp;
+            }
 
             if (answerSdp && answerSdp.length > 0) {
                 LOGI("Discovered SDP answer from remote companion via CloudSync");
+                pthread_mutex_lock(&bridge->mutex);
+                free(bridge->remote_sdp);
                 bridge->remote_sdp = strdup([answerSdp UTF8String]);
+                free(bridge->remote_sdp_type);
                 bridge->remote_sdp_type = strdup("answer");
+                pthread_mutex_unlock(&bridge->mutex);
                 rtcSetRemoteDescription(bridge->pc, bridge->remote_sdp, "answer");
 
                 // Also fetch remote candidates from Android peer
-                NSMutableURLRequest *remoteCandReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:remoteCandidatesUrlStr]];
+                NSMutableURLRequest *remoteCandReq = [NSMutableURLRequest requestWithURL:remoteCandidatesUrl];
                 [remoteCandReq setHTTPMethod:@"GET"];
                 dispatch_semaphore_t rCandSem = dispatch_semaphore_create(0);
+                __block NSData *rCandData = nil;
                 NSURLSessionDataTask *rCandTask = [[NSURLSession sharedSession] dataTaskWithRequest:remoteCandReq
                     completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
                         if (!error && data && [(NSHTTPURLResponse *)response statusCode] == 200) {
-                            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                            if ([json isKindOfClass:[NSDictionary class]]) {
-                                NSArray *cands = json[@"candidates"];
-                                if ([cands isKindOfClass:[NSArray class]]) {
-                                    for (NSDictionary *c in cands) {
-                                        NSString *sdp = c[@"sdp"];
-                                        NSString *mid = c[@"sdpMid"] ?: @"0";
-                                        if (sdp.length > 0) {
-                                            rtcAddRemoteCandidate(bridge->pc, [sdp UTF8String], [mid UTF8String]);
-                                        }
-                                    }
-                                } else if (json[@"sdp"]) {
-                                    NSString *sdp = json[@"sdp"];
-                                    NSString *mid = json[@"sdpMid"] ?: @"0";
-                                    rtcAddRemoteCandidate(bridge->pc, [sdp UTF8String], [mid UTF8String]);
-                                }
-                            }
+                            rCandData = data;
                         }
                         dispatch_semaphore_signal(rCandSem);
                     }];
                 [rCandTask resume];
-                dispatch_semaphore_wait(rCandSem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
+                intptr_t rCandWait = dispatch_semaphore_wait(rCandSem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
+                if (rCandWait != 0) {
+                    [rCandTask cancel];
+                } else if (rCandData) {
+                    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:rCandData options:0 error:nil];
+                    if ([json isKindOfClass:[NSDictionary class]]) {
+                        id cands = json[@"candidates"];
+                        if ([cands isKindOfClass:[NSArray class]]) {
+                            for (id c in (NSArray *)cands) {
+                                if ([c isKindOfClass:[NSDictionary class]]) {
+                                    id rawSdp = c[@"sdp"];
+                                    id rawMid = c[@"sdpMid"];
+                                    if ([rawSdp isKindOfClass:[NSString class]] && [(NSString *)rawSdp length] > 0) {
+                                        NSString *sdp = (NSString *)rawSdp;
+                                        NSString *mid = ([rawMid isKindOfClass:[NSString class]] || [rawMid isKindOfClass:[NSNumber class]])
+                                            ? [NSString stringWithFormat:@"%@", rawMid] : @"0";
+                                        rtcAddRemoteCandidate(bridge->pc, [sdp UTF8String], [mid UTF8String]);
+                                    }
+                                }
+                            }
+                        } else {
+                            id rawSdp = json[@"sdp"];
+                            if ([rawSdp isKindOfClass:[NSString class]] && [(NSString *)rawSdp length] > 0) {
+                                id rawMid = json[@"sdpMid"];
+                                NSString *sdp = (NSString *)rawSdp;
+                                NSString *mid = ([rawMid isKindOfClass:[NSString class]] || [rawMid isKindOfClass:[NSNumber class]])
+                                    ? [NSString stringWithFormat:@"%@", rawMid] : @"0";
+                                rtcAddRemoteCandidate(bridge->pc, [sdp UTF8String], [mid UTF8String]);
+                            }
+                        }
+                    }
+                }
 
                 return true;
             }
@@ -816,6 +916,13 @@ sc_webrtc_bridge_destroy(struct sc_webrtc_bridge *bridge) {
 
     pthread_mutex_destroy(&bridge->mutex);
     pthread_cond_destroy(&bridge->cond);
+
+    free((void *)bridge->config.stun_server);
+    free((void *)bridge->config.cloud_backend);
+    free((void *)bridge->config.user_id);
+    free((void *)bridge->config.peer_device_id);
+    free((void *)bridge->config.ble_key_path);
+    free((void *)bridge->config.ble_counter_path);
 
     free(bridge);
     LOGI("WebRTC bridge destroyed cleanly");

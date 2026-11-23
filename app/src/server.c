@@ -1058,6 +1058,10 @@ connect_tls_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
 static int
 run_server_tls(struct sc_server *server) {
     const struct sc_server_params *params = &server->params;
+    char *safe_pin = NULL;
+    char *peer_device_id = NULL;
+    char *cloud_backend = NULL;
+    char *cloud_user_id = NULL;
     struct sc_tls_config cfg;
     sc_tls_config_load(NULL, &cfg);
 
@@ -1093,7 +1097,17 @@ run_server_tls(struct sc_server *server) {
         }
     }
 
-    const char *pin_str = params->tls_pin ? params->tls_pin : cfg.pin;
+    safe_pin = (params->tls_pin ? params->tls_pin : cfg.pin)
+        ? strdup(params->tls_pin ? params->tls_pin : cfg.pin) : NULL;
+    const char *pin_str = safe_pin;
+
+    if (mdns_name && mdns_name[0] != '\0') {
+        peer_device_id = strdup(mdns_name);
+    } else if (safe_pin && safe_pin[0] != '\0') {
+        peer_device_id = strdup(safe_pin);
+    } else {
+        peer_device_id = strdup("android_peer");
+    }
 
     char *default_cert = NULL;
     char *default_key = NULL;
@@ -1186,8 +1200,8 @@ run_server_tls(struct sc_server *server) {
         goto error_connection_failed;
     }
 
-    char *cloud_backend = cfg.cloud_backend ? strdup(cfg.cloud_backend) : NULL;
-    char *cloud_user_id = cfg.cloud_user_id ? strdup(cfg.cloud_user_id) : NULL;
+    cloud_backend = cfg.cloud_backend ? strdup(cfg.cloud_backend) : NULL;
+    cloud_user_id = cfg.cloud_user_id ? strdup(cfg.cloud_user_id) : NULL;
 
     struct sc_tls_ctx *tls_ctx = sc_tls_ctx_create(
         cert_path, key_path, has_pass ? passphrase : NULL, server_pin);
@@ -1256,6 +1270,10 @@ run_server_tls(struct sc_server *server) {
                     port = mdns_res.port;
                     resolved_via_mdns = true;
                     hotspot_fallback_ok = true;
+                    if (mdns_res.instance_name[0] != '\0') {
+                        free(peer_device_id);
+                        peer_device_id = strdup(mdns_res.instance_name);
+                    }
                     LOGI("Direct Hotspot mTLS daemon '%s' ready at %s:%" PRIu16
                          " in %" PRId64 " ms",
                          mdns_res.instance_name, mdns_res.host, mdns_res.port,
@@ -1375,6 +1393,10 @@ run_server_tls(struct sc_server *server) {
                 addr = mdns_res.ipv4;
                 port = mdns_res.port;
                 resolved_via_mdns = true;
+                if (mdns_res.instance_name[0] != '\0') {
+                    free(peer_device_id);
+                    peer_device_id = strdup(mdns_res.instance_name);
+                }
                 LOGI("Discovered anonymous service '%s' at %s:%" PRIu16
                      " in %" PRId64 " ms",
                      mdns_res.instance_name, mdns_res.host, mdns_res.port,
@@ -1407,11 +1429,11 @@ run_server_tls(struct sc_server *server) {
                     LOGI("[Tier 3] Bonjour and BLE P2P unavailable; engaging WebRTC DataChannel over STUN...");
                     struct sc_webrtc_config wcfg = {
                         .stun_server = SC_WEBRTC_DEFAULT_STUN,
-                        .cloud_backend = cloud_backend,
-                        .user_id = cloud_user_id,
-                        .peer_device_id = mdns_name ? mdns_name : (pin_str ? pin_str : "android_peer"),
-                        .ble_key_path = ble_key_path,
-                        .ble_counter_path = ble_counter_path,
+                        .cloud_backend = cloud_backend ? cloud_backend : "",
+                        .user_id = cloud_user_id ? cloud_user_id : "",
+                        .peer_device_id = peer_device_id ? peer_device_id : "android_peer",
+                        .ble_key_path = ble_key_path ? ble_key_path : "",
+                        .ble_counter_path = ble_counter_path ? ble_counter_path : "",
                         .timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS,
                     };
                     webrtc_bridge = sc_webrtc_bridge_create(&wcfg);
@@ -1537,11 +1559,11 @@ run_server_tls(struct sc_server *server) {
                 LOGI("[Tier 3] Direct LAN / Hotspot unreachable; engaging WebRTC DataChannel over STUN...");
                 struct sc_webrtc_config wcfg = {
                     .stun_server = SC_WEBRTC_DEFAULT_STUN,
-                    .cloud_backend = cloud_backend,
-                    .user_id = cloud_user_id,
-                    .peer_device_id = mdns_name ? mdns_name : (pin_str ? pin_str : "android_peer"),
-                    .ble_key_path = ble_key_path,
-                    .ble_counter_path = ble_counter_path,
+                    .cloud_backend = cloud_backend ? cloud_backend : "",
+                    .user_id = cloud_user_id ? cloud_user_id : "",
+                    .peer_device_id = peer_device_id ? peer_device_id : "android_peer",
+                    .ble_key_path = ble_key_path ? ble_key_path : "",
+                    .ble_counter_path = ble_counter_path ? ble_counter_path : "",
                     .timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS,
                 };
                 webrtc_bridge = sc_webrtc_bridge_create(&wcfg);
@@ -1693,6 +1715,8 @@ run_server_tls(struct sc_server *server) {
     free(cloud_user_id);
     free(ble_key_path);
     free(ble_counter_path);
+    free(safe_pin);
+    free(peer_device_id);
 
     return 0;
 
@@ -1701,7 +1725,9 @@ fail_sockets:
         sc_webrtc_bridge_destroy(webrtc_bridge);
     }
     free(cloud_backend);
+    cloud_backend = NULL;
     free(cloud_user_id);
+    cloud_user_id = NULL;
     if (p2p_active) {
         sc_p2p_macos_teardown(&p2p_session);
         uint8_t ble_key[SC_P2P_KEY_LEN];
@@ -1725,8 +1751,20 @@ fail_sockets:
     if (control_socket != SC_SOCKET_NONE) {
         net_close(control_socket);
     }
+    free(safe_pin);
+    safe_pin = NULL;
+    free(peer_device_id);
+    peer_device_id = NULL;
 
 error_connection_failed:
+    free(cloud_backend);
+    cloud_backend = NULL;
+    free(cloud_user_id);
+    cloud_user_id = NULL;
+    free(safe_pin);
+    safe_pin = NULL;
+    free(peer_device_id);
+    peer_device_id = NULL;
     server->cbs->on_connection_failed(server, server->cbs_userdata);
     return -1;
 }

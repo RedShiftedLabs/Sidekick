@@ -22,6 +22,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.genymobile.scrcpy.companion.MainActivity
 import com.genymobile.scrcpy.companion.R
+import com.genymobile.scrcpy.companion.cloud.CloudSyncManager
 import com.genymobile.scrcpy.companion.data.ActiveSession
 import com.genymobile.scrcpy.companion.data.AdminClient
 import com.genymobile.scrcpy.companion.data.AdminConfigStore
@@ -38,6 +39,7 @@ import com.genymobile.scrcpy.companion.p2p.BleGattP2pServer
 import com.genymobile.scrcpy.companion.p2p.BleP2pCrypto
 import com.genymobile.scrcpy.companion.p2p.WifiP2pGroupController
 import com.genymobile.scrcpy.companion.tile.ArmTileService
+import com.genymobile.scrcpy.companion.webrtc.WebRtcBridgeServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -95,6 +97,8 @@ class MonitorService : Service() {
     private lateinit var bleServer: BleGattP2pServer
     private lateinit var localAdbManager: LocalAdbManager
     private lateinit var shizukuManager: ShizukuManager
+    private lateinit var webRtcServer: WebRtcBridgeServer
+    private var cloudSyncManager: CloudSyncManager? = null
 
     @Volatile
     private var hadActiveSession = false
@@ -137,6 +141,22 @@ class MonitorService : Service() {
                 publishP2pUiState(p2pController.currentSnapshot)
             },
         )
+        val cloudManager = CloudSyncManager(this, scope)
+        this.cloudSyncManager = cloudManager
+        webRtcServer = WebRtcBridgeServer(
+            context = this,
+            scope = scope,
+            targetPortProvider = { MonitorStateBus.snapshot.value.status?.tlsPort ?: 27183 },
+            onLocalCandidate = { cand ->
+                cloudManager.publishWebRtcCandidate(cand)
+            },
+            onAnswerGenerated = { answerSdp ->
+                cloudManager.publishWebRtcAnswer(answerSdp)
+            },
+        )
+        cloudManager.setWebRtcBridgeServer(webRtcServer)
+        webRtcServer.start()
+
         runCatching {
             ContextCompat.registerReceiver(
                 this,
@@ -209,6 +229,8 @@ class MonitorService : Service() {
             runCatching { unregisterReceiver(bluetoothStateReceiver) }
             btReceiverRegistered = false
         }
+        webRtcServer.stop()
+        cloudSyncManager?.stopSync()
         bleServer.stop()
         p2pController.close()
         closeActiveSocket()

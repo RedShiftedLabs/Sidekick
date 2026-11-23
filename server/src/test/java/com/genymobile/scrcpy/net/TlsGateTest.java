@@ -132,6 +132,7 @@ public class TlsGateTest {
         writeFile(armedFile, "1\n");
 
         try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
+            gate.rateLimitLoopback = true;
             int port = gate.getLocalPort();
 
             // 1. Plaintext TCP client must be rejected quickly and never reach readyQueue
@@ -278,6 +279,7 @@ public class TlsGateTest {
         writeFile(armedFile, "1\n");
 
         try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
+            gate.rateLimitLoopback = true;
             int port = gate.getLocalPort();
 
             // Trigger 5 consecutive plaintext failures from 127.0.0.1

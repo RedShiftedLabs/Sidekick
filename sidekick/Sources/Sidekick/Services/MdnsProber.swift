@@ -28,21 +28,23 @@ private actor ProbeSession {
 /// Probes a device's reachability via direct TCP connect or mDNS.
 enum MdnsProber {
 
-    /// Returns `.reachable` if the device answers a TCP connect within 2 s.
+    /// Returns `.reachable` if the device answers a TCP connect within 2 s or is online via Tier 3 WebRTC Cloud.
     static func probe(device: Device) async -> Device.Reachability {
         guard !Task.isCancelled else { return .unknown }
 
+        // Tier 1: Check USB loopback first (instant: < 1 ms)
+        let loopbackResult = await probeEndpoint(host: "127.0.0.1", port: device.port, deviceId: device.id)
+        if loopbackResult == .reachable {
+            return .reachable
+        }
+
         var candidateHosts: [String] = []
-        // Try direct IP host first if configured (crucial for Wi-Fi networks where multicast DNS is filtered)
-        if let h = device.host, !h.isEmpty {
+        // Tier 2 & direct LAN: direct IP host or mDNS
+        if let h = device.host, !h.isEmpty && h != "127.0.0.1" {
             candidateHosts.append(h)
         }
         if let m = device.mdnsName, !m.isEmpty {
             candidateHosts.append(m.hasSuffix(".local") ? m : "\(m).local")
-        }
-
-        if candidateHosts.isEmpty {
-            return .unknown
         }
 
         for host in candidateHosts {
@@ -51,6 +53,12 @@ enum MdnsProber {
                 return .reachable
             }
         }
+
+        // Tier 3: If device is active on CloudSync, it is reachable over STUN WebRTC DataChannel
+        if device.isCloudSynced {
+            return .reachable
+        }
+
         return .unreachable
     }
 

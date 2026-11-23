@@ -578,12 +578,15 @@ public final class TlsGate implements Closeable {
         }
     }
 
+    // Visible for testing
+    volatile boolean rateLimitLoopback = false;
+
     private static boolean isLoopback(String ip) {
         return "127.0.0.1".equals(ip) || "::1".equals(ip) || "localhost".equalsIgnoreCase(ip);
     }
 
     private boolean isRateLimited(String ip) {
-        if (isLoopback(ip)) {
+        if (!rateLimitLoopback && isLoopback(ip)) {
             return false;
         }
         IpThrottle state = throttles.get(ip);
@@ -596,7 +599,7 @@ public final class TlsGate implements Closeable {
     }
 
     private void recordFailure(String ip) {
-        if (isLoopback(ip)) {
+        if (!rateLimitLoopback && isLoopback(ip)) {
             return;
         }
         if (throttles.size() > MAX_TRACKED_IPS) {

@@ -2629,6 +2629,7 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
       break;
     case 'n':
       opts->control = false;
+      opts->turn_screen_off = false;
       break;
     case 'N':
       opts->video_playback = false;

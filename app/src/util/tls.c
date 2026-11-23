@@ -191,6 +191,12 @@ sc_tls_config_load(const char *path, struct sc_tls_config *out) {
         } else if (!strcmp(key, "ble_key")) {
             free(out->ble_key_path);
             out->ble_key_path = expand_tilde(val);
+        } else if (!strcmp(key, "cloud_backend")) {
+            free(out->cloud_backend);
+            out->cloud_backend = strdup(val);
+        } else if (!strcmp(key, "cloud_user_id") || !strcmp(key, "user_id")) {
+            free(out->cloud_user_id);
+            out->cloud_user_id = strdup(val);
         }
     }
 
@@ -208,6 +214,8 @@ sc_tls_config_destroy(struct sc_tls_config *cfg) {
     free(cfg->keychain_service);
     free(cfg->keychain_account);
     free(cfg->ble_key_path);
+    free(cfg->cloud_backend);
+    free(cfg->cloud_user_id);
     memset(cfg, 0, sizeof(*cfg));
 }
 

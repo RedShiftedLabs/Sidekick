@@ -76,6 +76,7 @@ src = [
     'src/util/tls.c',
     'src/util/tls_auth_macos.m',
     'src/util/ui_macos.m',
+    'src/util/webrtc_bridge.m',
 ]
 
 feature_test_macros = [
@@ -116,6 +117,20 @@ cc = meson.get_compiler('c')
 
 static = get_option('static')
 
+libdatachannel_inc = include_directories('../deps/libdatachannel/include')
+libdatachannel_dir = meson.current_source_dir() + '/../deps/libdatachannel/lib'
+
+datachannel_dep = declare_dependency(
+    include_directories: libdatachannel_inc,
+    link_args: [
+        '-L' + libdatachannel_dir,
+        '-ldatachannel',
+        '-ljuice',
+        '-lusrsctp',
+        '-lc++',
+    ]
+)
+
 dependencies = [
     dependency('libavformat', version: '>= 60.3', static: static),
     dependency('libavcodec', version: '>= 60.3', static: static),
@@ -125,6 +140,7 @@ dependencies = [
     dependency('openssl', static: static),
     dependency('appleframeworks', modules: ['AppKit', 'CoreBluetooth', 'CoreWLAN', 'Foundation', 'LocalAuthentication', 'QuartzCore', 'Security']),
     cc.find_library('objc'),
+    datachannel_dep,
 ]
 
 if usb_support
@@ -278,6 +294,12 @@ if get_option('buildtype') == 'debug'
         ['test_vector', [
             'tests/test_vector.c',
         ]],
+        ['test_webrtc', [
+            'tests/test_webrtc.c',
+            'src/util/webrtc_bridge.m',
+            'src/util/log.c',
+            'src/util/tick.c',
+        ]],
     ]
 
     foreach t : tests
@@ -285,7 +307,8 @@ if get_option('buildtype') == 'debug'
         exe = executable(t[0], sources,
                          include_directories: src_dir,
                          dependencies: dependencies,
-                         c_args: ['-DSC_TEST'])
+                         c_args: ['-DSC_TEST'],
+                         objc_args: ['-fobjc-arc', '-mmacosx-version-min=12.0'])
         test(t[0], exe)
     endforeach
 endif

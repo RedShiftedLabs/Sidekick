@@ -16,3 +16,4 @@ Pixel 6a.app/
 Sidekick.app/
 *.app/
 .vscode/
+.DS_Store

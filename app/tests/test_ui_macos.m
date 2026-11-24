@@ -998,30 +998,32 @@ test_fixes_regression_cases(void) {
         [bridge processMouseDown:zeroClick];
         assert(s_msg_count == 0);
 
-        // 9. Device vibration continuous streaming haptic lifecycle
+        // 9. Device vibration hybrid (short crisp pulse + continuous sustain stream)
         ui_macos_flush_device_vibrate_for_test();
         uint64_t initialPulses = ui_macos_device_vibrate_pulse_count();
         assert(!ui_macos_is_device_vibrating());
 
-        // Short tap still emits initial segment and stops cleanly
+        // Short UI gesture (< 110ms sustain onset delay) emits strictly 1 crisp pulse
         ui_macos_on_device_vibrate(true);
+        assert(ui_macos_is_device_vibrating());
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
         assert(ui_macos_is_device_vibrating());
         ui_macos_on_device_vibrate(false);
         assert(!ui_macos_is_device_vibrating());
         ui_macos_flush_device_vibrate_for_test();
-        assert(ui_macos_device_vibrate_pulse_count() >= initialPulses + 1);
+        assert(ui_macos_device_vibrate_pulse_count() == initialPulses + 1);
 
-        // Continuous vibration streams 8ms 100Hz segments seamlessly (> 4 segments in 60ms)
+        // Continuous vibration (> 110ms onset delay) transitions seamlessly into 6.5ms sine stream
         uint64_t beforeStream = ui_macos_device_vibrate_pulse_count();
         ui_macos_on_device_vibrate(true);
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.18]];
         assert(ui_macos_is_device_vibrating());
         ui_macos_on_device_vibrate(true);
         assert(ui_macos_is_device_vibrating());
         ui_macos_on_device_vibrate(false);
         assert(!ui_macos_is_device_vibrating());
         ui_macos_flush_device_vibrate_for_test();
-        assert(ui_macos_device_vibrate_pulse_count() >= beforeStream + 5);
+        assert(ui_macos_device_vibrate_pulse_count() >= beforeStream + 6);
 
         // Background thread dispatch + attach_display(NULL, NULL) cleanup
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);

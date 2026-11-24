@@ -1126,12 +1126,18 @@ static dispatch_queue_t s_hapticQueue = nil;
 static dispatch_source_t s_vibrateTimer = nil;
 static NSUInteger s_vibrateTicks = 0;
 static atomic_uint_fast64_t s_vibratePulseCount = 0;
-// ActuationID 15 with durScale 1.33f plays an 8ms pure 100Hz sine segment;
-// streaming every 8ms yields a seamless 100% duty-cycle continuous vibration.
-static const uint64_t kDeviceVibrateStreamIntervalNs = 8ULL * NSEC_PER_MSEC;
-static const NSUInteger kDeviceVibrateMaxTicks = 3750; // ~30s safety cap
-static const int32_t kMtActuationSineId = 15;
-static const float kMtContinuousAmpScale = 1.65f;
+// Short UI taps/gestures on Pixel stay active ~65-88ms due to HAL latency;
+// wait 110ms before starting continuous 100Hz streaming so brief tasks emit
+// a single crisp Mac-style pulse while sustained waves stream seamlessly.
+static const uint64_t kDeviceVibrateSustainDelayNs = 110ULL * NSEC_PER_MSEC;
+static const uint64_t kDeviceVibrateStreamIntervalNs = 6500ULL * NSEC_PER_USEC;
+static const uint64_t kDeviceVibrateStreamLeewayNs = 250ULL * NSEC_PER_USEC;
+static const NSUInteger kDeviceVibrateMaxTicks = 4600; // ~30s safety cap
+static const int32_t kMtActuationTapId = 3;   // Crisp 7ms Mac Light Gaussian pulse
+static const float kMtTapAmpScale = 0.85f;
+static const float kMtTapDurScale = 1.0f;
+static const int32_t kMtActuationSineId = 15; // Smooth 8ms 100Hz sine segment
+static const float kMtContinuousAmpScale = 0.90f;
 static const float kMtContinuousDurScale = 1.33f;
 
 static void ensure_mt_actuator_api(void) {
@@ -1287,13 +1293,12 @@ static bool actuate_open_mt_array_once(CFArrayRef actuators, int32_t actId,
   return anySuccess;
 }
 
-static bool actuate_stream_chunk_on_queue(void) {
+static bool actuate_mt_waveform_on_queue(int32_t actId, float ampScale,
+                                         float durScale) {
   if (!open_mt_actuators_on_queue()) {
     return false;
   }
-  if (actuate_open_mt_array_once(s_mtActuators, kMtActuationSineId,
-                                 kMtContinuousAmpScale,
-                                 kMtContinuousDurScale)) {
+  if (actuate_open_mt_array_once(s_mtActuators, actId, ampScale, durScale)) {
     return true;
   }
   close_mt_actuators_on_queue();
@@ -1301,22 +1306,33 @@ static bool actuate_stream_chunk_on_queue(void) {
   if (!open_mt_actuators_on_queue()) {
     return false;
   }
-  return actuate_open_mt_array_once(s_mtActuators, kMtActuationSineId,
-                                    kMtContinuousAmpScale,
-                                    kMtContinuousDurScale);
+  return actuate_open_mt_array_once(s_mtActuators, actId, ampScale, durScale);
 }
 
-static void perform_fallback_haptic_on_main(void) {
+static void perform_fallback_haptic_on_main(bool isTap) {
+  NSHapticFeedbackPattern pattern = isTap ? NSHapticFeedbackPatternAlignment
+                                          : NSHapticFeedbackPatternGeneric;
   [[NSHapticFeedbackManager defaultPerformer]
-      performFeedbackPattern:NSHapticFeedbackPatternGeneric
+      performFeedbackPattern:pattern
              performanceTime:NSHapticFeedbackPerformanceTimeNow];
 }
 
+static void emit_tap_pulse_on_queue(void) {
+  if (!actuate_mt_waveform_on_queue(kMtActuationTapId, kMtTapAmpScale,
+                                    kMtTapDurScale)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      perform_fallback_haptic_on_main(true);
+    });
+  }
+  atomic_fetch_add(&s_vibratePulseCount, 1);
+}
+
 static void emit_stream_segment_on_queue(NSUInteger tick) {
-  if (!actuate_stream_chunk_on_queue()) {
+  if (!actuate_mt_waveform_on_queue(kMtActuationSineId, kMtContinuousAmpScale,
+                                    kMtContinuousDurScale)) {
     if ((tick % 6) == 0) {
       dispatch_async(dispatch_get_main_queue(), ^{
-        perform_fallback_haptic_on_main();
+        perform_fallback_haptic_on_main(false);
       });
     }
   }
@@ -1338,12 +1354,12 @@ static void apply_device_vibrate_on_queue(bool active) {
     return;
   }
   if (s_vibrateTimer) {
-    // Already streaming continuously; extend timeout without interrupting wave.
+    // Already active; extend sustain without cutting off ongoing wave.
     s_vibrateTicks = 0;
     return;
   }
 
-  emit_stream_segment_on_queue(0);
+  emit_tap_pulse_on_queue();
   s_vibrateTicks = 0;
 
   dispatch_source_t timer =
@@ -1353,8 +1369,8 @@ static void apply_device_vibrate_on_queue(bool active) {
   }
   dispatch_source_set_timer(
       timer,
-      dispatch_time(DISPATCH_TIME_NOW, (int64_t)kDeviceVibrateStreamIntervalNs),
-      kDeviceVibrateStreamIntervalNs, 1ULL * NSEC_PER_MSEC);
+      dispatch_time(DISPATCH_TIME_NOW, (int64_t)kDeviceVibrateSustainDelayNs),
+      kDeviceVibrateStreamIntervalNs, kDeviceVibrateStreamLeewayNs);
   dispatch_source_set_event_handler(timer, ^{
     s_vibrateTicks++;
     if (s_vibrateTicks > kDeviceVibrateMaxTicks) {

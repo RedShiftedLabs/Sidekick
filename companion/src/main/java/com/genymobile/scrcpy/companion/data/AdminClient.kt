@@ -3,6 +3,7 @@ package com.genymobile.scrcpy.companion.data
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetAddress
@@ -90,6 +91,38 @@ class AdminClient(private val config: AdminConfig) {
             AdminProtocol.parseBooleanField(line, "shutdown") ?: true
         } catch (_: Exception) {
             true // connection close is expected on daemon exit
+        }
+    }
+
+    /**
+     * Streams a file from Android to the active Mac session via the loopback AdminServer.
+     */
+    fun sendFile(fileName: String, totalSize: Long, input: InputStream): Boolean {
+        val safeName = fileName
+            .replace("/", "_")
+            .replace("\\", "_")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+            .ifEmpty { "shared_file" }
+        openSocket(readTimeoutMs = 30_000).use { socket ->
+            val out = socket.getOutputStream()
+            val header = "AUTH ${config.token}\nSEND_FILE $totalSize $safeName\n"
+            out.write(header.toByteArray(Charsets.UTF_8))
+            val buf = ByteArray(65536)
+            var remaining = totalSize
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                remaining -= n
+            }
+            out.flush()
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            val line = reader.readLine()
+                ?: throw IOException("Daemon closed connection during file transfer")
+            return AdminProtocol.parseBooleanField(line, "sent") ?: false
         }
     }
 

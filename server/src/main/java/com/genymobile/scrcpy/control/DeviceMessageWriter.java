@@ -12,6 +12,7 @@ public class DeviceMessageWriter {
 
     private static final int MESSAGE_MAX_SIZE = 1 << 18; // 256k
     public static final int CLIPBOARD_TEXT_MAX_LENGTH = MESSAGE_MAX_SIZE - 5; // type: 1 byte; length: 4 bytes
+    public static final int FILE_NAME_MAX_LENGTH = 255;
 
     private final DataOutputStream dos;
 
@@ -23,22 +24,54 @@ public class DeviceMessageWriter {
         int type = msg.getType();
         dos.writeByte(type);
         switch (type) {
-            case DeviceMessage.TYPE_CLIPBOARD:
+            case DeviceMessage.TYPE_CLIPBOARD: {
                 String text = msg.getText();
                 byte[] raw = text.getBytes(StandardCharsets.UTF_8);
                 int len = StringUtils.getUtf8TruncationIndex(raw, CLIPBOARD_TEXT_MAX_LENGTH);
                 dos.writeInt(len);
                 dos.write(raw, 0, len);
                 break;
+            }
             case DeviceMessage.TYPE_ACK_CLIPBOARD:
                 dos.writeLong(msg.getSequence());
                 break;
-            case DeviceMessage.TYPE_UHID_OUTPUT:
+            case DeviceMessage.TYPE_UHID_OUTPUT: {
                 dos.writeShort(msg.getId());
                 byte[] data = msg.getData();
                 dos.writeShort(data.length);
                 dos.write(data);
                 break;
+            }
+            case DeviceMessage.TYPE_FILE_BEGIN: {
+                dos.writeInt(msg.getId());
+                dos.writeLong(msg.getSequence());
+                byte[] rawName = msg.getText().getBytes(StandardCharsets.UTF_8);
+                int nameLen = StringUtils.getUtf8TruncationIndex(rawName, FILE_NAME_MAX_LENGTH);
+                dos.writeByte(nameLen);
+                dos.write(rawName, 0, nameLen);
+                break;
+            }
+            case DeviceMessage.TYPE_FILE_CHUNK: {
+                dos.writeInt(msg.getId());
+                byte[] chunk = msg.getData();
+                dos.writeInt(chunk.length);
+                dos.write(chunk);
+                break;
+            }
+            case DeviceMessage.TYPE_FILE_END:
+                dos.writeInt(msg.getId());
+                dos.writeBoolean(msg.getFlag());
+                break;
+            case DeviceMessage.TYPE_FILE_LIST: {
+                dos.writeInt(msg.getId());
+                String json = msg.getText() != null ? msg.getText() : "[]";
+                byte[] rawJson = json.getBytes(StandardCharsets.UTF_8);
+                int maxJsonLen = MESSAGE_MAX_SIZE - 9;
+                int jsonLen = StringUtils.getUtf8TruncationIndex(rawJson, maxJsonLen);
+                dos.writeInt(jsonLen);
+                dos.write(rawJson, 0, jsonLen);
+                break;
+            }
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }

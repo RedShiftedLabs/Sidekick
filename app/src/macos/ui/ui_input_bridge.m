@@ -638,6 +638,11 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
         [self dispatchSdlEvent:&dropEvent];
         processedAny = YES;
     }
+    if (processedAny) {
+        [[NSHapticFeedbackManager defaultPerformer]
+            performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
+    }
     return processedAny;
 }
 

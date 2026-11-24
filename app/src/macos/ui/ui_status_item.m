@@ -28,6 +28,7 @@
     _onHomeClicked = nil;
     _onAppSwitchClicked = nil;
     _onExpandNotificationsClicked = nil;
+    _onPhoneFilesClicked = nil;
     _onCloseClicked = nil;
     _onMinimizeClicked = nil;
     _onToggleFullScreenClicked = nil;
@@ -180,6 +181,11 @@
         [statusMenu addItem:[NSMenuItem separatorItem]];
 
         // 2. Device Quick Controls
+        [statusMenu addItem:[self createItemWithTitle:@"Phone Files…"
+                                               action:@selector(onPhoneFilesItemClicked:)
+                                        keyEquivalent:@""
+                                               symbol:@"folder.fill"]];
+
         [statusMenu addItem:[self createItemWithTitle:@"Take Screenshot"
                                                action:@selector(onScreenshotItemClicked:)
                                         keyEquivalent:@""
@@ -335,6 +341,13 @@
     (void)sender;
     if (self.onExpandNotificationsClicked) {
         self.onExpandNotificationsClicked();
+    }
+}
+
+- (void)onPhoneFilesItemClicked:(id)sender {
+    (void)sender;
+    if (self.onPhoneFilesClicked) {
+        self.onPhoneFilesClicked();
     }
 }
 

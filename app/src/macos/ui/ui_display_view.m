@@ -12,6 +12,8 @@
 
 @interface MirrorDisplayView () {
     NSTrackingArea *_trackingArea;
+    NSView *_dropOverlayView;
+    NSTextField *_dropOverlayLabel;
 }
 @end
 
@@ -71,6 +73,13 @@
         _sampleBufferLayer.frame = _contentRect;
     }
     [CATransaction commit];
+    if (_dropOverlayView) {
+        _dropOverlayView.frame = self.bounds;
+        CGFloat pillW = MIN(self.bounds.size.width - 32.0, 220.0);
+        _dropOverlayLabel.frame = NSMakeRect((self.bounds.size.width - pillW) * 0.5,
+                                             (self.bounds.size.height - 32.0) * 0.5,
+                                             pillW, 32.0);
+    }
 }
 
 - (void)updateContentRect:(NSRect)rect {
@@ -358,15 +367,60 @@
 
 #pragma mark - Drag and Drop
 
+- (void)setDropHighlightVisible:(BOOL)visible {
+    if (visible && !_dropOverlayView) {
+        _dropOverlayView = [[NSView alloc] initWithFrame:self.bounds];
+        _dropOverlayView.wantsLayer = YES;
+        _dropOverlayView.layer.backgroundColor = [NSColor colorWithRed:0.05 green:0.45 blue:1.0 alpha:0.18].CGColor;
+        _dropOverlayView.layer.borderColor = [NSColor colorWithRed:0.35 green:0.68 blue:1.0 alpha:0.9].CGColor;
+        _dropOverlayView.layer.borderWidth = 3.0;
+        _dropOverlayView.layer.cornerRadius = 24.0;
+        _dropOverlayView.layer.cornerCurve = kCACornerCurveContinuous;
+        _dropOverlayView.alphaValue = 0.0;
+
+        _dropOverlayLabel = [NSTextField labelWithString:@"Drop to send to Phone"];
+        _dropOverlayLabel.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+        _dropOverlayLabel.textColor = [NSColor whiteColor];
+        _dropOverlayLabel.alignment = NSTextAlignmentCenter;
+        _dropOverlayLabel.wantsLayer = YES;
+        _dropOverlayLabel.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.78].CGColor;
+        _dropOverlayLabel.layer.cornerRadius = 12.0;
+        _dropOverlayLabel.layer.masksToBounds = YES;
+        [_dropOverlayView addSubview:_dropOverlayLabel];
+
+        [self addSubview:_dropOverlayView positioned:NSWindowAbove relativeTo:nil];
+        [self layout];
+    }
+    if (!_dropOverlayView) {
+        return;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.14;
+        self->_dropOverlayView.animator.alphaValue = visible ? 1.0 : 0.0;
+    }];
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     NSPasteboard *pboard = [sender draggingPasteboard];
     if ([[pboard types] containsObject:NSPasteboardTypeFileURL]) {
+        [self setDropHighlightVisible:YES];
         return NSDragOperationCopy;
     }
     return NSDragOperationNone;
 }
 
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    [self setDropHighlightVisible:NO];
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    [self setDropHighlightVisible:NO];
+}
+
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    [self setDropHighlightVisible:NO];
     if (_inputBridge) {
         return [_inputBridge processDragOperation:sender];
     }

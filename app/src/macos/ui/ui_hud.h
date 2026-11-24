@@ -5,3 +5,11 @@
 
 void
 show_handover_hud(enum handover_tier tier, NSWindow *targetWindow);
+
+void
+show_transfer_hud(NSString *filename, float progress,
+                  enum sc_transfer_hud_status status,
+                  NSWindow *targetWindow);
+
+void
+show_received_file_hud(NSString *savedPath, NSWindow *targetWindow);

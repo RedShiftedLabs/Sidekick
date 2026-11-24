@@ -5,12 +5,17 @@ public final class DeviceMessage {
     public static final int TYPE_CLIPBOARD = 0;
     public static final int TYPE_ACK_CLIPBOARD = 1;
     public static final int TYPE_UHID_OUTPUT = 2;
+    public static final int TYPE_FILE_BEGIN = 3;
+    public static final int TYPE_FILE_CHUNK = 4;
+    public static final int TYPE_FILE_END = 5;
+    public static final int TYPE_FILE_LIST = 6;
 
     private int type;
     private String text;
     private long sequence;
     private int id;
     private byte[] data;
+    private boolean flag;
 
     private DeviceMessage() {
     }
@@ -37,6 +42,39 @@ public final class DeviceMessage {
         return event;
     }
 
+    public static DeviceMessage createFileBegin(int transferId, long totalSize, String fileName) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_FILE_BEGIN;
+        event.id = transferId;
+        event.sequence = totalSize;
+        event.text = fileName;
+        return event;
+    }
+
+    public static DeviceMessage createFileChunk(int transferId, byte[] data) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_FILE_CHUNK;
+        event.id = transferId;
+        event.data = data;
+        return event;
+    }
+
+    public static DeviceMessage createFileEnd(int transferId, boolean cancel) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_FILE_END;
+        event.id = transferId;
+        event.flag = cancel;
+        return event;
+    }
+
+    public static DeviceMessage createFileList(int requestId, String json) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_FILE_LIST;
+        event.id = requestId;
+        event.text = json;
+        return event;
+    }
+
     public int getType() {
         return type;
     }
@@ -55,5 +93,9 @@ public final class DeviceMessage {
 
     public byte[] getData() {
         return data;
+    }
+
+    public boolean getFlag() {
+        return flag;
     }
 }

@@ -83,6 +83,79 @@ static void test_deserialize_uhid_output(void) {
     sc_device_msg_destroy(&msg);
 }
 
+static void test_deserialize_file_begin(void) {
+    const uint8_t input[] = {
+        DEVICE_MSG_TYPE_FILE_BEGIN,
+        0x00, 0x00, 0x00, 0x09, // transfer_id
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, // total_size (131072)
+        5, // name_len
+        'p', '.', 'p', 'n', 'g',
+    };
+
+    struct sc_device_msg msg;
+    ssize_t r = sc_device_msg_deserialize(input, sizeof(input), &msg);
+    assert(r == 19);
+    assert(msg.type == DEVICE_MSG_TYPE_FILE_BEGIN);
+    assert(msg.file_begin.transfer_id == 9);
+    assert(msg.file_begin.total_size == 131072);
+    assert(msg.file_begin.name && !strcmp(msg.file_begin.name, "p.png"));
+
+    sc_device_msg_destroy(&msg);
+}
+
+static void test_deserialize_file_chunk(void) {
+    const uint8_t input[] = {
+        DEVICE_MSG_TYPE_FILE_CHUNK,
+        0x00, 0x00, 0x00, 0x09, // transfer_id
+        0x00, 0x00, 0x00, 0x04, // size
+        0xca, 0xfe, 0xba, 0xbe,
+    };
+
+    struct sc_device_msg msg;
+    ssize_t r = sc_device_msg_deserialize(input, sizeof(input), &msg);
+    assert(r == 13);
+    assert(msg.type == DEVICE_MSG_TYPE_FILE_CHUNK);
+    assert(msg.file_chunk.transfer_id == 9);
+    assert(msg.file_chunk.size == 4);
+    const uint8_t expected[] = {0xca, 0xfe, 0xba, 0xbe};
+    assert(msg.file_chunk.data && !memcmp(msg.file_chunk.data, expected, 4));
+
+    sc_device_msg_destroy(&msg);
+}
+
+static void test_deserialize_file_end(void) {
+    const uint8_t input[] = {
+        DEVICE_MSG_TYPE_FILE_END,
+        0x00, 0x00, 0x00, 0x09, // transfer_id
+        0x00, // cancel = false
+    };
+
+    struct sc_device_msg msg;
+    ssize_t r = sc_device_msg_deserialize(input, sizeof(input), &msg);
+    assert(r == 6);
+    assert(msg.type == DEVICE_MSG_TYPE_FILE_END);
+    assert(msg.file_end.transfer_id == 9);
+    assert(!msg.file_end.cancel);
+}
+
+static void test_deserialize_file_list(void) {
+    const uint8_t input[] = {
+        DEVICE_MSG_TYPE_FILE_LIST,
+        0x00, 0x00, 0x00, 0x05, // request_id
+        0x00, 0x00, 0x00, 0x02, // json_len
+        '[', ']',
+    };
+
+    struct sc_device_msg msg;
+    ssize_t r = sc_device_msg_deserialize(input, sizeof(input), &msg);
+    assert(r == 11);
+    assert(msg.type == DEVICE_MSG_TYPE_FILE_LIST);
+    assert(msg.file_list.request_id == 5);
+    assert(msg.file_list.json && !strcmp(msg.file_list.json, "[]"));
+
+    sc_device_msg_destroy(&msg);
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -91,5 +164,9 @@ int main(int argc, char *argv[]) {
     test_deserialize_clipboard_big();
     test_deserialize_ack_set_clipboard();
     test_deserialize_uhid_output();
+    test_deserialize_file_begin();
+    test_deserialize_file_chunk();
+    test_deserialize_file_end();
+    test_deserialize_file_list();
     return 0;
 }

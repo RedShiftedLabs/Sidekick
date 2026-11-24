@@ -33,8 +33,21 @@ ui_macos_update_window(SDL_Window *window);
 void
 ui_macos_apply_app_icon(void);
 
+enum sc_transfer_hud_status {
+    SC_TRANSFER_HUD_PROGRESS = 0,
+    SC_TRANSFER_HUD_SUCCESS = 1,
+    SC_TRANSFER_HUD_ERROR = 2,
+};
+
 void
 ui_macos_show_handover_hud(enum handover_tier tier);
+
+void
+ui_macos_show_transfer_hud(const char *filename, float progress,
+                           enum sc_transfer_hud_status status);
+
+void
+ui_macos_show_received_file_hud(const char *saved_path);
 
 bool
 ui_macos_is_native_display_active(void);

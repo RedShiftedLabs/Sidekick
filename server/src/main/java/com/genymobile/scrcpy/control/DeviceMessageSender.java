@@ -23,6 +23,10 @@ public final class DeviceMessageSender {
         }
     }
 
+    public void sendBlocking(DeviceMessage msg) throws InterruptedException {
+        queue.put(msg);
+    }
+
     private void loop() throws IOException, InterruptedException {
         while (!Thread.currentThread().isInterrupted()) {
             DeviceMessage msg = queue.take();

@@ -104,6 +104,10 @@ public final class AdminServer implements Closeable {
         default String getServerSpki() {
             return "";
         }
+
+        default boolean sendFileToActiveClient(String fileName, long totalSize, InputStream in) throws IOException {
+            return false;
+        }
     }
 
     private final class Subscriber {
@@ -308,6 +312,13 @@ public final class AdminServer implements Closeable {
                     handedToSubscriber = true;
                     return;
                 }
+                if (trimmed.startsWith("SEND_FILE ")) {
+                    String response = handleSendFileCommand(socket, trimmed.substring(10).trim(), in);
+                    out.write(response);
+                    out.newLine();
+                    out.flush();
+                    return;
+                }
 
                 String response = dispatchCommand(trimmed);
                 out.write(response);
@@ -422,6 +433,70 @@ public final class AdminServer implements Closeable {
             }
         }
         return "{\"ok\":false,\"error\":\"unknown_command\"}";
+    }
+
+    private String handleSendFileCommand(Socket socket, String args, InputStream in) throws IOException {
+        String[] parts = args.split(" ", 2);
+        if (parts.length < 2) {
+            return "{\"ok\":false,\"error\":\"invalid_args\"}";
+        }
+        long totalSize;
+        try {
+            totalSize = Long.parseLong(parts[0].trim());
+        } catch (NumberFormatException e) {
+            return "{\"ok\":false,\"error\":\"invalid_size\"}";
+        }
+        String fileName = parts[1].trim();
+        if (totalSize < 0 || fileName.isEmpty() || fileName.length() > 255
+                || ".".equals(fileName) || "..".equals(fileName)
+                || fileName.indexOf('/') != -1 || fileName.indexOf('\\') != -1 || fileName.indexOf('\0') != -1) {
+            return "{\"ok\":false,\"error\":\"invalid_filename\"}";
+        }
+        if (controller.getActiveSession() == null) {
+            return "{\"ok\":false,\"error\":\"no_active_session\"}";
+        }
+        socket.setSoTimeout(30_000);
+        InputStream bounded = new BoundedInputStream(in, totalSize);
+        boolean sent = controller.sendFileToActiveClient(fileName, totalSize, bounded);
+        if (!sent) {
+            return "{\"ok\":false,\"error\":\"transfer_failed\"}";
+        }
+        return "{\"ok\":true,\"sent\":true}";
+    }
+
+    private static final class BoundedInputStream extends InputStream {
+        private final InputStream delegate;
+        private long remaining;
+
+        BoundedInputStream(InputStream delegate, long limit) {
+            this.delegate = delegate;
+            this.remaining = limit;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (remaining <= 0) {
+                return -1;
+            }
+            int b = delegate.read();
+            if (b != -1) {
+                remaining--;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (remaining <= 0) {
+                return -1;
+            }
+            int toRead = (int) Math.min(len, remaining);
+            int n = delegate.read(b, off, toRead);
+            if (n > 0) {
+                remaining -= n;
+            }
+            return n;
+        }
     }
 
     private String buildStatusJson() {

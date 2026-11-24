@@ -66,6 +66,7 @@ setup_app_menu(NSString *name, id target) {
         [deviceMenu addItem:[NSMenuItem separatorItem]];
 
         // Media & Capture
+        [deviceMenu addItem:make_menu_item(@"Phone Files…", @selector(onPhoneFilesClicked:), @"f", cmdShift, target)];
         [deviceMenu addItem:make_menu_item(@"Take Screenshot", @selector(onScreenshotClicked:), @"s", cmdShift, target)];
         [deviceMenu addItem:make_menu_item(@"Volume Up", @selector(onVolumeUpClicked:), @"+", cmd, target)];
         [deviceMenu addItem:make_menu_item(@"Volume Down", @selector(onVolumeDownClicked:), @"-", cmd, target)];

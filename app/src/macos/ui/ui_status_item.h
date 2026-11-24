@@ -22,6 +22,7 @@
 @property (nonatomic, copy) void (^onHomeClicked)(void);
 @property (nonatomic, copy) void (^onAppSwitchClicked)(void);
 @property (nonatomic, copy) void (^onExpandNotificationsClicked)(void);
+@property (nonatomic, copy) void (^onPhoneFilesClicked)(void);
 
 // Window Management
 @property (nonatomic, copy) void (^onCloseClicked)(void);

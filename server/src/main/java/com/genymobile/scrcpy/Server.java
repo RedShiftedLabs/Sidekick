@@ -40,6 +40,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -107,7 +108,8 @@ public final class Server {
         }
     }
 
-    private static void runSession(DesktopConnection connection, Options options, CleanUp cleanUp, boolean daemonMode)
+    private static void runSession(DesktopConnection connection, Options options, CleanUp cleanUp, boolean daemonMode,
+                                   ActiveSession activeSession)
             throws IOException {
         boolean control = options.getControl();
         boolean video = options.getVideo();
@@ -125,6 +127,9 @@ public final class Server {
                 ControlChannel controlChannel = connection.getControlChannel();
                 controller = new Controller(controlChannel, cleanUp, options);
                 asyncProcessors.add(controller);
+                if (activeSession != null) {
+                    activeSession.setController(controller);
+                }
             }
 
             if (audio) {
@@ -189,6 +194,9 @@ public final class Server {
                 Looper.loop(); // interrupted by the Completion implementation
             }
         } finally {
+            if (activeSession != null) {
+                activeSession.setController(null);
+            }
             if (cleanUp != null) {
                 cleanUp.interrupt();
             }
@@ -256,7 +264,7 @@ public final class Server {
 
         DesktopConnection connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte,
                 ControlPolicy.allowAll(camera));
-        runSession(connection, options, cleanUp, false);
+        runSession(connection, options, cleanUp, false, null);
     }
 
     private static char[] readPasswordFile(String path) throws IOException {
@@ -275,6 +283,7 @@ public final class Server {
         private final String fingerprint;
         private final String remoteIp;
         private final long startedAtMs;
+        private volatile Controller controller;
 
         ActiveSession(DesktopConnection connection) {
             this.connection = connection;
@@ -282,6 +291,14 @@ public final class Server {
             this.fingerprint = connection.getPeerFingerprint() != null ? connection.getPeerFingerprint() : "";
             this.remoteIp = connection.getPeerAddress() != null ? connection.getPeerAddress() : "unknown";
             this.startedAtMs = System.currentTimeMillis();
+        }
+
+        void setController(Controller controller) {
+            this.controller = controller;
+        }
+
+        Controller getController() {
+            return controller;
         }
 
         AdminServer.SessionSnapshot toSnapshot() {
@@ -382,6 +399,16 @@ public final class Server {
             @Override
             public boolean authorizeClient(String fingerprintHex, String label) throws IOException {
                 return gate.authorizeClient(fingerprintHex, label);
+            }
+
+            @Override
+            public boolean sendFileToActiveClient(String fileName, long totalSize, InputStream in) throws IOException {
+                ActiveSession cur = activeSessionRef.get();
+                Controller ctrl = (cur != null) ? cur.getController() : null;
+                if (ctrl == null) {
+                    return false;
+                }
+                return ctrl.sendFileToClient(fileName, totalSize, in);
             }
         };
     }
@@ -561,7 +588,7 @@ public final class Server {
                         adminServer.notifyStateChanged();
                     }
                     Ln.i("TLS session started");
-                    runSession(connection, options, null, true);
+                    runSession(connection, options, null, true, session);
                     Ln.i("TLS session ended, returning to idle");
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();

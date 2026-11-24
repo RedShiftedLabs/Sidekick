@@ -34,6 +34,8 @@ public final class ControlMessage {
     public static final int TYPE_FILE_BEGIN = 24;
     public static final int TYPE_FILE_CHUNK = 25;
     public static final int TYPE_FILE_END = 26;
+    public static final int TYPE_FILE_LIST = 27;
+    public static final int TYPE_FILE_PULL = 28;
 
     public static final long SEQUENCE_INVALID = 0;
 
@@ -221,6 +223,22 @@ public final class ControlMessage {
         msg.type = TYPE_FILE_END;
         msg.id = transferId;
         msg.on = cancel;
+        return msg;
+    }
+
+    public static ControlMessage createFileList(int requestId, String path) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_FILE_LIST;
+        msg.id = requestId;
+        msg.text = path;
+        return msg;
+    }
+
+    public static ControlMessage createFilePull(int transferId, String path) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_FILE_PULL;
+        msg.id = transferId;
+        msg.text = path;
         return msg;
     }
 

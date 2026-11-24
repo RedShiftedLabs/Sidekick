@@ -78,6 +78,10 @@ public class ControlMessageReader {
                 return parseFileChunk();
             case ControlMessage.TYPE_FILE_END:
                 return parseFileEnd();
+            case ControlMessage.TYPE_FILE_LIST:
+                return parseFileList();
+            case ControlMessage.TYPE_FILE_PULL:
+                return parseFilePull();
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }
@@ -232,6 +236,24 @@ public class ControlMessageReader {
         int transferId = dis.readInt();
         boolean cancel = dis.readBoolean();
         return ControlMessage.createFileEnd(transferId, cancel);
+    }
+
+    private ControlMessage parseFileList() throws IOException {
+        int requestId = dis.readInt();
+        String path = parseString(4, ControlPolicy.SCAN_FILE_PATH_MAX_BYTES);
+        if (path.indexOf('\0') != -1 || (!path.isEmpty() && !path.startsWith("/"))) {
+            throw new ControlProtocolException("Invalid file list path");
+        }
+        return ControlMessage.createFileList(requestId, path);
+    }
+
+    private ControlMessage parseFilePull() throws IOException {
+        int transferId = dis.readInt();
+        String path = parseString(4, ControlPolicy.SCAN_FILE_PATH_MAX_BYTES);
+        if (path.isEmpty() || path.indexOf('\0') != -1 || !path.startsWith("/")) {
+            throw new ControlProtocolException("Invalid file pull path");
+        }
+        return ControlMessage.createFilePull(transferId, path);
     }
 
     private Position parsePosition() throws IOException {

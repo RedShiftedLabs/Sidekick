@@ -537,6 +537,125 @@ static void test_serialize_scan_file(void) {
     assert(!memcmp(buf, expected, sizeof(expected)));
 }
 
+static void test_serialize_file_begin(void) {
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_FILE_BEGIN,
+        .file_begin = {
+            .transfer_id = 7,
+            .total_size = UINT64_C(0x0000000000010000),
+            .name = "a.txt",
+        },
+    };
+
+    uint8_t buf[SC_CONTROL_MSG_MAX_SIZE];
+    size_t size = sc_control_msg_serialize(&msg, buf);
+    assert(size == 19);
+    assert(!sc_control_msg_is_droppable(&msg));
+
+    const uint8_t expected[] = {
+        SC_CONTROL_MSG_TYPE_FILE_BEGIN,
+        0x00, 0x00, 0x00, 0x07, // transfer_id
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, // total_size
+        5, // name length
+        'a', '.', 't', 'x', 't',
+    };
+    assert(!memcmp(buf, expected, sizeof(expected)));
+}
+
+static void test_serialize_file_chunk(void) {
+    uint8_t payload[] = {0xde, 0xad, 0xbe, 0xef};
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_FILE_CHUNK,
+        .file_chunk = {
+            .transfer_id = 7,
+            .size = sizeof(payload),
+            .data = payload,
+        },
+    };
+
+    uint8_t buf[SC_CONTROL_MSG_MAX_SIZE];
+    size_t size = sc_control_msg_serialize(&msg, buf);
+    assert(size == 13);
+    assert(!sc_control_msg_is_droppable(&msg));
+
+    const uint8_t expected[] = {
+        SC_CONTROL_MSG_TYPE_FILE_CHUNK,
+        0x00, 0x00, 0x00, 0x07, // transfer_id
+        0x00, 0x00, 0x00, 0x04, // chunk size
+        0xde, 0xad, 0xbe, 0xef,
+    };
+    assert(!memcmp(buf, expected, sizeof(expected)));
+}
+
+static void test_serialize_file_end(void) {
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_FILE_END,
+        .file_end = {
+            .transfer_id = 7,
+            .cancel = true,
+        },
+    };
+
+    uint8_t buf[SC_CONTROL_MSG_MAX_SIZE];
+    size_t size = sc_control_msg_serialize(&msg, buf);
+    assert(size == 6);
+    assert(!sc_control_msg_is_droppable(&msg));
+
+    const uint8_t expected[] = {
+        SC_CONTROL_MSG_TYPE_FILE_END,
+        0x00, 0x00, 0x00, 0x07, // transfer_id
+        0x01, // cancel
+    };
+    assert(!memcmp(buf, expected, sizeof(expected)));
+}
+
+static void test_serialize_file_list(void) {
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_FILE_LIST,
+        .file_list = {
+            .request_id = 3,
+            .path = "/sdcard/Download",
+        },
+    };
+
+    uint8_t buf[SC_CONTROL_MSG_MAX_SIZE];
+    size_t size = sc_control_msg_serialize(&msg, buf);
+    assert(size == 25);
+    assert(!sc_control_msg_is_droppable(&msg));
+
+    const uint8_t expected[] = {
+        SC_CONTROL_MSG_TYPE_FILE_LIST,
+        0x00, 0x00, 0x00, 0x03, // request_id
+        0x00, 0x00, 0x00, 0x10, // path length
+        '/', 's', 'd', 'c', 'a', 'r', 'd',
+        '/', 'D', 'o', 'w', 'n', 'l', 'o', 'a', 'd',
+    };
+    assert(!memcmp(buf, expected, sizeof(expected)));
+}
+
+static void test_serialize_file_pull(void) {
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_FILE_PULL,
+        .file_pull = {
+            .transfer_id = 0x80000001u,
+            .path = "/sdcard/a.jpg",
+        },
+    };
+
+    uint8_t buf[SC_CONTROL_MSG_MAX_SIZE];
+    size_t size = sc_control_msg_serialize(&msg, buf);
+    assert(size == 22);
+    assert(!sc_control_msg_is_droppable(&msg));
+
+    const uint8_t expected[] = {
+        SC_CONTROL_MSG_TYPE_FILE_PULL,
+        0x80, 0x00, 0x00, 0x01, // transfer_id
+        0x00, 0x00, 0x00, 0x0d, // path length
+        '/', 's', 'd', 'c', 'a', 'r', 'd', '/', 'a', '.', 'j', 'p', 'g',
+    };
+    assert(!memcmp(buf, expected, sizeof(expected)));
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -566,5 +685,10 @@ int main(int argc, char *argv[]) {
     test_serialize_camera_zoom_out();
     test_serialize_resize_display();
     test_serialize_scan_file();
+    test_serialize_file_begin();
+    test_serialize_file_chunk();
+    test_serialize_file_end();
+    test_serialize_file_list();
+    test_serialize_file_pull();
     return 0;
 }

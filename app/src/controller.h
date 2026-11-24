@@ -68,6 +68,9 @@ bool
 sc_controller_push_msg(struct sc_controller *controller,
                        const struct sc_control_msg *msg);
 
+size_t
+sc_controller_get_queue_size(struct sc_controller *controller);
+
 void
 sc_controller_resize_display(struct sc_controller *controller,
                              uint16_t width, uint16_t height);

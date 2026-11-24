@@ -32,11 +32,17 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,6 +50,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class Controller implements AsyncProcessor, VirtualDisplayListener {
@@ -126,6 +133,11 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private File activeFilePart;
     private File activeFileTarget;
     private long activeFileBytesWritten;
+
+    // Outgoing Android -> Mac file transfer state
+    private final Object outgoingFileLock = new Object();
+    private final AtomicInteger nextOutgoingTransferId = new AtomicInteger(1);
+    private ExecutorService fileTransferExecutor;
 
     public Controller(ControlChannel controlChannel, CleanUp cleanUp, Options options) {
         this.camera = options.getVideoSource() == VideoSource.CAMERA;
@@ -330,6 +342,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         if (startAppExecutor != null) {
             startAppExecutor.shutdownNow();
         }
+        if (fileTransferExecutor != null) {
+            fileTransferExecutor.shutdownNow();
+        }
         if (keepActiveThread != null) {
             keepActiveThread.interrupt();
         }
@@ -465,6 +480,12 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                     return true;
                 case ControlMessage.TYPE_FILE_END:
                     handleFileEnd(msg.getId(), msg.getOn());
+                    return true;
+                case ControlMessage.TYPE_FILE_LIST:
+                    handleFileListAsync(msg.getId(), msg.getText());
+                    return true;
+                case ControlMessage.TYPE_FILE_PULL:
+                    handleFilePullAsync(msg.getId(), msg.getText());
                     return true;
                 default:
                     // fall through
@@ -1075,6 +1096,188 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             activeFileTarget = null;
             activeFileTransferId = -1;
             activeFileBytesWritten = 0;
+        }
+    }
+
+    /**
+     * Stream a file from Android (e.g. Share Sheet via Companion AdminServer) to the connected desktop client.
+     */
+    private synchronized ExecutorService getFileTransferExecutor() {
+        if (fileTransferExecutor == null) {
+            fileTransferExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "file-transfer");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return fileTransferExecutor;
+    }
+
+    private static String escapeJsonString(String s) {
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); ++i) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        return sb.toString();
+    }
+
+    private void handleFileListAsync(int requestId, String requestedPath) {
+        if (sender == null) {
+            return;
+        }
+        getFileTransferExecutor().submit(() -> {
+            List<File> files = new ArrayList<>();
+            if (requestedPath == null || requestedPath.isEmpty()) {
+                String[] defaults = {"/sdcard/Download", "/sdcard/DCIM/Camera", "/sdcard/Pictures/Screenshots"};
+                for (String dirPath : defaults) {
+                    collectRegularFiles(new File(dirPath), files);
+                }
+            } else {
+                String canonical = ControlPolicy.validateScanFilePath(requestedPath);
+                if (canonical != null) {
+                    collectRegularFiles(new File(canonical), files);
+                }
+            }
+            files.sort(Comparator.comparingLong(File::lastModified).reversed());
+            int limit = Math.min(files.size(), 60);
+            StringBuilder json = new StringBuilder(256 + limit * 128);
+            json.append('[');
+            for (int i = 0; i < limit; ++i) {
+                File f = files.get(i);
+                if (i > 0) {
+                    json.append(',');
+                }
+                String canonicalPath;
+                try {
+                    canonicalPath = f.getCanonicalPath();
+                } catch (IOException e) {
+                    canonicalPath = f.getAbsolutePath();
+                }
+                json.append("{\"name\":\"").append(escapeJsonString(f.getName()))
+                        .append("\",\"path\":\"").append(escapeJsonString(canonicalPath))
+                        .append("\",\"size\":").append(f.length())
+                        .append(",\"mtime\":").append(f.lastModified())
+                        .append('}');
+            }
+            json.append(']');
+            try {
+                sender.sendBlocking(DeviceMessage.createFileList(requestId, json.toString()));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private static void collectRegularFiles(File dir, List<File> out) {
+        if (!dir.isDirectory()) {
+            return;
+        }
+        File[] children = dir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (File child : children) {
+            if (child.isFile() && !child.getName().startsWith(".")) {
+                out.add(child);
+            }
+        }
+    }
+
+    private void handleFilePullAsync(int transferId, String requestedPath) {
+        if (sender == null) {
+            return;
+        }
+        getFileTransferExecutor().submit(() -> {
+            String canonical = ControlPolicy.validateScanFilePath(requestedPath);
+            if (canonical == null) {
+                Ln.w("Rejected file_pull path: " + requestedPath);
+                try {
+                    sender.sendBlocking(DeviceMessage.createFileEnd(transferId, true));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            File f = new File(canonical);
+            if (!f.isFile()) {
+                Ln.w("file_pull target is not a regular file: " + canonical);
+                try {
+                    sender.sendBlocking(DeviceMessage.createFileEnd(transferId, true));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            try (InputStream in = new BufferedInputStream(new FileInputStream(f), ControlPolicy.FILE_CHUNK_MAX_BYTES)) {
+                sendFileToClient(transferId, f.getName(), f.length(), in);
+            } catch (IOException e) {
+                Ln.e("file_pull failed for " + canonical, e);
+            }
+        });
+    }
+
+    /**
+     * Stream a file from Android (e.g. Share Sheet via Companion AdminServer) to the connected desktop client.
+     */
+    public boolean sendFileToClient(String fileName, long totalSize, InputStream in) throws IOException {
+        return sendFileToClient(nextOutgoingTransferId.getAndIncrement(), fileName, totalSize, in);
+    }
+
+    public boolean sendFileToClient(int transferId, String fileName, long totalSize, InputStream in) throws IOException {
+        if (sender == null || in == null || !ControlPolicy.isValidFileName(fileName) || totalSize < 0) {
+            return false;
+        }
+        synchronized (outgoingFileLock) {
+            boolean ok = true;
+            long sent = 0;
+            try {
+                sender.sendBlocking(DeviceMessage.createFileBegin(transferId, totalSize, fileName));
+                byte[] buffer = new byte[ControlPolicy.FILE_CHUNK_MAX_BYTES];
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    if (n == 0) {
+                        continue;
+                    }
+                    byte[] chunk = (n == buffer.length) ? buffer.clone() : Arrays.copyOf(buffer, n);
+                    sender.sendBlocking(DeviceMessage.createFileChunk(transferId, chunk));
+                    sent += n;
+                }
+                if (totalSize > 0 && sent != totalSize) {
+                    Ln.w("Outgoing file truncated: expected " + totalSize + " bytes, read " + sent);
+                    ok = false;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                ok = false;
+            } catch (IOException e) {
+                Ln.e("Error reading outgoing file " + fileName, e);
+                ok = false;
+            }
+            try {
+                sender.sendBlocking(DeviceMessage.createFileEnd(transferId, !ok));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                ok = false;
+            }
+            if (ok) {
+                Ln.i("Sent file to Mac: " + fileName + " (" + sent + " bytes)");
+            }
+            return ok;
         }
     }
 }

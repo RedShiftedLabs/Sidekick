@@ -131,6 +131,8 @@ public final class ControlPolicy {
             case ControlMessage.TYPE_FILE_BEGIN:
             case ControlMessage.TYPE_FILE_CHUNK:
             case ControlMessage.TYPE_FILE_END:
+            case ControlMessage.TYPE_FILE_LIST:
+            case ControlMessage.TYPE_FILE_PULL:
                 return (groups & GROUP_APP) != 0;
             default:
                 // includes CAMERA_* on a display session, and any type added in the future

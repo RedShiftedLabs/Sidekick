@@ -3,33 +3,84 @@ package com.genymobile.scrcpy.control;
 import com.genymobile.scrcpy.util.Ln;
 
 import java.io.IOException;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.ArrayDeque;
+import java.util.Deque;
 
 public final class DeviceMessageSender {
+
+    private static final int QUEUE_CAPACITY = 16;
+    private static final int VIBRATE_QUEUE_CAPACITY = 8;
 
     private final ControlChannel controlChannel;
 
     private Thread thread;
-    private final BlockingQueue<DeviceMessage> queue = new ArrayBlockingQueue<>(16);
+    private final Object lock = new Object();
+    private final Deque<DeviceMessage> queue = new ArrayDeque<>(QUEUE_CAPACITY);
+    private final Deque<DeviceMessage> vibrateQueue = new ArrayDeque<>(VIBRATE_QUEUE_CAPACITY);
 
     public DeviceMessageSender(ControlChannel controlChannel) {
         this.controlChannel = controlChannel;
     }
 
     public void send(DeviceMessage msg) {
-        if (!queue.offer(msg)) {
-            Ln.w("Device message dropped: " + msg.getType());
+        synchronized (lock) {
+            if (msg.getType() == DeviceMessage.TYPE_VIBRATE) {
+                enqueueVibrateLocked(msg);
+                return;
+            }
+            if (queue.size() >= QUEUE_CAPACITY) {
+                Ln.w("Device message dropped: " + msg.getType());
+                return;
+            }
+            queue.addLast(msg);
+            lock.notifyAll();
         }
     }
 
     public void sendBlocking(DeviceMessage msg) throws InterruptedException {
-        queue.put(msg);
+        synchronized (lock) {
+            if (msg.getType() == DeviceMessage.TYPE_VIBRATE) {
+                enqueueVibrateLocked(msg);
+                return;
+            }
+            while (queue.size() >= QUEUE_CAPACITY) {
+                lock.wait();
+            }
+            queue.addLast(msg);
+            lock.notifyAll();
+        }
+    }
+
+    private void enqueueVibrateLocked(DeviceMessage msg) {
+        DeviceMessage tail = vibrateQueue.peekLast();
+        if (tail != null && tail.getFlag() == msg.getFlag()) {
+            return;
+        }
+        if (vibrateQueue.size() >= VIBRATE_QUEUE_CAPACITY) {
+            // Drop oldest ON/OFF pair to bound queue size without inverting edge order
+            vibrateQueue.removeFirst();
+            if (!vibrateQueue.isEmpty()) {
+                vibrateQueue.removeFirst();
+            }
+        }
+        vibrateQueue.addLast(msg);
+        lock.notifyAll();
     }
 
     private void loop() throws IOException, InterruptedException {
         while (!Thread.currentThread().isInterrupted()) {
-            DeviceMessage msg = queue.take();
+            DeviceMessage msg;
+            synchronized (lock) {
+                while (vibrateQueue.isEmpty() && queue.isEmpty()) {
+                    lock.wait();
+                }
+                if (!vibrateQueue.isEmpty()) {
+                    msg = vibrateQueue.removeFirst();
+                } else {
+                    msg = queue.removeFirst();
+                    lock.notifyAll();
+                }
+            }
             controlChannel.send(msg);
         }
     }

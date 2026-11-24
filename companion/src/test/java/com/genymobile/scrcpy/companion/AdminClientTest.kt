@@ -146,4 +146,117 @@ class AdminClientTest {
             server.close()
         }
     }
+
+    @Test
+    fun sendFileStreamsPayloadAndThrowsOnPrematureEof() {
+        val server = ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        val port = server.localPort
+        val receivedHeader = StringBuilder()
+        val receivedBody = java.io.ByteArrayOutputStream()
+
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val ins = s.getInputStream()
+                        val headerLines = ArrayList<String>()
+                        val lineBuf = java.io.ByteArrayOutputStream()
+                        while (headerLines.size < 2) {
+                            val b = ins.read()
+                            if (b == -1) return@use
+                            if (b == '\n'.code) {
+                                headerLines.add(lineBuf.toString(Charsets.UTF_8.name()))
+                                lineBuf.reset()
+                            } else {
+                                lineBuf.write(b)
+                            }
+                        }
+                        if (headerLines[0] != "AUTH $validToken") return@use
+                        receivedHeader.append(headerLines[1])
+                        val parts = headerLines[1].split(" ", limit = 3)
+                        val expectedLen = parts[1].toInt()
+                        val buf = ByteArray(expectedLen)
+                        var off = 0
+                        while (off < expectedLen) {
+                            val n = ins.read(buf, off, expectedLen - off)
+                            if (n <= 0) break
+                            off += n
+                        }
+                        receivedBody.write(buf, 0, off)
+                        val w = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                        w.write("""{"ok":true,"sent":true}""" + "\n")
+                        w.flush()
+                    }
+                }.start()
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val client = AdminClient(AdminConfig(port = port, token = validToken))
+            val longUnicodeName = "é".repeat(200) + ".txt"
+            val payload = "hello-sidekick".toByteArray(Charsets.UTF_8)
+            val ok = client.sendFile(longUnicodeName, payload.size.toLong(), java.io.ByteArrayInputStream(payload))
+            assertTrue(ok)
+            assertEquals("hello-sidekick", receivedBody.toString(Charsets.UTF_8.name()))
+            val sentName = receivedHeader.toString().split(" ", limit = 3)[2]
+            assertTrue(sentName.toByteArray(Charsets.UTF_8).size <= 255)
+
+            try {
+                client.sendFile("short.bin", 100L, java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3)))
+                fail("Expected IOException on premature EOF")
+            } catch (_: IOException) {
+                // expected
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun sendFileReturnsFalseOnEarlyNoActiveSessionWithLargePayload() {
+        val server = ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        val port = server.localPort
+
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val ins = s.getInputStream()
+                        var newlineCount = 0
+                        while (newlineCount < 2) {
+                            val b = ins.read()
+                            if (b == -1) return@use
+                            if (b == '\n'.code) newlineCount++
+                        }
+                        val w = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                        w.write("""{"ok":false,"error":"no_active_session"}""" + "\n")
+                        w.flush()
+                    }
+                }.start()
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val client = AdminClient(AdminConfig(port = port, token = validToken))
+            val bigPayload = ByteArray(512 * 1024) { 0x5A }
+            val sent = client.sendFile("large_test.bin", bigPayload.size.toLong(), java.io.ByteArrayInputStream(bigPayload))
+            assertFalse(sent)
+        } finally {
+            server.close()
+        }
+    }
 }

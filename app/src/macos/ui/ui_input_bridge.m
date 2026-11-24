@@ -1,4 +1,5 @@
 #import "ui_input_bridge.h"
+#import "ui_display_view.h"
 #import "ui_internal.h"
 #include <math.h>
 
@@ -108,6 +109,29 @@ static SDL_Keycode sdlKeycodeFromMacKeyCode(unsigned short keyCode, NSString *ch
         case 109: return SDLK_F10;
         case 103: return SDLK_F11;
         case 111: return SDLK_F12;
+        case 105: return SDLK_F13;
+        case 107: return SDLK_F14;
+        case 113: return SDLK_F15;
+
+        // Keypad keys
+        case 65: return SDLK_KP_PERIOD;
+        case 67: return SDLK_KP_MULTIPLY;
+        case 69: return SDLK_KP_PLUS;
+        case 71: return SDLK_NUMLOCKCLEAR;
+        case 75: return SDLK_KP_DIVIDE;
+        case 76: return SDLK_KP_ENTER;
+        case 78: return SDLK_KP_MINUS;
+        case 81: return SDLK_KP_EQUALS;
+        case 82: return SDLK_KP_0;
+        case 83: return SDLK_KP_1;
+        case 84: return SDLK_KP_2;
+        case 85: return SDLK_KP_3;
+        case 86: return SDLK_KP_4;
+        case 87: return SDLK_KP_5;
+        case 88: return SDLK_KP_6;
+        case 89: return SDLK_KP_7;
+        case 91: return SDLK_KP_8;
+        case 92: return SDLK_KP_9;
 
         // Modifier keys
         case 55: return SDLK_LGUI;
@@ -121,6 +145,7 @@ static SDL_Keycode sdlKeycodeFromMacKeyCode(unsigned short keyCode, NSString *ch
         case 57: return SDLK_CAPSLOCK;
 
         // Punctuation
+        case 10: return SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_NONUSBACKSLASH);
         case 27: return SDLK_MINUS;
         case 24: return SDLK_EQUALS;
         case 33: return SDLK_LEFTBRACKET;
@@ -221,6 +246,29 @@ static SDL_Scancode sdlScancodeFromMacKeyCode(unsigned short keyCode) {
         case 109: return SDL_SCANCODE_F10;
         case 103: return SDL_SCANCODE_F11;
         case 111: return SDL_SCANCODE_F12;
+        case 105: return SDL_SCANCODE_F13;
+        case 107: return SDL_SCANCODE_F14;
+        case 113: return SDL_SCANCODE_F15;
+
+        // Keypad keys
+        case 65: return SDL_SCANCODE_KP_PERIOD;
+        case 67: return SDL_SCANCODE_KP_MULTIPLY;
+        case 69: return SDL_SCANCODE_KP_PLUS;
+        case 71: return SDL_SCANCODE_NUMLOCKCLEAR;
+        case 75: return SDL_SCANCODE_KP_DIVIDE;
+        case 76: return SDL_SCANCODE_KP_ENTER;
+        case 78: return SDL_SCANCODE_KP_MINUS;
+        case 81: return SDL_SCANCODE_KP_EQUALS;
+        case 82: return SDL_SCANCODE_KP_0;
+        case 83: return SDL_SCANCODE_KP_1;
+        case 84: return SDL_SCANCODE_KP_2;
+        case 85: return SDL_SCANCODE_KP_3;
+        case 86: return SDL_SCANCODE_KP_4;
+        case 87: return SDL_SCANCODE_KP_5;
+        case 88: return SDL_SCANCODE_KP_6;
+        case 89: return SDL_SCANCODE_KP_7;
+        case 91: return SDL_SCANCODE_KP_8;
+        case 92: return SDL_SCANCODE_KP_9;
 
         // Modifiers
         case 55: return SDL_SCANCODE_LGUI;
@@ -234,6 +282,7 @@ static SDL_Scancode sdlScancodeFromMacKeyCode(unsigned short keyCode) {
         case 57: return SDL_SCANCODE_CAPSLOCK;
 
         // Punctuation
+        case 10: return SDL_SCANCODE_NONUSBACKSLASH;
         case 27: return SDL_SCANCODE_MINUS;
         case 24: return SDL_SCANCODE_EQUALS;
         case 33: return SDL_SCANCODE_LEFTBRACKET;
@@ -266,7 +315,14 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
     }
     NSPoint loc = [_displayView convertPoint:event.locationInWindow fromView:nil];
     if (snapEdge && _trackpadController) {
-        loc = [_trackpadController snappedViewPointFromViewPoint:loc inViewBounds:_displayView.bounds];
+        NSRect snapBounds = _displayView.bounds;
+        if ([_displayView isKindOfClass:[MirrorDisplayView class]]) {
+            NSRect contentRect = ((MirrorDisplayView *)_displayView).contentRect;
+            if (!NSIsEmptyRect(contentRect)) {
+                snapBounds = contentRect;
+            }
+        }
+        loc = [_trackpadController snappedViewPointFromViewPoint:loc inViewBounds:snapBounds];
     }
     CGFloat viewHeight = _displayView.bounds.size.height;
     return NSMakePoint(loc.x, MAX(0.0, viewHeight - loc.y));
@@ -279,6 +335,10 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
 #pragma mark - Mouse Events
 
 - (void)processMouseButton:(NSEvent *)event down:(BOOL)down button:(uint8_t)button snapEdge:(BOOL)snapEdge {
+    if (!_onSdlEvent && _screen &&
+        (!_screen->video || _screen->rect.w <= 0.0f || _screen->rect.h <= 0.0f)) {
+        return;
+    }
     NSPoint pt = [self convertedPointFromEvent:event snapEdge:snapEdge];
     SDL_Keymod mod = sdlModifiersFromMacFlags(event.modifierFlags);
     SDL_SetModState(mod);
@@ -330,6 +390,10 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
 }
 
 - (void)processMouseMotion:(NSEvent *)event {
+    if (!_onSdlEvent && _screen &&
+        (!_screen->video || _screen->rect.w <= 0.0f || _screen->rect.h <= 0.0f)) {
+        return;
+    }
     NSPoint pt = [self convertedPointFromEvent:event];
 
     SDL_Event sdlEvent;
@@ -387,6 +451,50 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
     [_trackpadController cancelActiveTouches];
 }
 
+- (void)cancelLeftMouseTouchAtViewPoint:(NSPoint)viewPoint {
+    uint64_t pointerId = SC_POINTER_ID_MOUSE;
+    BOOL cancelVirtualFinger = NO;
+    if (_inputManager) {
+        _inputManager->mouse_buttons_state &= ~SC_MOUSE_BUTTON_LEFT;
+        if (_inputManager->vfinger_down) {
+            pointerId = SC_POINTER_ID_GENERIC_FINGER;
+            cancelVirtualFinger = YES;
+            _inputManager->vfinger_down = false;
+        }
+    }
+    if (_controller && _displayView) {
+        CGPoint devPt = [self devicePointForViewPoint:viewPoint inView:_displayView];
+        [self sendTouchWithAction:MirrorTouchActionCancel
+                        pointerId:pointerId
+                            point:devPt
+                         pressure:0.0f];
+        if (cancelVirtualFinger) {
+            [self sendTouchWithAction:MirrorTouchActionCancel
+                            pointerId:SC_POINTER_ID_VIRTUAL_FINGER
+                                point:devPt
+                             pressure:0.0f];
+        }
+    }
+}
+
+- (void)handleWindowDidResignKey {
+    [_trackpadController cancelActiveTouches];
+    if (_inputManager &&
+        ((_inputManager->mouse_buttons_state & SC_MOUSE_BUTTON_LEFT) || _inputManager->vfinger_down)) {
+        NSPoint loc = NSZeroPoint;
+        if (_displayView) {
+            if (_displayView.window) {
+                loc = [_displayView convertPoint:_displayView.window.mouseLocationOutsideOfEventStream fromView:nil];
+            } else {
+                loc = NSMakePoint(NSMidX(_displayView.bounds), NSMidY(_displayView.bounds));
+            }
+        }
+        [self cancelLeftMouseTouchAtViewPoint:loc];
+    }
+    _lastModifierFlags = 0;
+    SDL_SetModState(0);
+}
+
 #pragma mark - MirrorScrcpyInputSink
 
 - (CGSize)deviceSize {
@@ -400,6 +508,72 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
     return CGSizeZero;
 }
 
+- (CGPoint)devicePointForViewPoint:(NSPoint)viewPoint inView:(NSView *)view {
+    NSView *targetView = view ?: _displayView;
+    if (!targetView) {
+        return CGPointZero;
+    }
+    CGFloat viewHeight = MAX(targetView.bounds.size.height, 1.0);
+    CGFloat viewWidth = MAX(targetView.bounds.size.width, 1.0);
+    double winX = viewPoint.x;
+    double winY = MAX(0.0, viewHeight - viewPoint.y);
+
+    if (_screen && _screen->video && _screen->rect.w > 0.0f && _screen->rect.h > 0.0f &&
+            _screen->content_size.width > 0 && _screen->content_size.height > 0 &&
+            _screen->frame_size.width > 0 && _screen->frame_size.height > 0) {
+        double w = (double)_screen->content_size.width;
+        double h = (double)_screen->content_size.height;
+        double rx = (winX - (double)_screen->rect.x) * w / (double)_screen->rect.w;
+        double ry = (winY - (double)_screen->rect.y) * h / (double)_screen->rect.h;
+        double fx = rx;
+        double fy = ry;
+        switch (_screen->orientation) {
+            case SC_ORIENTATION_0:        fx = rx;     fy = ry;     break;
+            case SC_ORIENTATION_90:       fx = ry;     fy = w - rx; break;
+            case SC_ORIENTATION_180:      fx = w - rx; fy = h - ry; break;
+            case SC_ORIENTATION_270:      fx = h - ry; fy = rx;     break;
+            case SC_ORIENTATION_FLIP_0:   fx = w - rx; fy = ry;     break;
+            case SC_ORIENTATION_FLIP_90:  fx = h - ry; fy = w - rx; break;
+            case SC_ORIENTATION_FLIP_180: fx = rx;     fy = h - ry; break;
+            case SC_ORIENTATION_FLIP_270: fx = ry;     fy = rx;     break;
+            default:                      break;
+        }
+        return CGPointMake(fx, fy);
+    }
+
+    CGSize devSize = self.deviceSize;
+    double nx = viewPoint.x / viewWidth;
+    double ny = 1.0 - (viewPoint.y / viewHeight);
+    return CGPointMake(nx * devSize.width, ny * devSize.height);
+}
+
+- (CGPoint)deviceDeltaForScrollDelta:(CGPoint)scrollDelta inView:(NSView *)view {
+    NSView *targetView = view ?: _displayView;
+    if (!targetView) {
+        return CGPointZero;
+    }
+    if (_screen && _screen->video && _screen->rect.w > 0.0f && _screen->rect.h > 0.0f &&
+            _screen->content_size.width > 0 && _screen->content_size.height > 0) {
+        double cx = scrollDelta.x * (double)_screen->content_size.width / (double)_screen->rect.w;
+        double cy = scrollDelta.y * (double)_screen->content_size.height / (double)_screen->rect.h;
+        switch (_screen->orientation) {
+            case SC_ORIENTATION_0:        return CGPointMake( cx,  cy);
+            case SC_ORIENTATION_90:       return CGPointMake( cy, -cx);
+            case SC_ORIENTATION_180:      return CGPointMake(-cx, -cy);
+            case SC_ORIENTATION_270:      return CGPointMake(-cy,  cx);
+            case SC_ORIENTATION_FLIP_0:   return CGPointMake(-cx,  cy);
+            case SC_ORIENTATION_FLIP_90:  return CGPointMake(-cy, -cx);
+            case SC_ORIENTATION_FLIP_180: return CGPointMake( cx, -cy);
+            case SC_ORIENTATION_FLIP_270: return CGPointMake( cy,  cx);
+            default:                      return CGPointMake( cx,  cy);
+        }
+    }
+    CGSize devSize = self.deviceSize;
+    CGFloat scaleX = devSize.width / MAX(targetView.bounds.size.width, 1.0);
+    CGFloat scaleY = devSize.height / MAX(targetView.bounds.size.height, 1.0);
+    return CGPointMake(scrollDelta.x * scaleX, scrollDelta.y * scaleY);
+}
+
 - (void)sendTouchWithAction:(MirrorTouchAction)action
                   pointerId:(uint64_t)pointerId
                       point:(CGPoint)point
@@ -411,6 +585,10 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
     if (devSize.width <= 0.0 || devSize.height <= 0.0) {
         return;
     }
+    double maxX = MAX(0.0, devSize.width - 1.0);
+    double maxY = MAX(0.0, devSize.height - 1.0);
+    double clampedX = MIN(MAX(point.x, 0.0), maxX);
+    double clampedY = MIN(MAX(point.y, 0.0), maxY);
     struct sc_control_msg msg = {
         .type = SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT,
         .inject_touch_event = {
@@ -420,8 +598,8 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
             .pointer_id = pointerId,
             .position = {
                 .point = {
-                    .x = (int32_t)llround(point.x),
-                    .y = (int32_t)llround(point.y),
+                    .x = (int32_t)llround(clampedX),
+                    .y = (int32_t)llround(clampedY),
                 },
                 .screen_size = {
                     .width = (uint16_t)devSize.width,
@@ -442,13 +620,17 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
         if (devSize.width <= 0.0 || devSize.height <= 0.0) {
             return;
         }
+        double maxX = MAX(0.0, devSize.width - 1.0);
+        double maxY = MAX(0.0, devSize.height - 1.0);
+        double clampedX = MIN(MAX(point.x, 0.0), maxX);
+        double clampedY = MIN(MAX(point.y, 0.0), maxY);
         struct sc_control_msg msg = {
             .type = SC_CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT,
             .inject_scroll_event = {
                 .position = {
                     .point = {
-                        .x = (int32_t)llround(point.x),
-                        .y = (int32_t)llround(point.y),
+                        .x = (int32_t)llround(clampedX),
+                        .y = (int32_t)llround(clampedY),
                     },
                     .screen_size = {
                         .width = (uint16_t)devSize.width,
@@ -461,6 +643,11 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
             },
         };
         sc_controller_push_msg(_controller, &msg);
+        return;
+    }
+
+    if (!_onSdlEvent && _screen &&
+        (!_screen->video || _screen->rect.w <= 0.0f || _screen->rect.h <= 0.0f)) {
         return;
     }
 
@@ -595,8 +782,15 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
         return;
     }
 
+    if (text.length == 1) {
+        unichar ch = [text characterAtIndex:0];
+        if (ch < 0x20 || ch == 0x7F || (ch >= 0xF700 && ch <= 0xF8FF)) {
+            return;
+        }
+    }
+
     const char *utf8 = [text UTF8String];
-    if (!utf8) {
+    if (!utf8 || utf8[0] == '\0') {
         return;
     }
 
@@ -646,8 +840,6 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
     return processedAny;
 }
 
-#include <dlfcn.h>
-
 #pragma mark - Dispatch
 
 - (void)dispatchSdlEvent:(const SDL_Event *)event {
@@ -658,17 +850,15 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
         _onSdlEvent(event);
         return;
     }
-    static void (*s_handle_event)(struct sc_input_manager *, const SDL_Event *) = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s_handle_event = (void (*)(struct sc_input_manager *, const SDL_Event *))dlsym(RTLD_DEFAULT, "sc_input_manager_handle_event");
-    });
-
-    if (_inputManager && s_handle_event) {
-        s_handle_event(_inputManager, event);
-    } else {
-        SDL_PushEvent((SDL_Event *)event);
+    if (_inputManager && _inputHandler) {
+        _inputHandler(_inputManager, event);
+        return;
     }
+    if (event->type == SDL_EVENT_TEXT_INPUT || event->type == SDL_EVENT_DROP_FILE) {
+        LOGW("Dropping native text/drop event because input manager is not attached");
+        return;
+    }
+    SDL_PushEvent((SDL_Event *)event);
 }
 
 @end

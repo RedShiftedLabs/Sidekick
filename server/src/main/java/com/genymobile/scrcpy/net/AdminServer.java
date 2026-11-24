@@ -397,7 +397,9 @@ public final class AdminServer implements Closeable {
             new Thread(() -> {
                 try {
                     Thread.sleep(100);
-                } catch (InterruptedException ignored) {}
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
                 log.info("Admin SHUTDOWN received; terminating shell daemon process");
                 System.exit(0);
             }, "Admin-Shutdown").start();
@@ -455,7 +457,7 @@ public final class AdminServer implements Closeable {
         if (controller.getActiveSession() == null) {
             return "{\"ok\":false,\"error\":\"no_active_session\"}";
         }
-        socket.setSoTimeout(30_000);
+        socket.setSoTimeout(120_000);
         InputStream bounded = new BoundedInputStream(in, totalSize);
         boolean sent = controller.sendFileToActiveClient(fileName, totalSize, bounded);
         if (!sent) {

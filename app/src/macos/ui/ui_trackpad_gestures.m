@@ -24,7 +24,8 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
     BOOL _cmdNavTriggered;
 
     // Pinch & rotate multitouch state
-    BOOL _isMultiTouchActive;
+    BOOL _isMagnifyActive;
+    BOOL _isRotateActive;
     CGPoint _multiTouchCenter;
     CGFloat _multiTouchRadius;
     CGFloat _multiTouchAngle;
@@ -46,27 +47,32 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
 }
 
 - (BOOL)isMultiTouchActive {
-    return _isMultiTouchActive;
+    return _isMagnifyActive || _isRotateActive;
 }
 
 #pragma mark - 1. Invisible Edge-Snapping for Direct Click-Drag
 
 - (NSPoint)snappedViewPointFromViewPoint:(NSPoint)viewPoint
                             inViewBounds:(NSRect)viewBounds {
+    CGFloat minX = NSMinX(viewBounds);
+    CGFloat maxX = NSMaxX(viewBounds);
+    CGFloat minY = NSMinY(viewBounds);
+    CGFloat maxY = NSMaxY(viewBounds);
+
     CGFloat x = viewPoint.x;
     CGFloat y = viewPoint.y;
 
-    if (x <= kEdgeSnapMarginPt) {
-        x = 0.0;
-    } else if (x >= viewBounds.size.width - kEdgeSnapMarginPt) {
-        x = viewBounds.size.width;
+    if (x >= minX - kEdgeSnapMarginPt && x <= minX + kEdgeSnapMarginPt) {
+        x = minX;
+    } else if (x >= maxX - kEdgeSnapMarginPt && x <= maxX + kEdgeSnapMarginPt) {
+        x = maxX;
     }
 
-    // AppKit default (isFlipped == NO): y = 0 is bottom, y = height is top
-    if (y <= kEdgeSnapMarginPt) {
-        y = 0.0;
-    } else if (y >= viewBounds.size.height - kEdgeSnapMarginPt) {
-        y = viewBounds.size.height;
+    // AppKit default (isFlipped == NO): y = minY is bottom, y = maxY is top
+    if (y >= minY - kEdgeSnapMarginPt && y <= minY + kEdgeSnapMarginPt) {
+        y = minY;
+    } else if (y >= maxY - kEdgeSnapMarginPt && y <= maxY + kEdgeSnapMarginPt) {
+        y = maxY;
     }
 
     return NSMakePoint(x, y);
@@ -93,12 +99,14 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
     }
 
     CGSize deviceSize = sink.deviceSize;
+    if (deviceSize.width <= 0.0 || deviceSize.height <= 0.0) {
+        return;
+    }
     NSPoint viewPoint = [view convertPoint:event.locationInWindow fromView:nil];
 
     // Physical mouse wheel: fall back to standard scrcpy scroll event
     if (!event.hasPreciseScrollingDeltas) {
-        CGPoint pt = [self clampPoint:[self viewToDevice:viewPoint viewBounds:view.bounds deviceSize:deviceSize]
-                               toSize:deviceSize];
+        CGPoint pt = [self resolvedDevicePointFromViewPoint:viewPoint inView:view sink:sink];
         [sink sendScrollAtPoint:pt
                         hScroll:(float)event.scrollingDeltaX
                         vScroll:(float)event.scrollingDeltaY];
@@ -110,31 +118,55 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
         return;
     }
 
+    // Smooth-scrolling mice can set hasPreciseScrollingDeltas=YES with no trackpad phases;
+    // avoid leaving kScrollPointerId stuck DOWN with no NSEventPhaseEnded.
+    if (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone) {
+        CGPoint pt = [self resolvedDevicePointFromViewPoint:viewPoint inView:view sink:sink];
+        [sink sendScrollAtPoint:pt
+                        hScroll:(float)event.scrollingDeltaX
+                        vScroll:(float)event.scrollingDeltaY];
+        return;
+    }
+
     // Command + 2-finger swipe -> System Navigation (zero macOS conflict)
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
         [self handleCommandNavigationSwipe:event];
         return;
     }
 
-    CGFloat scaleX = deviceSize.width / MAX(view.bounds.size.width, 1.0);
-    CGFloat scaleY = deviceSize.height / MAX(view.bounds.size.height, 1.0);
-
     switch (event.phase) {
         case NSEventPhaseBegan: {
-            CGPoint start = [self viewToDevice:viewPoint viewBounds:view.bounds deviceSize:deviceSize];
-            _scrollTouchPoint = [self clampPoint:start toSize:deviceSize];
+            if (_isScrollTouchActive) {
+                [sink sendTouchWithAction:MirrorTouchActionCancel
+                                pointerId:kScrollPointerId
+                                    point:_scrollTouchPoint
+                                 pressure:0.0f];
+                _isScrollTouchActive = NO;
+            }
+            _scrollTouchPoint = [self resolvedDevicePointFromViewPoint:viewPoint inView:view sink:sink];
             _isScrollTouchActive = YES;
             [sink sendTouchWithAction:MirrorTouchActionDown
                             pointerId:kScrollPointerId
                                 point:_scrollTouchPoint
                              pressure:1.0f];
+            if (event.scrollingDeltaX != 0.0 || event.scrollingDeltaY != 0.0) {
+                CGPoint delta = [self resolvedDeviceDeltaForScrollDelta:CGPointMake(event.scrollingDeltaX, event.scrollingDeltaY)
+                                                                 inView:view
+                                                                   sink:sink];
+                _scrollTouchPoint.x += delta.x;
+                _scrollTouchPoint.y += delta.y;
+                _scrollTouchPoint = [self clampPoint:_scrollTouchPoint toSize:deviceSize];
+                [sink sendTouchWithAction:MirrorTouchActionMove
+                                pointerId:kScrollPointerId
+                                    point:_scrollTouchPoint
+                                 pressure:1.0f];
+            }
             break;
         }
 
         case NSEventPhaseChanged: {
             if (!_isScrollTouchActive) {
-                CGPoint start = [self viewToDevice:viewPoint viewBounds:view.bounds deviceSize:deviceSize];
-                _scrollTouchPoint = [self clampPoint:start toSize:deviceSize];
+                _scrollTouchPoint = [self resolvedDevicePointFromViewPoint:viewPoint inView:view sink:sink];
                 _isScrollTouchActive = YES;
                 [sink sendTouchWithAction:MirrorTouchActionDown
                                 pointerId:kScrollPointerId
@@ -143,8 +175,11 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
             }
             // In AppKit with Natural Scrolling ON, pushing fingers up produces negative scrollingDeltaY,
             // matching Android's top-left origin (up = negative dy).
-            _scrollTouchPoint.x += event.scrollingDeltaX * scaleX;
-            _scrollTouchPoint.y += event.scrollingDeltaY * scaleY;
+            CGPoint delta = [self resolvedDeviceDeltaForScrollDelta:CGPointMake(event.scrollingDeltaX, event.scrollingDeltaY)
+                                                             inView:view
+                                                               sink:sink];
+            _scrollTouchPoint.x += delta.x;
+            _scrollTouchPoint.y += delta.y;
             _scrollTouchPoint = [self clampPoint:_scrollTouchPoint toSize:deviceSize];
             [sink sendTouchWithAction:MirrorTouchActionMove
                             pointerId:kScrollPointerId
@@ -186,8 +221,10 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
         return;
     }
 
-    if (event.phase == NSEventPhaseBegan) {
+    if (_isScrollTouchActive || self.isMultiTouchActive) {
         [self cancelActiveTouches];
+    }
+    if (event.phase == NSEventPhaseBegan) {
         _cmdNavAccumX = 0.0;
         _cmdNavAccumY = 0.0;
         _cmdNavTriggered = NO;
@@ -286,7 +323,8 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
     [self updateMultiTouchWithEvent:event
                              inView:view
                          deltaScale:event.magnification
-                      deltaAngleDeg:0.0];
+                      deltaAngleDeg:0.0
+                           isRotate:NO];
 }
 
 - (void)handleRotate:(NSEvent *)event inView:(NSView *)view {
@@ -296,41 +334,62 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
     [self updateMultiTouchWithEvent:event
                              inView:view
                          deltaScale:0.0
-                      deltaAngleDeg:(CGFloat)event.rotation];
+                      deltaAngleDeg:(CGFloat)event.rotation
+                           isRotate:YES];
 }
 
 - (void)updateMultiTouchWithEvent:(NSEvent *)event
                            inView:(NSView *)view
                        deltaScale:(CGFloat)deltaScale
-                    deltaAngleDeg:(CGFloat)deltaAngleDeg {
+                    deltaAngleDeg:(CGFloat)deltaAngleDeg
+                         isRotate:(BOOL)isRotate {
     id<MirrorScrcpyInputSink> sink = _sink;
     if (!sink || !view) {
         return;
     }
 
     CGSize deviceSize = sink.deviceSize;
+    if (deviceSize.width <= 0.0 || deviceSize.height <= 0.0) {
+        return;
+    }
 
     switch (event.phase) {
         case NSEventPhaseBegan: {
-            if (_isMultiTouchActive) {
+            BOOL wasActive = self.isMultiTouchActive;
+            if (isRotate) {
+                _isRotateActive = YES;
+            } else {
+                _isMagnifyActive = YES;
+            }
+            if (wasActive) {
                 // Already active (e.g., simultaneous pinch + rotate); do not double-down
                 return;
             }
             NSPoint viewPoint = [view convertPoint:event.locationInWindow fromView:nil];
-            _multiTouchCenter = [self viewToDevice:viewPoint viewBounds:view.bounds deviceSize:deviceSize];
+            _multiTouchCenter = [self resolvedDevicePointFromViewPoint:viewPoint inView:view sink:sink];
             _multiTouchRadius = MIN(deviceSize.width, deviceSize.height) * 0.18;
             _multiTouchAngle = 0.0;
-            _isMultiTouchActive = YES;
 
             CGPoint pA, pB;
             [self computeDualTouchPointsInSize:deviceSize outPointA:&pA outPointB:&pB];
             [sink sendTouchWithAction:MirrorTouchActionDown pointerId:kPinchPointerA point:pA pressure:1.0f];
             [sink sendTouchWithAction:MirrorTouchActionDown pointerId:kPinchPointerB point:pB pressure:1.0f];
+
+            if (deltaScale != 0.0 || deltaAngleDeg != 0.0) {
+                CGFloat maxRadius = MIN(deviceSize.width, deviceSize.height) * 0.48;
+                CGFloat nextRadius = _multiTouchRadius * (1.0 + deltaScale);
+                _multiTouchRadius = MAX(24.0, MIN(nextRadius, MAX(24.0, maxRadius)));
+                _multiTouchAngle -= deltaAngleDeg * M_PI / 180.0;
+
+                [self computeDualTouchPointsInSize:deviceSize outPointA:&pA outPointB:&pB];
+                [sink sendTouchWithAction:MirrorTouchActionMove pointerId:kPinchPointerA point:pA pressure:1.0f];
+                [sink sendTouchWithAction:MirrorTouchActionMove pointerId:kPinchPointerB point:pB pressure:1.0f];
+            }
             break;
         }
 
         case NSEventPhaseChanged: {
-            if (!_isMultiTouchActive) {
+            if (!self.isMultiTouchActive) {
                 return;
             }
             CGFloat maxRadius = MIN(deviceSize.width, deviceSize.height) * 0.48;
@@ -349,7 +408,16 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
 
         case NSEventPhaseEnded:
         case NSEventPhaseCancelled: {
-            if (!_isMultiTouchActive) {
+            if (!self.isMultiTouchActive) {
+                return;
+            }
+            if (isRotate) {
+                _isRotateActive = NO;
+            } else {
+                _isMagnifyActive = NO;
+            }
+            if (self.isMultiTouchActive) {
+                // Keep pointers alive while the companion gesture is still active
                 return;
             }
             MirrorTouchAction action = (event.phase == NSEventPhaseEnded)
@@ -359,7 +427,6 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
             [self computeDualTouchPointsInSize:deviceSize outPointA:&pA outPointB:&pB];
             [sink sendTouchWithAction:action pointerId:kPinchPointerA point:pA pressure:0.0f];
             [sink sendTouchWithAction:action pointerId:kPinchPointerB point:pB pressure:0.0f];
-            _isMultiTouchActive = NO;
             break;
         }
 
@@ -374,7 +441,8 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
     id<MirrorScrcpyInputSink> sink = _sink;
     if (!sink) {
         _isScrollTouchActive = NO;
-        _isMultiTouchActive = NO;
+        _isMagnifyActive = NO;
+        _isRotateActive = NO;
         return;
     }
     if (_isScrollTouchActive) {
@@ -384,16 +452,40 @@ static const int32_t kAndroidKeycodeAppSwitch = 187;
                          pressure:0.0f];
         _isScrollTouchActive = NO;
     }
-    if (_isMultiTouchActive) {
+    if (self.isMultiTouchActive) {
         CGPoint pA, pB;
         [self computeDualTouchPointsInSize:sink.deviceSize outPointA:&pA outPointB:&pB];
         [sink sendTouchWithAction:MirrorTouchActionCancel pointerId:kPinchPointerA point:pA pressure:0.0f];
         [sink sendTouchWithAction:MirrorTouchActionCancel pointerId:kPinchPointerB point:pB pressure:0.0f];
-        _isMultiTouchActive = NO;
+        _isMagnifyActive = NO;
+        _isRotateActive = NO;
     }
 }
 
 #pragma mark - Helpers
+
+- (CGPoint)resolvedDevicePointFromViewPoint:(NSPoint)viewPoint
+                                     inView:(NSView *)view
+                                       sink:(id<MirrorScrcpyInputSink>)sink {
+    if ([sink respondsToSelector:@selector(devicePointForViewPoint:inView:)]) {
+        return [self clampPoint:[sink devicePointForViewPoint:viewPoint inView:view]
+                         toSize:sink.deviceSize];
+    }
+    return [self clampPoint:[self viewToDevice:viewPoint viewBounds:view.bounds deviceSize:sink.deviceSize]
+                     toSize:sink.deviceSize];
+}
+
+- (CGPoint)resolvedDeviceDeltaForScrollDelta:(CGPoint)delta
+                                      inView:(NSView *)view
+                                        sink:(id<MirrorScrcpyInputSink>)sink {
+    if ([sink respondsToSelector:@selector(deviceDeltaForScrollDelta:inView:)]) {
+        return [sink deviceDeltaForScrollDelta:delta inView:view];
+    }
+    CGSize deviceSize = sink.deviceSize;
+    CGFloat scaleX = deviceSize.width / MAX(view.bounds.size.width, 1.0);
+    CGFloat scaleY = deviceSize.height / MAX(view.bounds.size.height, 1.0);
+    return CGPointMake(delta.x * scaleX, delta.y * scaleY);
+}
 
 - (void)computeDualTouchPointsInSize:(CGSize)size
                            outPointA:(CGPoint *)outA

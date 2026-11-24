@@ -584,4 +584,73 @@ public class ControlMessageReaderTest {
       // expected
     }
   }
+
+  @Test
+  public void testParseFileTransferMessages() throws IOException {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    DataOutputStream dos = new DataOutputStream(bos);
+
+    byte[] name = "demo.txt".getBytes(StandardCharsets.UTF_8);
+    dos.writeByte(ControlMessage.TYPE_FILE_BEGIN);
+    dos.writeInt(42);
+    dos.writeLong(100L);
+    dos.writeByte(name.length);
+    dos.write(name);
+
+    byte[] chunk = {1, 2, 3, 4};
+    dos.writeByte(ControlMessage.TYPE_FILE_CHUNK);
+    dos.writeInt(42);
+    dos.writeInt(chunk.length);
+    dos.write(chunk);
+
+    dos.writeByte(ControlMessage.TYPE_FILE_END);
+    dos.writeInt(42);
+    dos.writeBoolean(false);
+
+    StringBuilder longPathSb = new StringBuilder("/storage/emulated/0/Download/");
+    for (int i = 0; i < 300; ++i) {
+      longPathSb.append('x');
+    }
+    byte[] longPath = longPathSb.toString().getBytes(StandardCharsets.UTF_8);
+
+    dos.writeByte(ControlMessage.TYPE_FILE_LIST);
+    dos.writeInt(11);
+    dos.writeInt(0); // empty path = defaults
+
+    dos.writeByte(ControlMessage.TYPE_FILE_PULL);
+    dos.writeInt(12);
+    dos.writeInt(longPath.length);
+    dos.write(longPath);
+
+    ByteArrayInputStream bis = new ByteArrayInputStream(bos.toByteArray());
+    ControlMessageReader reader = new ControlMessageReader(bis);
+
+    ControlMessage begin = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_FILE_BEGIN, begin.getType());
+    Assert.assertEquals(42, begin.getId());
+    Assert.assertEquals(100L, begin.getSequence());
+    Assert.assertEquals("demo.txt", begin.getText());
+
+    ControlMessage chunkMsg = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_FILE_CHUNK, chunkMsg.getType());
+    Assert.assertEquals(42, chunkMsg.getId());
+    Assert.assertArrayEquals(chunk, chunkMsg.getData());
+
+    ControlMessage end = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_FILE_END, end.getType());
+    Assert.assertEquals(42, end.getId());
+    Assert.assertFalse(end.getOn());
+
+    ControlMessage list = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_FILE_LIST, list.getType());
+    Assert.assertEquals(11, list.getId());
+    Assert.assertEquals("", list.getText());
+
+    ControlMessage pull = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_FILE_PULL, pull.getType());
+    Assert.assertEquals(12, pull.getId());
+    Assert.assertEquals(longPathSb.toString(), pull.getText());
+
+    Assert.assertEquals(-1, bis.read());
+  }
 }

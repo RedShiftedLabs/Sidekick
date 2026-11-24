@@ -40,13 +40,26 @@ class ShizukuManager(private val context: Context) {
             }
 
             val cmd = """
+                if [ -f /data/local/tmp/scrcpy-tls/daemon.pid ]; then
+                    OLD_PID=${'$'}(cat /data/local/tmp/scrcpy-tls/daemon.pid 2>/dev/null)
+                    if [ -n "${'$'}OLD_PID" ]; then
+                        kill "${'$'}OLD_PID" 2>/dev/null || true
+                        sleep 0.3
+                        kill -9 "${'$'}OLD_PID" 2>/dev/null || true
+                    fi
+                fi
+                for p in ${'$'}(pgrep -f '[c]om\.genymobile\.scrcpy\.Server' 2>/dev/null || true); do
+                    [ "${'$'}p" != "${'$'}${'$'}" ] && [ "${'$'}p" != "${'$'}PPID" ] && kill -9 "${'$'}p" 2>/dev/null || true
+                done
+                sleep 0.3
                 cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false 2>/dev/null
                 cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
                 cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
                 if [ -f /data/local/tmp/scrcpy-tls/start-daemon.sh ]; then
                     sh /data/local/tmp/scrcpy-tls/start-daemon.sh
                 else
-                    CLASSPATH=/data/local/tmp/scrcpy-tls/scrcpy-server.jar nohup app_process / com.genymobile.scrcpy.Server 5.0.1 \
+                    SERVER_CLS="com.genymobile.scrcpy.""Server"
+                    CLASSPATH=/data/local/tmp/scrcpy-tls/scrcpy-server.jar nohup app_process / "${'$'}SERVER_CLS" 5.0.1 \
                       log_level=info cleanup=false power_on=true turn_screen_off=true control_groups=core,clipboard,uhid,app \
                       tls_port=27183 tls_keystore=/data/local/tmp/scrcpy-tls/server.p12 \
                       tls_keystore_pass_file=/data/local/tmp/scrcpy-tls/keystore.pass \

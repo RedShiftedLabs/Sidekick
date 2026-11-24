@@ -58,10 +58,10 @@
         <!-- Android Share Sheet target for instant Android -> Mac file transfer -->
         <activity
             android:name=".ShareToMacActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="Send to Mac (Sidekick)"
-            android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

@@ -310,13 +310,35 @@ public class AdminServerTest {
           Assert.assertNotNull(resp);
           Assert.assertTrue(resp.contains("\"pong\":true"));
         }
-      }
-      finally {
-for (Socket s : subs) {
-        if (s != null) {
+      } finally {
+        for (Socket s : subs) {
+          if (s != null) {
             s.close();
           }
         }
+      }
+    }
+  }
+
+  @Test
+  public void testSendFileRejectsWithNoActiveSessionJson() throws Exception {
+    File tokenFile = writeTokenFile(TEST_TOKEN);
+    AuditLog audit = new AuditLog(null);
+    FakeController ctrl = new FakeController();
+    ctrl.killActiveSession();
+
+    try (AdminServer server = new AdminServer(0, tokenFile, ctrl, audit, QUIET_LOG)) {
+      InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+      try (Socket s = new Socket(ipv4Loopback, server.getLocalPort())) {
+        s.setSoTimeout(2000);
+        BufferedWriter w = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
+        BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+        w.write("AUTH " + TEST_TOKEN + "\nSEND_FILE 12 test.bin\n");
+        w.flush();
+        String resp = r.readLine();
+        Assert.assertNotNull(resp);
+        Assert.assertTrue(resp.contains("\"ok\":false"));
+        Assert.assertTrue(resp.contains("\"error\":\"no_active_session\""));
       }
     }
   }

@@ -1,11 +1,34 @@
 package com.genymobile.scrcpy.companion.ui
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColor
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,8 +47,9 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -49,10 +73,6 @@ import androidx.compose.material3.NavigationRailDefaults
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import com.genymobile.scrcpy.companion.auth.GoogleUserProfile
-import com.genymobile.scrcpy.companion.cloud.CloudDevice
-import com.genymobile.scrcpy.companion.cloud.CloudSyncSnapshot
-import com.genymobile.scrcpy.companion.cloud.CloudSyncStatus
 import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
@@ -69,6 +89,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,10 +97,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -88,13 +112,18 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.genymobile.scrcpy.companion.R
+import com.genymobile.scrcpy.companion.auth.GoogleUserProfile
+import com.genymobile.scrcpy.companion.cloud.CloudSyncSnapshot
+import com.genymobile.scrcpy.companion.cloud.CloudSyncStatus
 import com.genymobile.scrcpy.companion.data.AdminConfig
 import com.genymobile.scrcpy.companion.data.AdminProtocol
 import com.genymobile.scrcpy.companion.data.AuditEntry
@@ -102,6 +131,7 @@ import com.genymobile.scrcpy.companion.data.AuditFilter
 import com.genymobile.scrcpy.companion.data.CompanionSnapshot
 import com.genymobile.scrcpy.companion.data.ConnectionState
 import com.genymobile.scrcpy.companion.data.PairedClient
+import com.genymobile.scrcpy.companion.ui.theme.RelayThemeTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -113,6 +143,15 @@ private enum class Destination(
     STATUS("Status", R.drawable.ic_shield_lock),
     CLIENTS("Clients", R.drawable.ic_devices),
     AUDIT("Audit", R.drawable.ic_history),
+}
+
+private enum class BannerMode {
+    UNLINKED,
+    CONNECTING,
+    OFFLINE,
+    DISARMED,
+    ARMED,
+    ACTIVE,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -148,6 +187,8 @@ fun CompanionApp(
     var showLinkDialog by rememberSaveable { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val appTitle = stringResource(R.string.app_name)
+    val reducedMotion = rememberReducedMotion()
+    val slideOffsetPx = with(LocalDensity.current) { 24.dp.roundToPx() }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val compactHeight = maxHeight < 480.dp
@@ -209,13 +250,27 @@ fun CompanionApp(
                             TopAppBarDefaults.windowInsets
                         },
                         title = {
-                            Text(
-                                text = when (selectedDest) {
-                                    Destination.STATUS -> appTitle
-                                    Destination.CLIENTS -> "Paired Clients"
-                                    Destination.AUDIT -> "Audit Log"
+                            AnimatedContent(
+                                targetState = selectedDest,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                    } else {
+                                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                                    }
                                 },
-                            )
+                                label = "topbar_title",
+                            ) { dest ->
+                                Text(
+                                    text = when (dest) {
+                                        Destination.STATUS -> appTitle
+                                        Destination.CLIENTS -> "Paired Clients"
+                                        Destination.AUDIT -> "Audit Log"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         },
                         actions = {
                             TooltipBox(
@@ -235,15 +290,12 @@ fun CompanionApp(
                                 tooltip = { PlainTooltip { Text("Refresh status") } },
                                 state = rememberTooltipState(),
                             ) {
-                                IconButton(
-                                    onClick = onRefresh,
+                                RefreshActionButton(
+                                    refreshing = snapshot.refreshing,
                                     enabled = !snapshot.refreshing && !actionBusy,
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_refresh),
-                                        contentDescription = "Refresh status",
-                                    )
-                                }
+                                    reducedMotion = reducedMotion,
+                                    onClick = onRefresh,
+                                )
                             }
                         },
                     )
@@ -280,7 +332,14 @@ fun CompanionApp(
                             .fillMaxWidth()
                             .height(4.dp),
                     ) {
-                        if (snapshot.refreshing || actionBusy || snapshot.connectionState == ConnectionState.CONNECTING) {
+                        val showProgress = snapshot.refreshing ||
+                            actionBusy ||
+                            snapshot.connectionState == ConnectionState.CONNECTING
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showProgress,
+                            enter = if (reducedMotion) fadeIn(tween(0)) else fadeIn(tween(150)),
+                            exit = if (reducedMotion) fadeOut(tween(0)) else fadeOut(tween(220)),
+                        ) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxSize())
                         }
                     }
@@ -291,38 +350,64 @@ fun CompanionApp(
                             .widthIn(max = if (useTwoPane && selectedDest == Destination.STATUS) 1040.dp else 720.dp)
                             .fillMaxWidth(),
                     ) {
-                        when (selectedDest) {
-                            Destination.STATUS -> StatusDestination(
-                                snapshot = snapshot,
-                                actionBusy = actionBusy,
-                                useTwoPane = useTwoPane,
-                                onSetArmed = onSetArmed,
-                                onKillSession = onKillSession,
-                                onRefresh = onRefresh,
-                                onOpenLinkDialog = { showLinkDialog = true },
-                                onSetP2pEnabled = onSetP2pEnabled,
-                                onStopP2pGroup = onStopP2pGroup,
-                                onRequestP2pPermissions = onRequestP2pPermissions,
-                                googleUser = googleUser,
-                                cloudSnapshot = cloudSnapshot,
-                                onSignInGoogle = onSignInGoogle,
-                                onSignInWithEmail = onSignInWithEmail,
-                                onSignOutGoogle = onSignOutGoogle,
-                                onReviveDaemonShell = onReviveDaemonShell,
-                                localAdbPort = localAdbPort,
-                                isLocalAdbPaired = isLocalAdbPaired,
-                                isShizukuAvailable = isShizukuAvailable,
-                            )
-                            Destination.CLIENTS -> ClientsDestination(
-                                snapshot = snapshot,
-                                actionBusy = actionBusy,
-                                onRequestRevoke = { clientFingerprintToRevoke = it.fingerprint },
-                            )
-                            Destination.AUDIT -> AuditDestination(
-                                snapshot = snapshot,
-                                filter = auditFilter,
-                                onFilterChange = { auditFilter = it },
-                            )
+                        AnimatedContent(
+                            targetState = selectedDest,
+                            transitionSpec = {
+                                if (reducedMotion) {
+                                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                } else {
+                                    val forward = targetState.ordinal >= initialState.ordinal
+                                    val enterSlide = slideInHorizontally(
+                                        animationSpec = tween(220),
+                                        initialOffsetX = { if (forward) slideOffsetPx else -slideOffsetPx },
+                                    ) + fadeIn(tween(220))
+                                    val exitSlide = slideOutHorizontally(
+                                        animationSpec = tween(160),
+                                        targetOffsetX = { if (forward) -slideOffsetPx / 2 else slideOffsetPx / 2 },
+                                    ) + fadeOut(tween(140))
+                                    enterSlide togetherWith exitSlide
+                                }
+                            },
+                            label = "destination_content",
+                        ) { dest ->
+                            when (dest) {
+                                Destination.STATUS -> StatusDestination(
+                                    snapshot = snapshot,
+                                    actionBusy = actionBusy,
+                                    useTwoPane = useTwoPane,
+                                    reducedMotion = reducedMotion,
+                                    onSetArmed = onSetArmed,
+                                    onKillSession = onKillSession,
+                                    onRefresh = onRefresh,
+                                    onOpenLinkDialog = { showLinkDialog = true },
+                                    onSetP2pEnabled = onSetP2pEnabled,
+                                    onStopP2pGroup = onStopP2pGroup,
+                                    onRequestP2pPermissions = onRequestP2pPermissions,
+                                    googleUser = googleUser,
+                                    cloudSnapshot = cloudSnapshot,
+                                    onSignInGoogle = onSignInGoogle,
+                                    onSignInWithEmail = onSignInWithEmail,
+                                    onSignOutGoogle = onSignOutGoogle,
+                                    onReviveDaemonShell = onReviveDaemonShell,
+                                    localAdbPort = localAdbPort,
+                                    isLocalAdbPaired = isLocalAdbPaired,
+                                    isShizukuAvailable = isShizukuAvailable,
+                                )
+                                Destination.CLIENTS -> ClientsDestination(
+                                    snapshot = snapshot,
+                                    actionBusy = actionBusy,
+                                    reducedMotion = reducedMotion,
+                                    onRefresh = onRefresh,
+                                    onOpenLinkDialog = { showLinkDialog = true },
+                                    onRequestRevoke = { clientFingerprintToRevoke = it.fingerprint },
+                                )
+                                Destination.AUDIT -> AuditDestination(
+                                    snapshot = snapshot,
+                                    filter = auditFilter,
+                                    reducedMotion = reducedMotion,
+                                    onFilterChange = { auditFilter = it },
+                                )
+                            }
                         }
                     }
                 }
@@ -337,6 +422,7 @@ fun CompanionApp(
                 Icon(
                     painter = painterResource(R.drawable.ic_warning),
                     contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
                 )
             },
             title = { Text("Revoke paired client?") },
@@ -380,11 +466,79 @@ fun CompanionApp(
     }
 }
 
+internal object CompanionUiHelpers {
+    private val EMAIL_REGEX = Regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
+
+    fun parseValidPort(raw: String): Int? =
+        raw.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+
+    fun isValidEmail(raw: String): Boolean =
+        EMAIL_REGEX.matches(raw.trim())
+
+    fun formatActiveSessionSubtitle(label: String?, remoteIp: String?): String {
+        val cleanLabel = label?.trim().orEmpty()
+        val cleanIp = remoteIp?.trim().orEmpty()
+        return when {
+            cleanLabel.isNotEmpty() && cleanIp.isNotEmpty() -> "$cleanLabel ($cleanIp)"
+            cleanLabel.isNotEmpty() -> cleanLabel
+            cleanIp.isNotEmpty() -> cleanIp
+            else -> "Authenticated client connected"
+        }
+    }
+}
+
+@Composable
+private fun RefreshActionButton(
+    refreshing: Boolean,
+    enabled: Boolean,
+    reducedMotion: Boolean,
+    onClick: () -> Unit,
+) {
+    val rotation = remember { Animatable(0f) }
+
+    LaunchedEffect(refreshing, reducedMotion) {
+        if (reducedMotion) {
+            rotation.snapTo(0f)
+        } else if (refreshing) {
+            while (true) {
+                val nextTarget = rotation.value + 360f
+                rotation.animateTo(
+                    targetValue = nextTarget,
+                    animationSpec = tween(durationMillis = 850, easing = LinearEasing),
+                )
+            }
+        } else if (rotation.value % 360f != 0f) {
+            val remainder = rotation.value % 360f
+            val settleTarget = rotation.value + (360f - remainder)
+            rotation.animateTo(
+                targetValue = settleTarget,
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            )
+            rotation.snapTo(0f)
+        }
+    }
+
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_refresh),
+            contentDescription = "Refresh status",
+            modifier = Modifier.graphicsLayer {
+                rotationZ = rotation.value
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StatusDestination(
     snapshot: CompanionSnapshot,
     actionBusy: Boolean,
     useTwoPane: Boolean,
+    reducedMotion: Boolean,
     onSetArmed: (Boolean) -> Unit,
     onKillSession: () -> Unit,
     onRefresh: () -> Unit,
@@ -403,46 +557,92 @@ private fun StatusDestination(
     isShizukuAvailable: Boolean = false,
 ) {
     var showGoogleEmailDialog by rememberSaveable { mutableStateOf(false) }
-    var googleEmailInput by rememberSaveable { mutableStateOf("") }
+    var googleEmailInitial by rememberSaveable { mutableStateOf("") }
+    var showPairDialog by rememberSaveable { mutableStateOf(false) }
+    var committedAdbPort by rememberSaveable(localAdbPort) { mutableStateOf(localAdbPort) }
+
     val status = snapshot.status
     val activeSession = status?.activeSession
+    val semanticColors = RelayThemeTokens.semanticColors
+
+    val bannerMode = when {
+        snapshot.connectionState == ConnectionState.UNLINKED -> BannerMode.UNLINKED
+        snapshot.connectionState == ConnectionState.OFFLINE -> BannerMode.OFFLINE
+        status == null -> BannerMode.CONNECTING
+        activeSession != null -> BannerMode.ACTIVE
+        status.armed -> BannerMode.ARMED
+        else -> BannerMode.DISARMED
+    }
 
     val primaryBanner: @Composable () -> Unit = {
-        // Primary control surface — single explicit container (zero nested containers inside)
-        val containerColor = when {
-            activeSession != null -> MaterialTheme.colorScheme.errorContainer
-            status?.armed == true -> MaterialTheme.colorScheme.primaryContainer
-            else -> MaterialTheme.colorScheme.surfaceContainerHigh
+        val bannerTransition = updateTransition(targetState = bannerMode, label = "hero_banner")
+        val containerColor by bannerTransition.animateColor(
+            transitionSpec = {
+                if (reducedMotion) tween(0) else RelayMotionSpecs.colorSpring
+            },
+            label = "hero_container_color",
+        ) { mode ->
+            when (mode) {
+                BannerMode.ACTIVE -> semanticColors.successContainer
+                BannerMode.ARMED -> MaterialTheme.colorScheme.secondaryContainer
+                BannerMode.DISARMED,
+                BannerMode.CONNECTING,
+                BannerMode.OFFLINE,
+                BannerMode.UNLINKED,
+                -> MaterialTheme.colorScheme.surfaceContainerHigh
+            }
         }
-        val contentColor = when {
-            activeSession != null -> MaterialTheme.colorScheme.onErrorContainer
-            status?.armed == true -> MaterialTheme.colorScheme.onPrimaryContainer
-            else -> MaterialTheme.colorScheme.onSurface
+        val contentColor by bannerTransition.animateColor(
+            transitionSpec = {
+                if (reducedMotion) tween(0) else RelayMotionSpecs.colorSpring
+            },
+            label = "hero_content_color",
+        ) { mode ->
+            when (mode) {
+                BannerMode.ACTIVE -> semanticColors.onSuccessContainer
+                BannerMode.ARMED -> MaterialTheme.colorScheme.onSecondaryContainer
+                BannerMode.DISARMED,
+                BannerMode.CONNECTING,
+                BannerMode.OFFLINE,
+                BannerMode.UNLINKED,
+                -> MaterialTheme.colorScheme.onSurface
+            }
         }
-        val statusIcon = when {
-            activeSession != null -> R.drawable.ic_cast_connected
-            status?.armed == true -> R.drawable.ic_shield_lock
-            else -> R.drawable.ic_shield_off
+
+        val statusIcon = when (bannerMode) {
+            BannerMode.ACTIVE -> R.drawable.ic_cast_connected
+            BannerMode.ARMED -> R.drawable.ic_shield_lock
+            BannerMode.OFFLINE -> R.drawable.ic_warning
+            BannerMode.DISARMED,
+            BannerMode.CONNECTING,
+            BannerMode.UNLINKED,
+            -> R.drawable.ic_shield_off
         }
-        val headline = when {
-            snapshot.connectionState == ConnectionState.UNLINKED -> "Not linked to daemon"
-            snapshot.connectionState == ConnectionState.OFFLINE -> "Daemon offline"
-            status == null -> "Connecting to daemon"
-            activeSession != null -> "Mirroring session active"
-            status.armed -> "Armed and listening"
-            else -> "Disarmed — kill switch on"
+
+        val headline = when (bannerMode) {
+            BannerMode.UNLINKED -> "Daemon not linked"
+            BannerMode.OFFLINE -> "Daemon offline"
+            BannerMode.CONNECTING -> "Connecting…"
+            BannerMode.ACTIVE -> "Mirroring active"
+            BannerMode.ARMED -> "Armed & listening"
+            BannerMode.DISARMED -> "Kill switch on"
         }
-        val subtitle = when {
-            snapshot.connectionState == ConnectionState.UNLINKED ->
+
+        val subtitle = when (bannerMode) {
+            BannerMode.UNLINKED ->
                 "Pair over USB from your Mac or enter the local link token."
-            snapshot.connectionState == ConnectionState.OFFLINE ->
-                snapshot.lastError ?: "Start the persistent TLS daemon via USB."
-            status == null -> "Checking local loopback control plane on 127.0.0.1:${snapshot.adminPort}."
-            activeSession != null ->
-                "${activeSession.label} (${activeSession.remoteIp}) • Key ${activeSession.fingerprintPrefix}"
-            status.armed ->
+            BannerMode.OFFLINE ->
+                snapshot.lastError ?: "Start the persistent TLS daemon via USB or shell recovery."
+            BannerMode.CONNECTING ->
+                "Checking local control plane on 127.0.0.1:${snapshot.adminPort}."
+            BannerMode.ACTIVE ->
+                CompanionUiHelpers.formatActiveSessionSubtitle(
+                    activeSession?.label,
+                    activeSession?.remoteIp,
+                )
+            BannerMode.ARMED ->
                 "Accepting USB-paired TLS 1.3 clients only. Unpaired peers are blocked and logged."
-            else ->
+            BannerMode.DISARMED ->
                 "All incoming connections are rejected and mDNS discovery is paused."
         }
 
@@ -450,7 +650,12 @@ private fun StatusDestination(
             color = containerColor,
             contentColor = contentColor,
             shape = MaterialTheme.shapes.extraLarge,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (reducedMotion) Modifier
+                    else Modifier.animateContentSize(animationSpec = RelayMotionSpecs.contentSizeSpring),
+                ),
         ) {
             Column(
                 modifier = Modifier.padding(20.dp),
@@ -459,27 +664,107 @@ private fun StatusDestination(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Icon(
-                        painter = painterResource(statusIcon),
-                        contentDescription = null,
-                        modifier = Modifier.size(32.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = headline,
-                            style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.semantics {
-                                liveRegion = LiveRegionMode.Polite
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when (bannerMode) {
+                                    BannerMode.OFFLINE -> MaterialTheme.colorScheme.errorContainer
+                                    BannerMode.DISARMED -> semanticColors.warningContainer
+                                    else -> contentColor.copy(alpha = 0.14f)
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AnimatedContent(
+                            targetState = statusIcon,
+                            transitionSpec = {
+                                if (reducedMotion) {
+                                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                } else {
+                                    (fadeIn(tween(200)) + scaleIn(initialScale = 0.85f)) togetherWith
+                                        (fadeOut(tween(120)) + scaleOut(targetScale = 0.9f))
+                                }
                             },
-                        )
+                            label = "hero_icon",
+                        ) { icon ->
+                            Icon(
+                                painter = painterResource(icon),
+                                contentDescription = null,
+                                tint = when (bannerMode) {
+                                    BannerMode.OFFLINE -> MaterialTheme.colorScheme.onErrorContainer
+                                    BannerMode.DISARMED -> semanticColors.onWarningContainer
+                                    else -> contentColor
+                                },
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = headline,
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                            AnimatedVisibility(
+                                visible = bannerMode == BannerMode.ACTIVE,
+                                enter = if (reducedMotion) fadeIn(tween(0)) else fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
+                                exit = if (reducedMotion) fadeOut(tween(0)) else fadeOut(tween(120)) + scaleOut(targetScale = 0.9f),
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(MaterialTheme.shapes.extraSmall)
+                                        .background(semanticColors.success)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                ) {
+                                    LivePulseDot(
+                                        color = semanticColors.onSuccess,
+                                        animate = !reducedMotion,
+                                        dotSize = 6.dp,
+                                    )
+                                    Text(
+                                        text = "LIVE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = semanticColors.onSuccess,
+                                    )
+                                }
+                            }
+                        }
+
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = subtitle,
                             style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor.copy(alpha = 0.88f),
                         )
+
+                        if (activeSession != null && activeSession.fingerprintPrefix.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Key ${activeSession.fingerprintPrefix}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                ),
+                                color = contentColor.copy(alpha = 0.80f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
+
                     if (status != null) {
                         Switch(
                             checked = status.armed,
@@ -492,41 +777,74 @@ private fun StatusDestination(
                     }
                 }
 
-                when {
-                    activeSession != null -> {
-                        Button(
-                            onClick = onKillSession,
-                            enabled = !actionBusy,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError,
+                AnimatedVisibility(
+                    visible = activeSession != null ||
+                        snapshot.connectionState == ConnectionState.UNLINKED ||
+                        snapshot.connectionState == ConnectionState.OFFLINE,
+                    enter = if (reducedMotion) {
+                        fadeIn(tween(0))
+                    } else {
+                        fadeIn(tween(200)) + expandVertically(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioLowBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
                             ),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_stop_circle),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("Stop active session")
+                        )
+                    },
+                    exit = if (reducedMotion) {
+                        fadeOut(tween(0))
+                    } else {
+                        fadeOut(tween(150)) + shrinkVertically()
+                    },
+                ) {
+                    when {
+                        activeSession != null -> {
+                            FilledTonalButton(
+                                onClick = onKillSession,
+                                enabled = !actionBusy,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_stop_circle),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Stop active session")
+                            }
                         }
-                    }
-                    snapshot.connectionState == ConnectionState.UNLINKED -> {
-                        FilledTonalButton(
-                            onClick = onOpenLinkDialog,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Link local daemon")
+                        snapshot.connectionState == ConnectionState.UNLINKED -> {
+                            FilledTonalButton(
+                                onClick = onOpenLinkDialog,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_key),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Link local daemon")
+                            }
                         }
-                    }
-                    snapshot.connectionState == ConnectionState.OFFLINE -> {
-                        FilledTonalButton(
-                            onClick = onRefresh,
-                            enabled = !snapshot.refreshing,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Retry connection")
+                        snapshot.connectionState == ConnectionState.OFFLINE -> {
+                            FilledTonalButton(
+                                onClick = onRefresh,
+                                enabled = !snapshot.refreshing && !actionBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_refresh),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Retry connection")
+                            }
                         }
                     }
                 }
@@ -535,135 +853,197 @@ private fun StatusDestination(
     }
 
     val googleCloudSection: @Composable () -> Unit = {
+        val isSignedIn = googleUser != null && !googleUser.email.contains("mirrorguard.local")
+
         Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Google Account & Cloud Sync",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .semantics { heading() },
-            )
+            SectionHeading("Cloud sync")
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = MaterialTheme.shapes.large,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (reducedMotion) Modifier
+                        else Modifier.animateContentSize(animationSpec = RelayMotionSpecs.contentSizeSpring),
+                    ),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    if (googleUser != null && !googleUser.email.contains("mirrorguard.local")) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Surface(
-                                shape = MaterialTheme.shapes.extraLarge,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(40.dp),
+                AnimatedContent(
+                    targetState = isSignedIn,
+                    transitionSpec = {
+                        if (reducedMotion) {
+                            fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                        } else {
+                            fadeIn(tween(200)) togetherWith fadeOut(tween(140))
+                        }
+                    },
+                    label = "cloud_auth_state",
+                ) { signedIn ->
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                    ) {
+                        if (signedIn && googleUser != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                                    contentAlignment = Alignment.Center,
+                                ) {
                                     Text(
                                         text = googleUser.displayName.take(1).uppercase(),
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = googleUser.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = googleUser.email,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = googleUser.displayName,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
+
+                            Spacer(Modifier.height(10.dp))
+
+                            val (statusColor, syncText) = when (cloudSnapshot.status) {
+                                CloudSyncStatus.SYNCED -> semanticColors.success to
+                                    "Cloud synced • ${cloudSnapshot.syncedDevicesCount} peer ${if (cloudSnapshot.syncedDevicesCount == 1) "device" else "devices"}"
+                                CloudSyncStatus.CONNECTING -> semanticColors.warning to
+                                    "Connecting to cloud sync…"
+                                CloudSyncStatus.OFFLINE -> MaterialTheme.colorScheme.outline to
+                                    "Cloud offline • Local mTLS active"
+                                CloudSyncStatus.ERROR -> MaterialTheme.colorScheme.error to
+                                    (cloudSnapshot.errorMessage ?: "Sync error")
+                                CloudSyncStatus.DISABLED -> MaterialTheme.colorScheme.outline to
+                                    "Cloud sync inactive"
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                LivePulseDot(
+                                    color = statusColor,
+                                    animate = cloudSnapshot.status == CloudSyncStatus.CONNECTING && !reducedMotion,
+                                    dotSize = 8.dp,
                                 )
                                 Text(
-                                    text = googleUser.email,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = syncText,
+                                    style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+
+                            AnimatedVisibility(
+                                visible = cloudSnapshot.peerDevices.isNotEmpty(),
+                                enter = RelayMotionSpecs.expandEnter(reducedMotion),
+                                exit = RelayMotionSpecs.shrinkExit(reducedMotion),
+                            ) {
+                                Text(
+                                    text = "Paired peers: " + cloudSnapshot.peerDevices.joinToString { it.deviceName },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Spacer(Modifier.height(4.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 TextButton(
                                     onClick = {
-                                        googleEmailInput = googleUser.email
+                                        googleEmailInitial = googleUser.email
                                         showGoogleEmailDialog = true
                                     },
                                     enabled = !actionBusy,
                                 ) {
-                                    Text("Switch")
+                                    Text("Switch account")
                                 }
-                                OutlinedButton(
+                                TextButton(
                                     onClick = onSignOutGoogle,
                                     enabled = !actionBusy,
                                 ) {
-                                    Text("Sign Out")
+                                    Text("Sign out")
                                 }
                             }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            val dotColor = when (cloudSnapshot.status) {
-                                CloudSyncStatus.SYNCED -> Color(0xFF4CAF50)
-                                CloudSyncStatus.CONNECTING -> Color(0xFFFF9800)
-                                CloudSyncStatus.OFFLINE -> Color(0xFF9E9E9E)
-                                CloudSyncStatus.ERROR -> Color(0xFFF44336)
-                                CloudSyncStatus.DISABLED -> Color(0xFF9E9E9E)
-                            }
-                            val syncText = when (cloudSnapshot.status) {
-                                CloudSyncStatus.SYNCED -> "Cloud Synced • ${cloudSnapshot.syncedDevicesCount} Peer Devices"
-                                CloudSyncStatus.CONNECTING -> "Connecting to Cloud Sync..."
-                                CloudSyncStatus.OFFLINE -> "Cloud Offline (Local mTLS active)"
-                                CloudSyncStatus.ERROR -> cloudSnapshot.errorMessage ?: "Sync error"
-                                CloudSyncStatus.DISABLED -> "Cloud Sync Inactive"
-                            }
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = dotColor,
-                                modifier = Modifier.size(8.dp),
-                            ) {}
-                            Text(
-                                text = syncText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-
-                        if (cloudSnapshot.peerDevices.isNotEmpty()) {
-                            Text(
-                                text = "Paired Peers: " + cloudSnapshot.peerDevices.joinToString { it.deviceName },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = "Connect your Google Account to automatically sync public keys and discover Relay on your Mac without USB cables.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilledTonalButton(
-                                onClick = onSignInGoogle,
-                                enabled = !actionBusy,
-                                modifier = Modifier.weight(1f),
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Text("Choose Account")
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_cloud),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                                Text(
+                                    text = "Connect a Google account to sync public keys and discover Relay on your Mac over the network.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
-                            Button(
-                                onClick = { showGoogleEmailDialog = true },
-                                enabled = !actionBusy,
-                                modifier = Modifier.weight(1f),
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("Enter Google Email")
+                                FilledTonalButton(
+                                    onClick = onSignInGoogle,
+                                    enabled = !actionBusy,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Choose account",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        googleEmailInitial = ""
+                                        showGoogleEmailDialog = true
+                                    },
+                                    enabled = !actionBusy,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Enter email",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -672,19 +1052,12 @@ private fun StatusDestination(
         }
     }
 
-    val dualEngineSection: @Composable () -> Unit = {
-        var showPairDialog by rememberSaveable { mutableStateOf(false) }
-        var portInput by rememberSaveable { mutableStateOf(localAdbPort.toString()) }
+    val daemonRecoverySection: @Composable () -> Unit = {
+        val shizukuText = if (isShizukuAvailable) "Shizuku active" else "Shizuku idle"
+        val adbText = if (isLocalAdbPaired) "ADB paired ($committedAdbPort)" else "ADB ready ($committedAdbPort)"
 
         Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Autonomous Daemon & Dual Engine",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .semantics { heading() },
-            )
+            SectionHeading("Daemon recovery")
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = MaterialTheme.shapes.large,
@@ -692,195 +1065,215 @@ private fun StatusDestination(
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    // Mode 1: Shell Engine
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_key),
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_terminal),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Mode 1: Shell Engine (Local ADB & Shizuku)",
-                                style = MaterialTheme.typography.titleMedium
+                                text = "Local shell engine",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
-                            val shizukuText = if (isShizukuAvailable) "Shizuku Active" else "Shizuku Idle"
-                            val adbText = if (isLocalAdbPaired) "Local ADB Paired ($localAdbPort)" else "Local ADB Ready ($localAdbPort)"
                             Text(
-                                text = "$adbText • $shizukuText • 60 FPS Native",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = "$adbText • $shizukuText",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
 
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         FilledTonalButton(
-                            onClick = { onReviveDaemonShell(portInput.toIntOrNull() ?: localAdbPort) },
+                            onClick = { onReviveDaemonShell(committedAdbPort) },
                             enabled = !actionBusy,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Text("Revive Daemon")
+                            Text(
+                                text = "Revive daemon",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         OutlinedButton(
                             onClick = { showPairDialog = true },
-                            enabled = !actionBusy
+                            enabled = !actionBusy,
                         ) {
-                            Text("Port ($portInput)")
+                            Text("Port $committedAdbPort")
                         }
                     }
                 }
             }
-        }
-
-        if (showPairDialog) {
-            AlertDialog(
-                onDismissRequest = { showPairDialog = false },
-                title = { Text("Local ADB Port") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Enter local adbd port (default 5555, or from Developer Options -> Wireless Debugging):",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        OutlinedTextField(
-                            value = portInput,
-                            onValueChange = { portInput = it },
-                            label = { Text("Port") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                },
-                confirmButton = {
-                    Button(onClick = {
-                        showPairDialog = false
-                        onReviveDaemonShell(portInput.toIntOrNull() ?: localAdbPort)
-                    }) {
-                        Text("Connect & Revive")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showPairDialog = false }) {
-                        Text("Cancel")
-                    }
-                }
-            )
         }
     }
 
     val p2pSection: @Composable () -> Unit = {
         val p2p = snapshot.p2p
+        val p2pWarning = p2p.statusDetail?.takeIf {
+            it.isNotBlank() && !p2p.groupActive && p2p.paired && p2p.enabled && p2p.permissionsGranted
+        }
+        val p2pStateText = when {
+            !p2p.paired -> "Not paired — run USB pairing from your Mac"
+            !p2p.enabled -> "Disabled — LAN Wi-Fi only"
+            !p2p.permissionsGranted -> "Permissions needed for BLE standby and Wi-Fi Direct"
+            p2p.groupActive -> {
+                val bandPrefix = when (p2p.band.toInt()) {
+                    5 -> "5 GHz "
+                    2 -> "2.4 GHz "
+                    else -> ""
+                }
+                "Direct ${bandPrefix}group active (${p2p.ownerIp}) • Ephemeral HKDF credentials"
+            }
+            status?.armed != true -> "Paused while daemon is disarmed"
+            p2p.advertising -> "Rotating BLE standby active (rotates every 10 min)"
+            p2pWarning != null -> "BLE standby unavailable"
+            else -> "BLE standby idle"
+        }
+
         Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Routerless P2P (Signed BLE)",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
+            SectionHeading("Wireless P2P")
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = MaterialTheme.shapes.large,
                 modifier = Modifier
-                    .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .semantics { heading() },
-            )
-            val p2pWarning = p2p.statusDetail?.takeIf {
-                it.isNotBlank() && !p2p.groupActive && p2p.paired && p2p.enabled && p2p.permissionsGranted
-            }
-            val p2pStateText = when {
-                !p2p.paired -> "Not paired — run USB pairing from your Mac"
-                !p2p.enabled -> "Disabled — LAN Wi-Fi only"
-                !p2p.permissionsGranted -> "Permissions needed for BLE standby and Wi-Fi Direct"
-                p2p.groupActive -> {
-                    val bandPrefix = when (p2p.band.toInt()) {
-                        5 -> "5 GHz "
-                        2 -> "2.4 GHz "
-                        else -> ""
-                    }
-                    "Direct ${bandPrefix}group active (${p2p.ownerIp}) • Ephemeral HKDF credentials"
-                }
-                status?.armed != true -> "Paused while daemon is disarmed"
-                p2p.advertising -> "Rotating BLE standby active (rotates every 10 min)"
-                p2pWarning != null -> "BLE standby unavailable"
-                else -> "BLE standby idle"
-            }
-            ListItem(
-                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                headlineContent = {
-                    Text(
-                        text = "BLE P2P standby",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                },
-                supportingContent = {
-                    Text(
-                        text = p2pStateText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                },
-                trailingContent = if (p2p.paired) {
-                    {
-                        Switch(
-                            checked = p2p.enabled,
-                            onCheckedChange = onSetP2pEnabled,
-                            enabled = !actionBusy,
-                            modifier = Modifier.semantics {
-                                contentDescription = "Enable routerless BLE Wi-Fi P2P standby"
-                            },
-                        )
-                    }
-                } else {
-                    null
-                },
-            )
-            if (p2pWarning != null) {
-                val warningText = if (p2p.advertising) "Last P2P wake error: $p2pWarning" else p2pWarning
-                ListItem(
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_warning),
-                            contentDescription = "P2P warning",
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                    headlineContent = {
-                        Text(
-                            text = warningText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                )
-            }
-            if (p2p.paired && p2p.enabled && !p2p.permissionsGranted) {
-                FilledTonalButton(
-                    onClick = onRequestP2pPermissions,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                ) {
-                    Text("Grant Bluetooth & Nearby Wi-Fi permissions")
-                }
-            } else if (p2p.groupActive) {
-                FilledTonalButton(
-                    onClick = onStopP2pGroup,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    .fillMaxWidth()
+                    .then(
+                        if (reducedMotion) Modifier
+                        else Modifier.animateContentSize(animationSpec = RelayMotionSpecs.contentSizeSpring),
                     ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("Stop temporary P2P group")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        p2p.groupActive -> semanticColors.successContainer
+                                        p2p.advertising -> MaterialTheme.colorScheme.secondaryContainer
+                                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_wifi_tethering),
+                                contentDescription = null,
+                                tint = when {
+                                    p2p.groupActive -> semanticColors.onSuccessContainer
+                                    p2p.advertising -> MaterialTheme.colorScheme.onSecondaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Signed BLE standby",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = p2pStateText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (p2p.paired) {
+                            Switch(
+                                checked = p2p.enabled,
+                                onCheckedChange = onSetP2pEnabled,
+                                enabled = !actionBusy,
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Enable routerless BLE Wi-Fi P2P standby"
+                                },
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = p2pWarning != null,
+                        enter = RelayMotionSpecs.expandEnter(reducedMotion),
+                        exit = RelayMotionSpecs.shrinkExit(reducedMotion),
+                    ) {
+                        val warningText = if (p2p.advertising) "Last P2P wake error: $p2pWarning" else p2pWarning.orEmpty()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_warning),
+                                contentDescription = "P2P warning",
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = warningText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = (p2p.paired && p2p.enabled && !p2p.permissionsGranted) || p2p.groupActive,
+                        enter = RelayMotionSpecs.expandEnter(reducedMotion),
+                        exit = RelayMotionSpecs.shrinkExit(reducedMotion),
+                    ) {
+                        if (p2p.paired && p2p.enabled && !p2p.permissionsGranted) {
+                            FilledTonalButton(
+                                onClick = onRequestP2pPermissions,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Grant Bluetooth & Nearby Wi-Fi permissions")
+                            }
+                        } else if (p2p.groupActive) {
+                            FilledTonalButton(
+                                onClick = onStopP2pGroup,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Stop temporary P2P group")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -888,14 +1281,7 @@ private fun StatusDestination(
 
     val telemetrySection: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Daemon posture",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .semantics { heading() },
-            )
+            SectionHeading("Daemon posture")
             TelemetryRow(
                 label = "TLS listener",
                 value = if (status != null) "Port ${status.tlsPort} • TLS 1.3 mTLS (SPKI pinned)" else "Unavailable",
@@ -943,11 +1329,14 @@ private fun StatusDestination(
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 primaryBanner()
-                googleCloudSection()
-                dualEngineSection()
+                daemonRecoverySection()
                 p2pSection()
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                googleCloudSection()
                 telemetrySection()
             }
         }
@@ -961,53 +1350,187 @@ private fun StatusDestination(
         ) {
             primaryBanner()
             googleCloudSection()
-            dualEngineSection()
+            daemonRecoverySection()
             p2pSection()
             telemetrySection()
+            Spacer(Modifier.height(8.dp))
         }
     }
 
-    if (showGoogleEmailDialog) {
-        AlertDialog(
-            onDismissRequest = { showGoogleEmailDialog = false },
-            title = { Text("Connect Google Account") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Enter your Google Account email address to synchronize Relay with your Mac:",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    OutlinedTextField(
-                        value = googleEmailInput,
-                        onValueChange = { googleEmailInput = it },
-                        label = { Text("Google Email") },
-                        placeholder = { Text("name@gmail.com") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val email = googleEmailInput.trim()
-                        if (email.isNotEmpty()) {
-                            showGoogleEmailDialog = false
-                            onSignInWithEmail(email)
-                        }
-                    },
-                    enabled = googleEmailInput.trim().isNotEmpty(),
-                ) {
-                    Text("Connect")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showGoogleEmailDialog = false }) {
-                    Text("Cancel")
-                }
+    if (showPairDialog) {
+        LocalAdbPortDialog(
+            initialPort = committedAdbPort,
+            onDismiss = { showPairDialog = false },
+            onConfirm = { validPort ->
+                committedAdbPort = validPort
+                showPairDialog = false
+                onReviveDaemonShell(validPort)
             },
         )
     }
+
+    if (showGoogleEmailDialog) {
+        GoogleEmailDialog(
+            initialEmail = googleEmailInitial,
+            onDismiss = { showGoogleEmailDialog = false },
+            onConfirm = { validEmail ->
+                showGoogleEmailDialog = false
+                onSignInWithEmail(validEmail)
+            },
+        )
+    }
+}
+
+@Composable
+private fun LocalAdbPortDialog(
+    initialPort: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit,
+) {
+    var portText by rememberSaveable { mutableStateOf(initialPort.toString()) }
+    var submitted by rememberSaveable { mutableStateOf(false) }
+    val portFocusRequester = remember { FocusRequester() }
+
+    val parsedPort = CompanionUiHelpers.parseValidPort(portText)
+    val portError = submitted && parsedPort == null
+
+    fun submit() {
+        submitted = true
+        val valid = CompanionUiHelpers.parseValidPort(portText)
+        if (valid == null) {
+            portFocusRequester.requestFocus()
+        } else {
+            onConfirm(valid)
+        }
+    }
+
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = onDismiss,
+        title = { Text("Local ADB port") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Enter the local adbd port (default 5555, or from Developer Options -> Wireless Debugging):",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it },
+                    label = { Text("Port") },
+                    supportingText = {
+                        Text(if (portError) "Enter a port from 1 to 65535" else "Loopback TCP port (1–65535)")
+                    },
+                    isError = portError,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(portFocusRequester),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { submit() }) {
+                Text("Connect & revive")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun GoogleEmailDialog(
+    initialEmail: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var emailText by rememberSaveable { mutableStateOf(initialEmail) }
+    var submitted by rememberSaveable { mutableStateOf(false) }
+    val emailFocusRequester = remember { FocusRequester() }
+
+    val trimmed = emailText.trim()
+    val emailError = submitted && !CompanionUiHelpers.isValidEmail(trimmed)
+
+    fun submit() {
+        submitted = true
+        if (!CompanionUiHelpers.isValidEmail(emailText)) {
+            emailFocusRequester.requestFocus()
+        } else {
+            onConfirm(emailText.trim())
+        }
+    }
+
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = onDismiss,
+        title = { Text("Connect Google account") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Enter your Google Account email address to synchronize Relay with your Mac:",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = emailText,
+                    onValueChange = { emailText = it },
+                    label = { Text("Google email") },
+                    placeholder = { Text("name@gmail.com") },
+                    supportingText = {
+                        if (emailError) {
+                            Text("Enter a valid email address (for example, name@gmail.com)")
+                        }
+                    },
+                    isError = emailError,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Email,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(emailFocusRequester),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { submit() }) {
+                Text("Connect")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun SectionHeading(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .padding(horizontal = 4.dp, vertical = 8.dp)
+            .semantics { heading() },
+    )
 }
 
 @Composable
@@ -1030,6 +1553,7 @@ private fun TelemetryRow(
                 text = value,
                 style = MaterialTheme.typography.bodyLarge.copy(
                     fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                    fontFeatureSettings = "tnum",
                 ),
                 color = MaterialTheme.colorScheme.onSurface,
             )
@@ -1041,18 +1565,36 @@ private fun TelemetryRow(
 private fun ClientsDestination(
     snapshot: CompanionSnapshot,
     actionBusy: Boolean,
+    reducedMotion: Boolean,
+    onRefresh: () -> Unit,
+    onOpenLinkDialog: () -> Unit,
     onRequestRevoke: (PairedClient) -> Unit,
 ) {
+    val semanticColors = RelayThemeTokens.semanticColors
+
     if (snapshot.connectionState != ConnectionState.ONLINE) {
-        EmptyStateBlock(
-            iconRes = R.drawable.ic_devices,
-            title = if (snapshot.connectionState == ConnectionState.UNLINKED) {
-                "Companion not linked"
-            } else {
-                "Daemon offline"
-            },
-            body = "Connect to the local TLS daemon to inspect or revoke USB-paired clients.",
-        )
+        when (snapshot.connectionState) {
+            ConnectionState.UNLINKED -> EmptyStateBlock(
+                iconRes = R.drawable.ic_devices,
+                title = "Companion not linked",
+                body = "Connect to the local TLS daemon to inspect or revoke USB-paired clients.",
+                actionLabel = "Link local daemon",
+                onAction = onOpenLinkDialog,
+            )
+            ConnectionState.CONNECTING -> EmptyStateBlock(
+                iconRes = R.drawable.ic_devices,
+                title = "Connecting to daemon…",
+                body = "Checking local control plane on 127.0.0.1:${snapshot.adminPort}.",
+            )
+            ConnectionState.OFFLINE -> EmptyStateBlock(
+                iconRes = R.drawable.ic_devices,
+                title = "Daemon offline",
+                body = "Connect to the local TLS daemon to inspect or revoke USB-paired clients.",
+                actionLabel = "Retry connection",
+                onAction = onRefresh,
+            )
+            ConnectionState.ONLINE -> Unit
+        }
         return
     }
 
@@ -1060,7 +1602,7 @@ private fun ClientsDestination(
         EmptyStateBlock(
             iconRes = R.drawable.ic_devices,
             title = "No paired clients",
-            body = "All clients have been revoked. Plug in via USB and re-run pairing from your Mac to authorize a device.",
+            body = "No devices are paired yet. Plug in via USB and pair from your Mac to authorize a device.",
         )
         return
     }
@@ -1071,53 +1613,96 @@ private fun ClientsDestination(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(vertical = 8.dp),
     ) {
-        items(snapshot.clients, key = { it.fingerprint }) { client ->
+        itemsIndexed(snapshot.clients, key = { _, client -> client.fingerprint }) { index, client ->
             val isActive = activeFpPrefix.isNotEmpty() && client.fingerprint.startsWith(activeFpPrefix)
-            ListItem(
-                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                leadingContent = {
-                    Icon(
-                        painter = painterResource(
-                            if (isActive) R.drawable.ic_cast_connected else R.drawable.ic_devices,
-                        ),
-                        contentDescription = null,
-                        tint = if (isActive) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                },
-                headlineContent = {
-                    Text(
-                        text = if (isActive) "${client.label} (Active)" else client.label,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                },
-                supportingContent = {
-                    Text(
-                        text = "SPKI ${AdminProtocol.formatShortFingerprint(client.fingerprint)}…",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                },
-                trailingContent = {
-                    IconButton(
-                        onClick = { onRequestRevoke(client) },
-                        enabled = !actionBusy,
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_delete),
-                            contentDescription = "Revoke ${client.label}",
-                            tint = MaterialTheme.colorScheme.error,
+            Column(
+                modifier = if (reducedMotion) Modifier else Modifier.animateItem(),
+            ) {
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    leadingContent = {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isActive) {
+                                        semanticColors.successContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    if (isActive) R.drawable.ic_cast_connected else R.drawable.ic_devices,
+                                ),
+                                contentDescription = null,
+                                tint = if (isActive) {
+                                    semanticColors.onSuccessContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    },
+                    headlineContent = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = client.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (isActive) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(MaterialTheme.shapes.extraSmall)
+                                        .background(semanticColors.successContainer)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = "Active",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = semanticColors.onSuccessContainer,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    supportingContent = {
+                        Text(
+                            text = "SPKI ${AdminProtocol.formatShortFingerprint(client.fingerprint)}…",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    }
-                },
-            )
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = 16.dp),
-                color = MaterialTheme.colorScheme.outlineVariant,
-            )
+                    },
+                    trailingContent = {
+                        IconButton(
+                            onClick = { onRequestRevoke(client) },
+                            enabled = !actionBusy,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_delete),
+                                contentDescription = "Revoke ${client.label}",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    },
+                )
+                if (index < snapshot.clients.lastIndex) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
+            }
         }
     }
 }
@@ -1126,6 +1711,7 @@ private fun ClientsDestination(
 private fun AuditDestination(
     snapshot: CompanionSnapshot,
     filter: AuditFilter,
+    reducedMotion: Boolean,
     onFilterChange: (AuditFilter) -> Unit,
 ) {
     val filtered = remember(snapshot.auditEntries, filter) {
@@ -1139,7 +1725,7 @@ private fun AuditDestination(
     Column(modifier = Modifier.fillMaxSize()) {
         val chipCheckIcon: @Composable () -> Unit = {
             Icon(
-                painter = painterResource(R.drawable.ic_check_circle),
+                painter = painterResource(R.drawable.ic_check),
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
             )
@@ -1171,97 +1757,149 @@ private fun AuditDestination(
             )
         }
 
-        if (filtered.isEmpty()) {
-            EmptyStateBlock(
-                iconRes = R.drawable.ic_history,
-                title = "No matching events",
-                body = "Connection attempts, active sessions, kill switch changes, and revocations appear here with timestamps.",
-            )
-            return
-        }
-
-        val timeFormatter = remember { SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()) }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 16.dp),
-        ) {
-            items(filtered, key = { it.id }) { entry ->
-                AuditEntryRow(entry = entry, timeText = timeFormatter.format(Date(entry.timestampMs)))
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant,
+        AnimatedContent(
+            targetState = filtered.isEmpty(),
+            transitionSpec = {
+                if (reducedMotion) {
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                } else {
+                    fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                }
+            },
+            modifier = Modifier.weight(1f),
+            label = "audit_empty_or_list",
+        ) { isEmpty ->
+            if (isEmpty) {
+                val (emptyTitle, emptyBody) = when {
+                    snapshot.auditEntries.isEmpty() && snapshot.connectionState == ConnectionState.UNLINKED ->
+                        "Companion not linked" to "Link the local daemon to record and inspect connection events."
+                    snapshot.auditEntries.isEmpty() && snapshot.connectionState == ConnectionState.OFFLINE ->
+                        "Daemon offline" to "Audit events will appear once the companion reconnects to the daemon."
+                    snapshot.auditEntries.isEmpty() && snapshot.connectionState == ConnectionState.CONNECTING ->
+                        "Loading audit log…" to "Fetching recent connection and security events."
+                    else ->
+                        "No matching events" to "Connection attempts, active sessions, kill switch changes, and revocations appear here with timestamps."
+                }
+                EmptyStateBlock(
+                    iconRes = R.drawable.ic_history,
+                    title = emptyTitle,
+                    body = emptyBody,
                 )
+            } else {
+                val timeFormatter = remember { SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()) }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    itemsIndexed(filtered, key = { _, entry -> entry.id }) { index, entry ->
+                        Column(
+                            modifier = if (reducedMotion) Modifier else Modifier.animateItem(),
+                        ) {
+                            AuditEntryRow(
+                                entry = entry,
+                                timeText = timeFormatter.format(Date(entry.timestampMs)),
+                            )
+                            if (index < filtered.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+private data class AuditVisual(
+    @param:DrawableRes val iconRes: Int,
+    val badgeBg: Color,
+    val iconTint: Color,
+    val title: String,
+)
+
 @Composable
 private fun AuditEntryRow(entry: AuditEntry, timeText: String) {
-    val (iconRes, tint, title) = when (entry.type) {
-        "SESSION_START" -> Triple(
+    val semanticColors = RelayThemeTokens.semanticColors
+    val visual = when (entry.type) {
+        "SESSION_START" -> AuditVisual(
             R.drawable.ic_cast_connected,
-            MaterialTheme.colorScheme.primary,
+            semanticColors.successContainer,
+            semanticColors.onSuccessContainer,
             "Session started",
         )
-        "SESSION_END" -> Triple(
+        "SESSION_END" -> AuditVisual(
             R.drawable.ic_check_circle,
+            MaterialTheme.colorScheme.surfaceContainerHigh,
             MaterialTheme.colorScheme.onSurfaceVariant,
             "Session ended",
         )
-        "SESSION_KILLED" -> Triple(
+        "SESSION_KILLED" -> AuditVisual(
             R.drawable.ic_stop_circle,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Session terminated",
         )
-        "REJECTED_UNPAIRED" -> Triple(
+        "REJECTED_UNPAIRED" -> AuditVisual(
             R.drawable.ic_warning,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Blocked: unpaired key",
         )
-        "REJECTED_DISARMED" -> Triple(
+        "REJECTED_DISARMED" -> AuditVisual(
             R.drawable.ic_shield_off,
-            MaterialTheme.colorScheme.onSurfaceVariant,
+            semanticColors.warningContainer,
+            semanticColors.onWarningContainer,
             "Blocked: daemon disarmed",
         )
-        "REJECTED_RATE_LIMIT" -> Triple(
+        "REJECTED_RATE_LIMIT" -> AuditVisual(
             R.drawable.ic_warning,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Blocked: rate limited",
         )
-        "REJECTED_HANDSHAKE" -> Triple(
+        "REJECTED_HANDSHAKE" -> AuditVisual(
             R.drawable.ic_warning,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Blocked: TLS handshake failed",
         )
-        "REJECTED_ROLE" -> Triple(
+        "REJECTED_ROLE" -> AuditVisual(
             R.drawable.ic_warning,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Blocked: invalid stream role",
         )
-        "ARMED" -> Triple(
+        "ARMED" -> AuditVisual(
             R.drawable.ic_shield_lock,
-            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
             "Daemon armed",
         )
-        "DISARMED" -> Triple(
+        "DISARMED" -> AuditVisual(
             R.drawable.ic_shield_off,
-            MaterialTheme.colorScheme.onSurfaceVariant,
+            semanticColors.warningContainer,
+            semanticColors.onWarningContainer,
             "Kill switch engaged",
         )
-        "CLIENT_REVOKED" -> Triple(
+        "CLIENT_REVOKED" -> AuditVisual(
             R.drawable.ic_delete,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Client revoked",
         )
-        "ADMIN_AUTH_FAILED" -> Triple(
+        "ADMIN_AUTH_FAILED" -> AuditVisual(
             R.drawable.ic_warning,
-            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
             "Blocked: local admin auth failed",
         )
-        else -> Triple(
+        else -> AuditVisual(
             R.drawable.ic_history,
+            MaterialTheme.colorScheme.surfaceContainerHigh,
             MaterialTheme.colorScheme.onSurfaceVariant,
             entry.type,
         )
@@ -1277,23 +1915,34 @@ private fun AuditEntryRow(entry: AuditEntry, timeText: String) {
     ListItem(
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         leadingContent = {
-            Icon(
-                painter = painterResource(iconRes),
-                contentDescription = null,
-                tint = tint,
-            )
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(visual.badgeBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(visual.iconRes),
+                    contentDescription = null,
+                    tint = visual.iconTint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         },
         headlineContent = {
-            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            Text(text = visual.title, style = MaterialTheme.typography.titleSmall)
         },
         supportingContent = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = metaParts.joinToString(" • "),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (entry.detail.isNotBlank() && !entry.detail.equals(title, ignoreCase = true)) {
+                if (entry.detail.isNotBlank() && !entry.detail.equals(visual.title, ignoreCase = true)) {
                     Text(
                         text = entry.detail,
                         style = MaterialTheme.typography.bodySmall,
@@ -1310,6 +1959,8 @@ private fun EmptyStateBlock(
     @DrawableRes iconRes: Int,
     title: String,
     body: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier
@@ -1319,12 +1970,20 @@ private fun EmptyStateBlock(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(
-            painter = painterResource(iconRes),
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(40.dp),
-        )
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(30.dp),
+            )
+        }
         Spacer(Modifier.height(16.dp))
         Text(
             text = title,
@@ -1340,6 +1999,12 @@ private fun EmptyStateBlock(
             textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = 360.dp),
         )
+        if (actionLabel != null && onAction != null) {
+            Spacer(Modifier.height(20.dp))
+            FilledTonalButton(onClick = onAction) {
+                Text(actionLabel)
+            }
+        }
     }
 }
 
@@ -1356,19 +2021,18 @@ private fun LinkDaemonDialog(
     val portFocusRequester = remember { FocusRequester() }
     val tokenFocusRequester = remember { FocusRequester() }
 
-    val parsedPort = portText.trim().toIntOrNull()
-    val portError = submitted && (parsedPort == null || parsedPort !in 1..65535)
+    val parsedPort = CompanionUiHelpers.parseValidPort(portText)
+    val portError = submitted && parsedPort == null
     val tokenError = submitted && !AdminProtocol.isValidToken(tokenText)
 
     fun submit() {
         submitted = true
-        val p = portText.trim().toIntOrNull()
-        val portOk = p != null && p in 1..65535
+        val p = CompanionUiHelpers.parseValidPort(portText)
         val tokenOk = AdminProtocol.isValidToken(tokenText)
         when {
-            !portOk -> portFocusRequester.requestFocus()
+            p == null -> portFocusRequester.requestFocus()
             !tokenOk -> tokenFocusRequester.requestFocus()
-            else -> onConfirm(p!!, tokenText.trim())
+            else -> onConfirm(p, tokenText.trim())
         }
     }
 
@@ -1415,7 +2079,12 @@ private fun LinkDaemonDialog(
                     singleLine = true,
                     visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        TextButton(onClick = { tokenVisible = !tokenVisible }) {
+                        TextButton(
+                            onClick = { tokenVisible = !tokenVisible },
+                            modifier = Modifier.semantics {
+                                contentDescription = if (tokenVisible) "Hide companion token" else "Show companion token"
+                            },
+                        ) {
                             Text(if (tokenVisible) "Hide" else "Show")
                         }
                     },

@@ -50,6 +50,13 @@ static void register_pending_pull(uint32_t transferId, NSString *destPath, void 
     }
 }
 
+static void remove_pending_pull(uint32_t transferId) {
+    ensure_pending_pulls_init();
+    @synchronized (s_pendingPulls) {
+        [s_pendingPulls removeObjectForKey:@(transferId)];
+    }
+}
+
 bool
 ui_macos_take_pending_pull(uint32_t transfer_id,
                            char *out_dest_path,
@@ -84,6 +91,26 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     return true;
 }
 
+bool
+ui_macos_cancel_pending_pull(uint32_t transfer_id) {
+    ensure_pending_pulls_init();
+    MirrorPendingPull *entry = nil;
+    @synchronized (s_pendingPulls) {
+        NSNumber *key = @(transfer_id);
+        entry = s_pendingPulls[key];
+        if (entry) {
+            [s_pendingPulls removeObjectForKey:key];
+        }
+    }
+    if (!entry) {
+        return false;
+    }
+    if (entry.completion) {
+        entry.completion(NO);
+    }
+    return true;
+}
+
 @interface MirrorPhoneFileEntry : NSObject
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *path;
@@ -94,11 +121,20 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
 @implementation MirrorPhoneFileEntry
 @end
 
-@interface MirrorPhoneFilesPopoverController () <NSTableViewDataSource, NSTableViewDelegate, NSFilePromiseProviderDelegate>
+@interface MirrorPhoneFilesPopoverController () <NSTableViewDataSource, NSTableViewDelegate, NSFilePromiseProviderDelegate, NSSearchFieldDelegate>
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) NSSegmentedControl *folderSegment;
+@property (nonatomic, strong) NSButton *refreshButton;
+@property (nonatomic, strong) NSSearchField *searchField;
+@property (nonatomic, strong) NSScrollView *scrollView;
 @property (nonatomic, strong) NSTableView *tableView;
+@property (nonatomic, strong) NSView *emptyStateView;
+@property (nonatomic, strong) NSTextField *emptyLabel;
+@property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSButton *openDownloadsButton;
+@property (nonatomic, strong) NSDateFormatter *dateFormatter;
+@property (nonatomic, strong) NSArray<MirrorPhoneFileEntry *> *allFiles;
 @property (nonatomic, strong) NSArray<MirrorPhoneFileEntry *> *files;
 @property (nonatomic, strong) NSOperationQueue *promiseQueue;
 @property (nonatomic, assign) uint32_t latestRequestId;
@@ -110,7 +146,12 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     self = [super init];
     if (self) {
         _controller = controller;
+        _allFiles = @[];
         _files = @[];
+        _dateFormatter = [[NSDateFormatter alloc] init];
+        _dateFormatter.dateStyle = NSDateFormatterShortStyle;
+        _dateFormatter.timeStyle = NSDateFormatterShortStyle;
+        _dateFormatter.doesRelativeDateFormatting = YES;
         _promiseQueue = [[NSOperationQueue alloc] init];
         _promiseQueue.maxConcurrentOperationCount = 2;
         _promiseQueue.qualityOfService = NSQualityOfServiceUserInitiated;
@@ -124,31 +165,70 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     }
 
     NSViewController *vc = [[NSViewController alloc] init];
-    NSRect frame = NSMakeRect(0, 0, 340, 420);
-    NSView *root = [[NSView alloc] initWithFrame:frame];
+    const CGFloat width = 380.0;
+    const CGFloat height = 464.0;
+    NSRect frame = NSMakeRect(0, 0, width, height);
+    NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:frame];
+    root.material = NSVisualEffectMaterialPopover;
+    root.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    root.state = NSVisualEffectStateActive;
 
-    // Header: Segmented folder selector + Refresh button
+    // Header: Segmented folder selector + SF Symbol Refresh button
     _folderSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"Recent", @"Downloads", @"Camera", @"Shots"]
                                                        trackingMode:NSSegmentSwitchTrackingSelectOne
                                                              target:self
                                                              action:@selector(onFolderChanged:)];
     _folderSegment.selectedSegment = 0;
-    _folderSegment.frame = NSMakeRect(12, frame.size.height - 38, 282, 24);
+    _folderSegment.controlSize = NSControlSizeRegular;
+    _folderSegment.frame = NSMakeRect(14, height - 38, width - 58, 24);
     [root addSubview:_folderSegment];
 
-    NSButton *refreshBtn = [NSButton buttonWithTitle:@"↻" target:self action:@selector(onRefreshClicked:)];
-    refreshBtn.bezelStyle = NSBezelStyleRounded;
-    refreshBtn.frame = NSMakeRect(300, frame.size.height - 38, 28, 24);
-    [root addSubview:refreshBtn];
+    NSImage *refreshImg = [NSImage imageWithSystemSymbolName:@"arrow.clockwise"
+                                    accessibilityDescription:@"Refresh"];
+    if (refreshImg) {
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13.0
+                                                                                          weight:NSFontWeightMedium];
+        refreshImg = [refreshImg imageWithSymbolConfiguration:cfg];
+        _refreshButton = [NSButton buttonWithImage:refreshImg target:self action:@selector(onRefreshClicked:)];
+        _refreshButton.imagePosition = NSImageOnly;
+        _refreshButton.bordered = NO;
+        _refreshButton.contentTintColor = [NSColor secondaryLabelColor];
+    } else {
+        _refreshButton = [NSButton buttonWithTitle:@"Refresh" target:self action:@selector(onRefreshClicked:)];
+        _refreshButton.bezelStyle = NSBezelStyleInline;
+    }
+    _refreshButton.toolTip = @"Refresh folder";
+    _refreshButton.frame = NSMakeRect(width - 40, height - 38, 26, 24);
+    [root addSubview:_refreshButton];
 
-    // Table view
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(12, 34, frame.size.width - 24, frame.size.height - 82)];
-    scroll.hasVerticalScroller = YES;
-    scroll.borderType = NSBezelBorder;
+    // Search filter bar
+    _searchField = [[NSSearchField alloc] initWithFrame:NSMakeRect(14, height - 70, width - 28, 24)];
+    _searchField.placeholderString = @"Filter files…";
+    _searchField.controlSize = NSControlSizeSmall;
+    _searchField.font = [NSFont systemFontOfSize:12.0];
+    _searchField.delegate = self;
+    _searchField.sendsSearchStringImmediately = YES;
+    [root addSubview:_searchField];
 
-    _tableView = [[NSTableView alloc] initWithFrame:scroll.bounds];
+    // Subtle top divider
+    NSBox *topDivider = [[NSBox alloc] initWithFrame:NSMakeRect(0, height - 78, width, 1)];
+    topDivider.boxType = NSBoxSeparator;
+    [root addSubview:topDivider];
+
+    // Borderless table view inside translucent popover
+    NSRect scrollFrame = NSMakeRect(0, 36, width, height - 115);
+    _scrollView = [[NSScrollView alloc] initWithFrame:scrollFrame];
+    _scrollView.hasVerticalScroller = YES;
+    _scrollView.borderType = NSNoBorder;
+    _scrollView.drawsBackground = NO;
+    _scrollView.autohidesScrollers = YES;
+
+    _tableView = [[NSTableView alloc] initWithFrame:_scrollView.bounds];
     _tableView.headerView = nil;
-    _tableView.rowHeight = 28.0;
+    _tableView.rowHeight = 40.0;
+    _tableView.intercellSpacing = NSMakeSize(0, 2.0);
+    _tableView.backgroundColor = [NSColor clearColor];
+    _tableView.style = NSTableViewStyleInset;
     _tableView.dataSource = self;
     _tableView.delegate = self;
     _tableView.target = self;
@@ -156,19 +236,90 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     [_tableView setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
     [_tableView setDraggingSourceOperationMask:NSDragOperationCopy forLocal:YES];
 
+    NSMenu *ctxMenu = [[NSMenu alloc] initWithTitle:@"File Actions"];
+    [ctxMenu addItemWithTitle:@"Save to ~/Downloads/Sidekick"
+                       action:@selector(onContextSaveClicked:)
+                keyEquivalent:@""].target = self;
+    [ctxMenu addItemWithTitle:@"Copy Filename"
+                       action:@selector(onContextCopyNameClicked:)
+                keyEquivalent:@""].target = self;
+    [ctxMenu addItem:[NSMenuItem separatorItem]];
+    [ctxMenu addItemWithTitle:@"Refresh"
+                       action:@selector(onRefreshClicked:)
+                keyEquivalent:@""].target = self;
+    _tableView.menu = ctxMenu;
+
     NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"file"];
-    col.width = frame.size.width - 42;
+    col.width = width - 28;
     [_tableView addTableColumn:col];
 
-    scroll.documentView = _tableView;
-    [root addSubview:scroll];
+    _scrollView.documentView = _tableView;
+    [root addSubview:_scrollView];
 
-    // Footer status / hint
-    _statusLabel = [NSTextField labelWithString:@"Drag files out to Finder, or double-click to save"];
+    // Empty state view (shown when folder has no files or search has no matches)
+    _emptyStateView = [[NSView alloc] initWithFrame:scrollFrame];
+    _emptyStateView.hidden = YES;
+
+    NSImageView *emptyIcon = [[NSImageView alloc] initWithFrame:NSMakeRect((scrollFrame.size.width - 36) / 2.0,
+                                                                           scrollFrame.size.height / 2.0 + 6,
+                                                                           36, 36)];
+    NSImage *folderImg = [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+    if (folderImg) {
+        NSImageSymbolConfiguration *emptyCfg = [NSImageSymbolConfiguration configurationWithPointSize:28.0
+                                                                                               weight:NSFontWeightLight];
+        emptyIcon.image = [folderImg imageWithSymbolConfiguration:emptyCfg];
+        emptyIcon.contentTintColor = [NSColor tertiaryLabelColor];
+    }
+    [_emptyStateView addSubview:emptyIcon];
+
+    _emptyLabel = [NSTextField labelWithString:@"No files in this folder"];
+    _emptyLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    _emptyLabel.textColor = [NSColor secondaryLabelColor];
+    _emptyLabel.alignment = NSTextAlignmentCenter;
+    _emptyLabel.frame = NSMakeRect(20, scrollFrame.size.height / 2.0 - 18, scrollFrame.size.width - 40, 18);
+    [_emptyStateView addSubview:_emptyLabel];
+    [root addSubview:_emptyStateView];
+
+    // Subtle bottom divider
+    NSBox *bottomDivider = [[NSBox alloc] initWithFrame:NSMakeRect(0, 35, width, 1)];
+    bottomDivider.boxType = NSBoxSeparator;
+    [root addSubview:bottomDivider];
+
+    // Footer: loading spinner + status / hint + Open Downloads button
+    _spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(14, 10, 16, 16)];
+    _spinner.style = NSProgressIndicatorStyleSpinning;
+    _spinner.controlSize = NSControlSizeSmall;
+    _spinner.displayedWhenStopped = NO;
+    [root addSubview:_spinner];
+
+    _statusLabel = [NSTextField labelWithString:@"Drag out to Finder, or double-click to save"];
     _statusLabel.font = [NSFont systemFontOfSize:11.0];
     _statusLabel.textColor = [NSColor secondaryLabelColor];
-    _statusLabel.frame = NSMakeRect(12, 10, frame.size.width - 24, 16);
+    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _statusLabel.frame = NSMakeRect(14, 10, width - 52, 16);
     [root addSubview:_statusLabel];
+
+    NSImage *openDirImg = [NSImage imageWithSystemSymbolName:@"folder.badge.person.crop"
+                                    accessibilityDescription:@"Open Sidekick Downloads"];
+    if (!openDirImg) {
+        openDirImg = [NSImage imageWithSystemSymbolName:@"folder"
+                               accessibilityDescription:@"Open Sidekick Downloads"];
+    }
+    if (openDirImg) {
+        NSImageSymbolConfiguration *dirCfg = [NSImageSymbolConfiguration configurationWithPointSize:12.5
+                                                                                             weight:NSFontWeightRegular];
+        openDirImg = [openDirImg imageWithSymbolConfiguration:dirCfg];
+        _openDownloadsButton = [NSButton buttonWithImage:openDirImg target:self action:@selector(onOpenDownloadsClicked:)];
+        _openDownloadsButton.imagePosition = NSImageOnly;
+        _openDownloadsButton.bordered = NO;
+        _openDownloadsButton.contentTintColor = [NSColor secondaryLabelColor];
+    } else {
+        _openDownloadsButton = [NSButton buttonWithTitle:@"Open" target:self action:@selector(onOpenDownloadsClicked:)];
+        _openDownloadsButton.bezelStyle = NSBezelStyleInline;
+    }
+    _openDownloadsButton.toolTip = @"Open ~/Downloads/Sidekick in Finder";
+    _openDownloadsButton.frame = NSMakeRect(width - 36, 7, 24, 22);
+    [root addSubview:_openDownloadsButton];
 
     vc.view = root;
 
@@ -196,6 +347,13 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
         [_popover close];
         return;
     }
+    if (anchorView.window) {
+        if (anchorView.window.isMiniaturized) {
+            [anchorView.window deminiaturize:nil];
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+        [anchorView.window makeKeyAndOrderFront:nil];
+    }
     s_activePopover = self;
     NSRect edgeRect = NSMakeRect(anchorView.bounds.size.width - 12, anchorView.bounds.size.height - 44, 8, 8);
     [_popover showRelativeToRect:edgeRect ofView:anchorView preferredEdge:NSRectEdgeMaxX];
@@ -218,19 +376,74 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     [self refreshCurrentFolder];
 }
 
+- (void)setLoading:(BOOL)loading status:(NSString *)status {
+    const CGFloat width = 380.0;
+    if (loading) {
+        [_spinner startAnimation:nil];
+        _statusLabel.frame = NSMakeRect(36, 10, width - 74, 16);
+        _emptyStateView.hidden = YES;
+    } else {
+        [_spinner stopAnimation:nil];
+        _statusLabel.frame = NSMakeRect(14, 10, width - 52, 16);
+        _emptyStateView.hidden = (_files.count > 0);
+    }
+    if (status) {
+        _statusLabel.stringValue = status;
+    }
+}
+
+- (void)applyFilterAndReload {
+    NSString *query = [_searchField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (query.length > 0) {
+        NSMutableArray<MirrorPhoneFileEntry *> *filtered = [NSMutableArray array];
+        for (MirrorPhoneFileEntry *entry in _allFiles) {
+            if (entry.name && [entry.name rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                [filtered addObject:entry];
+            }
+        }
+        _files = filtered;
+        _emptyLabel.stringValue = [NSString stringWithFormat:@"No matches for “%@”", query];
+    } else {
+        _files = _allFiles;
+        _emptyLabel.stringValue = @"No files in this folder";
+    }
+    [_tableView reloadData];
+    if (_files.count == 0) {
+        NSString *msg = (query.length > 0)
+            ? @"No matching files"
+            : @"No files found in this folder";
+        [self setLoading:NO status:msg];
+    } else if (query.length > 0) {
+        NSString *msg = [NSString stringWithFormat:@"%lu of %lu files — drag or double-click",
+                         (unsigned long)_files.count, (unsigned long)_allFiles.count];
+        [self setLoading:NO status:msg];
+    } else {
+        NSString *msg = [NSString stringWithFormat:@"%lu files — drag out or double-click",
+                         (unsigned long)_files.count];
+        [self setLoading:NO status:msg];
+    }
+}
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+    if (obj.object == _searchField) {
+        [self applyFilterAndReload];
+    }
+}
+
 - (void)refreshCurrentFolder {
     if (!_controller) {
-        _statusLabel.stringValue = @"Not connected to device";
+        [self setLoading:NO status:@"Not connected to device"];
         return;
     }
     s_activePopover = self;
     uint32_t reqId = atomic_fetch_add(&s_nextRequestId, 1);
     _latestRequestId = reqId;
-    _statusLabel.stringValue = @"Loading phone files…";
+    [self setLoading:YES status:@"Loading phone files…"];
 
     NSString *pathStr = [self selectedFolderPath] ?: @"";
     char *pathDup = strdup([pathStr UTF8String] ?: "");
     if (!pathDup) {
+        [self setLoading:NO status:@"Out of memory"];
         return;
     }
     struct sc_control_msg msg = {
@@ -242,7 +455,7 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     };
     if (!sc_controller_push_msg(_controller, &msg)) {
         free(pathDup);
-        _statusLabel.stringValue = @"Failed to request file list";
+        [self setLoading:NO status:@"Failed to request file list"];
     }
 }
 
@@ -252,12 +465,13 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     }
     NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
     if (!data) {
+        [self setLoading:NO status:@"Invalid file list response"];
         return;
     }
     NSError *err = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
     if (![parsed isKindOfClass:[NSArray class]]) {
-        _statusLabel.stringValue = @"Could not parse file list";
+        [self setLoading:NO status:@"Could not parse file list"];
         return;
     }
     NSMutableArray<MirrorPhoneFileEntry *> *items = [NSMutableArray array];
@@ -278,22 +492,14 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
         entry.mtime = [dict[@"mtime"] longLongValue];
         [items addObject:entry];
     }
-    _files = items;
-    [_tableView reloadData];
-    if (items.count == 0) {
-        _statusLabel.stringValue = @"No files found in this folder";
-    } else {
-        _statusLabel.stringValue = [NSString stringWithFormat:@"%lu files — drag out or double-click", (unsigned long)items.count];
-    }
+    _allFiles = items;
+    [self applyFilterAndReload];
 }
 
-- (void)onRowDoubleClicked:(id)sender {
-    (void)sender;
-    NSInteger row = _tableView.clickedRow;
-    if (row < 0 || row >= (NSInteger)_files.count || !_controller) {
+- (void)pullEntryToDownloads:(MirrorPhoneFileEntry *)entry {
+    if (!entry || !_controller) {
         return;
     }
-    MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
     uint32_t transferId = atomic_fetch_add(&s_nextDownloadTransferId, 1);
     char *pathDup = strdup([entry.path UTF8String] ?: "");
     if (!pathDup) {
@@ -306,9 +512,64 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
             .path = pathDup,
         },
     };
-    if (!sc_controller_push_msg(_controller, &msg)) {
+    if (sc_controller_push_msg(_controller, &msg)) {
+        _statusLabel.stringValue = [NSString stringWithFormat:@"Saving %@…", entry.name ?: @"file"];
+    } else {
         free(pathDup);
     }
+}
+
+- (void)onRowDoubleClicked:(id)sender {
+    (void)sender;
+    NSInteger row = _tableView.clickedRow;
+    if (row < 0 || row >= (NSInteger)_files.count) {
+        return;
+    }
+    [self pullEntryToDownloads:_files[(NSUInteger)row]];
+}
+
+- (void)onContextSaveClicked:(id)sender {
+    (void)sender;
+    NSInteger row = _tableView.clickedRow;
+    if (row < 0) {
+        row = _tableView.selectedRow;
+    }
+    if (row < 0 || row >= (NSInteger)_files.count) {
+        return;
+    }
+    [self pullEntryToDownloads:_files[(NSUInteger)row]];
+}
+
+- (void)onContextCopyNameClicked:(id)sender {
+    (void)sender;
+    NSInteger row = _tableView.clickedRow;
+    if (row < 0) {
+        row = _tableView.selectedRow;
+    }
+    if (row < 0 || row >= (NSInteger)_files.count) {
+        return;
+    }
+    MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
+    if (entry.name) {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:entry.name forType:NSPasteboardTypeString];
+        _statusLabel.stringValue = @"Copied filename";
+    }
+}
+
+- (void)onOpenDownloadsClicked:(id)sender {
+    (void)sender;
+    NSString *downloads = [NSSearchPathForDirectoriesInDomains(NSDownloadsDirectory, NSUserDomainMask, YES) firstObject];
+    if (!downloads) {
+        return;
+    }
+    NSString *sidekickDir = [downloads stringByAppendingPathComponent:@"Sidekick"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:sidekickDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:sidekickDir]];
 }
 
 #pragma mark - NSTableViewDataSource & Delegate
@@ -323,26 +584,34 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
     NSTableCellView *cell = [tableView makeViewWithIdentifier:@"FileCell" owner:self];
     if (!cell) {
-        cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 300, 28)];
+        cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 352, 40)];
         cell.identifier = @"FileCell";
 
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(4, 5, 18, 18)];
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(6, 8, 24, 24)];
         [cell addSubview:iv];
         cell.imageView = iv;
 
         NSTextField *nameField = [NSTextField labelWithString:@""];
-        nameField.font = [NSFont systemFontOfSize:12.0];
+        nameField.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
         nameField.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        nameField.frame = NSMakeRect(28, 5, 195, 18);
+        nameField.frame = NSMakeRect(36, 20, 232, 16);
         [cell addSubview:nameField];
         cell.textField = nameField;
+
+        NSTextField *dateField = [NSTextField labelWithString:@""];
+        dateField.tag = 102;
+        dateField.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
+        dateField.textColor = [NSColor secondaryLabelColor];
+        dateField.lineBreakMode = NSLineBreakByTruncatingTail;
+        dateField.frame = NSMakeRect(36, 4, 232, 14);
+        [cell addSubview:dateField];
 
         NSTextField *sizeField = [NSTextField labelWithString:@""];
         sizeField.tag = 101;
         sizeField.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
         sizeField.textColor = [NSColor secondaryLabelColor];
         sizeField.alignment = NSTextAlignmentRight;
-        sizeField.frame = NSMakeRect(226, 5, 68, 18);
+        sizeField.frame = NSMakeRect(272, 12, 74, 16);
         [cell addSubview:sizeField];
     }
 
@@ -350,6 +619,15 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     NSTextField *sizeField = [cell viewWithTag:101];
     sizeField.stringValue = [NSByteCountFormatter stringFromByteCount:entry.size
                                                            countStyle:NSByteCountFormatterCountStyleFile];
+
+    NSTextField *dateField = [cell viewWithTag:102];
+    if (entry.mtime > 0) {
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)entry.mtime / 1000.0];
+        dateField.stringValue = [_dateFormatter stringFromDate:date] ?: @"";
+    } else {
+        NSString *extLabel = entry.name.pathExtension.uppercaseString;
+        dateField.stringValue = extLabel.length > 0 ? [NSString stringWithFormat:@"%@ file", extLabel] : @"File";
+    }
 
     NSString *ext = [entry.name pathExtension];
     UTType *ut = (ext.length > 0) ? [UTType typeWithFilenameExtension:ext] : nil;
@@ -364,8 +642,11 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     }
     MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
     NSString *ext = [entry.name pathExtension];
-    UTType *ut = (ext.length > 0) ? [UTType typeWithFilenameExtension:ext] : nil;
-    NSString *fileType = (ut ?: UTTypeData).identifier;
+    UTType *ut = (ext.length > 0) ? [UTType typeWithFilenameExtension:ext conformingToType:UTTypeData] : nil;
+    if (!ut || ![ut conformsToType:UTTypeData]) {
+        ut = UTTypeData;
+    }
+    NSString *fileType = ut.identifier;
 
     NSFilePromiseProvider *provider = [[NSFilePromiseProvider alloc] initWithFileType:fileType delegate:self];
     provider.userInfo = entry;
@@ -385,11 +666,28 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     return _promiseQueue;
 }
 
+- (void)detachController {
+    @synchronized (self) {
+        _controller = NULL;
+    }
+    ensure_pending_pulls_init();
+    NSArray<MirrorPendingPull *> *remaining = nil;
+    @synchronized (s_pendingPulls) {
+        remaining = [s_pendingPulls allValues];
+        [s_pendingPulls removeAllObjects];
+    }
+    for (MirrorPendingPull *entry in remaining) {
+        if (entry.completion) {
+            entry.completion(NO);
+        }
+    }
+}
+
 - (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
           writePromiseToURL:(NSURL *)url
           completionHandler:(void (^)(NSError * _Nullable errorOrNil))completionHandler {
     MirrorPhoneFileEntry *entry = (MirrorPhoneFileEntry *)filePromiseProvider.userInfo;
-    if (!entry || !_controller || !url.isFileURL) {
+    if (!entry || !url.isFileURL) {
         completionHandler([NSError errorWithDomain:@"SidekickFileTransfer" code:1 userInfo:nil]);
         return;
     }
@@ -415,18 +713,12 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
     // 60-second safety timeout so Finder never hangs indefinitely on disconnect
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        char dummy[2];
-        sc_pull_completion_cb cb = NULL;
-        void *ctx = NULL;
-        if (ui_macos_take_pending_pull(transferId, dummy, sizeof(dummy), &cb, &ctx)) {
-            if (cb) {
-                cb(false, ctx);
-            }
-        }
+        ui_macos_cancel_pending_pull(transferId);
     });
 
     char *pathDup = strdup([entry.path UTF8String] ?: "");
     if (!pathDup) {
+        remove_pending_pull(transferId);
         onceComplete(NO);
         return;
     }
@@ -437,8 +729,15 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
             .path = pathDup,
         },
     };
-    if (!sc_controller_push_msg(_controller, &msg)) {
+    BOOL pushed = NO;
+    @synchronized (self) {
+        if (_controller) {
+            pushed = sc_controller_push_msg(_controller, &msg) ? YES : NO;
+        }
+    }
+    if (!pushed) {
         free(pathDup);
+        remove_pending_pull(transferId);
         onceComplete(NO);
     }
 }
@@ -447,13 +746,15 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
 
 void
 ui_macos_on_file_list_received(uint32_t request_id, const char *json) {
-    NSString *jsonCopy = json ? [NSString stringWithUTF8String:json] : @"[]";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            MirrorPhoneFilesPopoverController *popover = s_activePopover;
-            if (popover) {
-                [popover handleFileListJson:jsonCopy requestId:request_id];
+    @autoreleasepool {
+        NSString *jsonCopy = json ? [NSString stringWithUTF8String:json] : @"[]";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                MirrorPhoneFilesPopoverController *popover = s_activePopover;
+                if (popover) {
+                    [popover handleFileListJson:jsonCopy requestId:request_id];
+                }
             }
-        }
-    });
+        });
+    }
 }

@@ -20,6 +20,9 @@ typedef NS_ENUM(uint8_t, MirrorTouchAction) {
                   hScroll:(float)hScroll
                   vScroll:(float)vScroll;
 - (void)sendKeycode:(int32_t)keycode;
+@optional
+- (CGPoint)devicePointForViewPoint:(NSPoint)viewPoint inView:(NSView *)view;
+- (CGPoint)deviceDeltaForScrollDelta:(CGPoint)scrollDelta inView:(NSView *)view;
 @end
 
 @interface MirrorTrackpadGestureController : NSObject

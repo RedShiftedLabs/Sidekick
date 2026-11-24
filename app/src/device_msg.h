@@ -22,6 +22,7 @@ enum sc_device_msg_type {
     DEVICE_MSG_TYPE_FILE_CHUNK,
     DEVICE_MSG_TYPE_FILE_END,
     DEVICE_MSG_TYPE_FILE_LIST,
+    DEVICE_MSG_TYPE_VIBRATE,
 };
 
 struct sc_device_msg {
@@ -56,6 +57,9 @@ struct sc_device_msg {
             uint32_t request_id;
             char *json; // owned, to be freed by free()
         } file_list;
+        struct {
+            bool active;
+        } vibrate;
     };
 };
 

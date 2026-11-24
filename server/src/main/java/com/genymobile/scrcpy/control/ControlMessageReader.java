@@ -240,7 +240,7 @@ public class ControlMessageReader {
 
     private ControlMessage parseFileList() throws IOException {
         int requestId = dis.readInt();
-        String path = parseString(4, ControlPolicy.SCAN_FILE_PATH_MAX_BYTES);
+        String path = parseString(4, ControlPolicy.FILE_PATH_MAX_BYTES);
         if (path.indexOf('\0') != -1 || (!path.isEmpty() && !path.startsWith("/"))) {
             throw new ControlProtocolException("Invalid file list path");
         }
@@ -249,7 +249,7 @@ public class ControlMessageReader {
 
     private ControlMessage parseFilePull() throws IOException {
         int transferId = dis.readInt();
-        String path = parseString(4, ControlPolicy.SCAN_FILE_PATH_MAX_BYTES);
+        String path = parseString(4, ControlPolicy.FILE_PATH_MAX_BYTES);
         if (path.isEmpty() || path.indexOf('\0') != -1 || !path.startsWith("/")) {
             throw new ControlProtocolException("Invalid file pull path");
         }

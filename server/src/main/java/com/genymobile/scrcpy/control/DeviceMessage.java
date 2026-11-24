@@ -9,6 +9,7 @@ public final class DeviceMessage {
     public static final int TYPE_FILE_CHUNK = 4;
     public static final int TYPE_FILE_END = 5;
     public static final int TYPE_FILE_LIST = 6;
+    public static final int TYPE_VIBRATE = 7;
 
     private int type;
     private String text;
@@ -72,6 +73,13 @@ public final class DeviceMessage {
         event.type = TYPE_FILE_LIST;
         event.id = requestId;
         event.text = json;
+        return event;
+    }
+
+    public static DeviceMessage createVibrate(boolean active) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_VIBRATE;
+        event.flag = active;
         return event;
     }
 

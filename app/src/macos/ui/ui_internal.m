@@ -89,10 +89,10 @@ cancel_touch(struct sc_controller *controller) {
             .action = AMOTION_EVENT_ACTION_CANCEL,
             .action_button = 0,
             .buttons = 0,
-            .pointer_id = 0,
+            .pointer_id = SC_POINTER_ID_MOUSE,
             .position = {
                 .point = { .x = 0, .y = 0 },
-                .screen_size = { .width = 0, .height = 0 },
+                .screen_size = { .width = 1, .height = 1 },
             },
             .pressure = 0.0f,
         },

@@ -279,6 +279,15 @@ class MonitorService : Service() {
                 try {
                     // Initial full snapshot before subscribing to deltas
                     val status = client.fetchStatus()
+                    if (status.activeSession == null && localAdbManager.needsServerSyncForUpdatedApp()) {
+                        val upgraded = localAdbManager.upgradeDaemonIfServerChanged().getOrDefault(false)
+                        if (upgraded) {
+                            Log.i(TAG, "Daemon upgraded with latest bundled scrcpy-server.jar; reconnecting monitor...")
+                            closeActiveSocket()
+                            delay(800L)
+                            continue
+                        }
+                    }
                     val clients = client.fetchClients()
                     val audit = client.fetchAudit(100)
                     backoffMs = 1500L
@@ -357,6 +366,15 @@ class MonitorService : Service() {
                     scope.launch {
                         runCatching { client.fetchClients() }.onSuccess { list ->
                             MonitorStateBus.update { it.copy(clients = list) }
+                        }
+                    }
+                }
+                if (event.status.activeSession == null && localAdbManager.needsServerSyncForUpdatedApp()) {
+                    scope.launch {
+                        val upgraded = localAdbManager.upgradeDaemonIfServerChanged().getOrDefault(false)
+                        if (upgraded) {
+                            Log.i(TAG, "Daemon upgraded after session end; restarting monitor...")
+                            restartMonitorLoop()
                         }
                     }
                 }

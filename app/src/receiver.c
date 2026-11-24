@@ -150,7 +150,15 @@ handle_file_begin(struct sc_receiver *receiver, struct sc_device_msg *msg) {
         is_promise_pull = true;
         final_path = strdup(promise_dest);
         if (final_path) {
-            if (asprintf(&part_path, "%s.sidekick.part", final_path) < 0) {
+            const char *last_slash = strrchr(final_path, '/');
+            if (last_slash && last_slash[1] != '\0') {
+                size_t dir_len = (size_t)(last_slash - final_path);
+                const char *base = last_slash + 1;
+                if (asprintf(&part_path, "%.*s/.%s.sidekick.part",
+                             (int)dir_len, final_path, base) < 0) {
+                    part_path = NULL;
+                }
+            } else if (asprintf(&part_path, ".%s.sidekick.part", final_path) < 0) {
                 part_path = NULL;
             }
         }
@@ -254,12 +262,7 @@ handle_file_end(struct sc_receiver *receiver, struct sc_device_msg *msg) {
     if (!f->active || f->transfer_id != msg->file_end.transfer_id) {
 #ifdef __APPLE__
         if (msg->file_end.cancel) {
-            char dummy[2];
-            sc_pull_completion_cb cb = NULL;
-            void *ctx = NULL;
-            if (ui_macos_take_pending_pull(msg->file_end.transfer_id, dummy, sizeof(dummy), &cb, &ctx) && cb) {
-                cb(false, ctx);
-            }
+            ui_macos_cancel_pending_pull(msg->file_end.transfer_id);
         }
 #endif
         return;
@@ -469,6 +472,12 @@ process_msg(struct sc_receiver *receiver, struct sc_device_msg *msg) {
 #endif
             sc_device_msg_destroy(msg);
             break;
+        case DEVICE_MSG_TYPE_VIBRATE:
+            LOGD("Device vibrate: %s", msg->vibrate.active ? "on" : "off");
+#ifdef __APPLE__
+            ui_macos_on_device_vibrate(msg->vibrate.active);
+#endif
+            break;
     }
 }
 
@@ -531,6 +540,9 @@ run_receiver(void *data) {
     }
 
     abort_incoming_file(receiver);
+#ifdef __APPLE__
+    ui_macos_on_device_vibrate(false);
+#endif
     receiver->cbs->on_ended(receiver, error, receiver->cbs_userdata);
 
     return 0;

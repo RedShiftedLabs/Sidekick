@@ -28,6 +28,7 @@ public final class ControlPolicy {
     public static final int CLIPBOARD_TEXT_MAX_BYTES = MESSAGE_MAX_SIZE - 14; // type + sequence + paste flag + length
     public static final int START_APP_MAX_BYTES = 255; // 1-byte length prefix
     public static final int SCAN_FILE_PATH_MAX_BYTES = 256;
+    public static final int FILE_PATH_MAX_BYTES = 1024;
     public static final int FILE_NAME_MAX_BYTES = 255;
     public static final int FILE_CHUNK_MAX_BYTES = 65536;
     public static final int UHID_NAME_MAX_BYTES = 127; // kernel: name[128] including the trailing NUL
@@ -184,7 +185,19 @@ public final class ControlPolicy {
      * @return the canonical path to scan, or {@code null} if the path is rejected
      */
     public static String validateScanFilePath(String path) {
-        if (path == null || path.isEmpty() || path.length() > SCAN_FILE_PATH_MAX_BYTES) {
+        return validateSharedStoragePath(path, SCAN_FILE_PATH_MAX_BYTES);
+    }
+
+    /**
+     * Validate a FILE_LIST / FILE_PULL path using a larger 1024-byte limit while enforcing the
+     * same canonical shared-storage confinement.
+     */
+    public static String validateFilePath(String path) {
+        return validateSharedStoragePath(path, FILE_PATH_MAX_BYTES);
+    }
+
+    private static String validateSharedStoragePath(String path, int maxChars) {
+        if (path == null || path.isEmpty() || path.length() > maxChars) {
             return null;
         }
         if (path.indexOf('\0') != -1 || !path.startsWith("/")) {

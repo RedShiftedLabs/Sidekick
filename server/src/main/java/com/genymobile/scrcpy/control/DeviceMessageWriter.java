@@ -24,57 +24,75 @@ public class DeviceMessageWriter {
         int type = msg.getType();
         dos.writeByte(type);
         switch (type) {
-            case DeviceMessage.TYPE_CLIPBOARD: {
-                String text = msg.getText();
-                byte[] raw = text.getBytes(StandardCharsets.UTF_8);
-                int len = StringUtils.getUtf8TruncationIndex(raw, CLIPBOARD_TEXT_MAX_LENGTH);
-                dos.writeInt(len);
-                dos.write(raw, 0, len);
+            case DeviceMessage.TYPE_CLIPBOARD:
+                writeClipboard(msg);
                 break;
-            }
             case DeviceMessage.TYPE_ACK_CLIPBOARD:
                 dos.writeLong(msg.getSequence());
                 break;
-            case DeviceMessage.TYPE_UHID_OUTPUT: {
-                dos.writeShort(msg.getId());
-                byte[] data = msg.getData();
-                dos.writeShort(data.length);
-                dos.write(data);
+            case DeviceMessage.TYPE_UHID_OUTPUT:
+                writeUhidOutput(msg);
                 break;
-            }
-            case DeviceMessage.TYPE_FILE_BEGIN: {
-                dos.writeInt(msg.getId());
-                dos.writeLong(msg.getSequence());
-                byte[] rawName = msg.getText().getBytes(StandardCharsets.UTF_8);
-                int nameLen = StringUtils.getUtf8TruncationIndex(rawName, FILE_NAME_MAX_LENGTH);
-                dos.writeByte(nameLen);
-                dos.write(rawName, 0, nameLen);
+            case DeviceMessage.TYPE_FILE_BEGIN:
+                writeFileBegin(msg);
                 break;
-            }
-            case DeviceMessage.TYPE_FILE_CHUNK: {
-                dos.writeInt(msg.getId());
-                byte[] chunk = msg.getData();
-                dos.writeInt(chunk.length);
-                dos.write(chunk);
+            case DeviceMessage.TYPE_FILE_CHUNK:
+                writeFileChunk(msg);
                 break;
-            }
             case DeviceMessage.TYPE_FILE_END:
                 dos.writeInt(msg.getId());
                 dos.writeBoolean(msg.getFlag());
                 break;
-            case DeviceMessage.TYPE_FILE_LIST: {
-                dos.writeInt(msg.getId());
-                String json = msg.getText() != null ? msg.getText() : "[]";
-                byte[] rawJson = json.getBytes(StandardCharsets.UTF_8);
-                int maxJsonLen = MESSAGE_MAX_SIZE - 9;
-                int jsonLen = StringUtils.getUtf8TruncationIndex(rawJson, maxJsonLen);
-                dos.writeInt(jsonLen);
-                dos.write(rawJson, 0, jsonLen);
+            case DeviceMessage.TYPE_FILE_LIST:
+                writeFileList(msg);
                 break;
-            }
+            case DeviceMessage.TYPE_VIBRATE:
+                dos.writeBoolean(msg.getFlag());
+                break;
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }
         dos.flush();
+    }
+
+    private void writeClipboard(DeviceMessage msg) throws IOException {
+        String text = msg.getText();
+        byte[] raw = text.getBytes(StandardCharsets.UTF_8);
+        int len = StringUtils.getUtf8TruncationIndex(raw, CLIPBOARD_TEXT_MAX_LENGTH);
+        dos.writeInt(len);
+        dos.write(raw, 0, len);
+    }
+
+    private void writeUhidOutput(DeviceMessage msg) throws IOException {
+        dos.writeShort(msg.getId());
+        byte[] data = msg.getData();
+        dos.writeShort(data.length);
+        dos.write(data);
+    }
+
+    private void writeFileBegin(DeviceMessage msg) throws IOException {
+        dos.writeInt(msg.getId());
+        dos.writeLong(msg.getSequence());
+        byte[] rawName = msg.getText().getBytes(StandardCharsets.UTF_8);
+        int nameLen = StringUtils.getUtf8TruncationIndex(rawName, FILE_NAME_MAX_LENGTH);
+        dos.writeByte(nameLen);
+        dos.write(rawName, 0, nameLen);
+    }
+
+    private void writeFileChunk(DeviceMessage msg) throws IOException {
+        dos.writeInt(msg.getId());
+        byte[] chunk = msg.getData();
+        dos.writeInt(chunk.length);
+        dos.write(chunk);
+    }
+
+    private void writeFileList(DeviceMessage msg) throws IOException {
+        dos.writeInt(msg.getId());
+        String json = msg.getText() != null ? msg.getText() : "[]";
+        byte[] rawJson = json.getBytes(StandardCharsets.UTF_8);
+        int maxJsonLen = MESSAGE_MAX_SIZE - 9;
+        int jsonLen = StringUtils.getUtf8TruncationIndex(rawJson, maxJsonLen);
+        dos.writeInt(jsonLen);
+        dos.write(rawJson, 0, jsonLen);
     }
 }

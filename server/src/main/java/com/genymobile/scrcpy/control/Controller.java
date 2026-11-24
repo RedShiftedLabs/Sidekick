@@ -21,11 +21,17 @@ import com.genymobile.scrcpy.video.VirtualDisplayListener;
 import com.genymobile.scrcpy.wrappers.ClipboardManager;
 import com.genymobile.scrcpy.wrappers.InputManager;
 import com.genymobile.scrcpy.wrappers.ServiceManager;
+import com.genymobile.scrcpy.wrappers.VibratorManager;
 
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.IVibratorStateListener;
 import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Pair;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -40,10 +46,15 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -109,6 +120,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private final boolean keepActive;
     private ClipboardManager clipboardManager;
     private android.content.ClipboardManager.OnPrimaryClipChangedListener clipChangedListener;
+    private VibratorManager vibratorManager;
+    private final Map<Integer, IVibratorStateListener> vibratorListeners = new HashMap<>();
+    private final Set<Integer> activeVibrators = new HashSet<>();
+    private final AtomicBoolean stopped = new AtomicBoolean();
 
     private final KeyCharacterMap charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
@@ -137,7 +152,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     // Outgoing Android -> Mac file transfer state
     private final Object outgoingFileLock = new Object();
     private final AtomicInteger nextOutgoingTransferId = new AtomicInteger(1);
+    private final AtomicInteger latestFileListRequestId = new AtomicInteger(0);
     private ExecutorService fileTransferExecutor;
+    private ExecutorService fileListExecutor;
 
     public Controller(ControlChannel controlChannel, CleanUp cleanUp, Options options) {
         this.camera = options.getVideoSource() == VideoSource.CAMERA;
@@ -189,6 +206,64 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 clipboardManager.addPrimaryClipChangedListener(clipChangedListener);
             } else {
                 Ln.w("No clipboard manager, copy-paste between device and computer will not work");
+            }
+        }
+
+        initVibratorListeners();
+    }
+
+    private void initVibratorListeners() {
+        if (Build.VERSION.SDK_INT < AndroidVersions.API_31_ANDROID_12) {
+            return;
+        }
+        vibratorManager = ServiceManager.getVibratorManager();
+        if (vibratorManager == null) {
+            Ln.d("No vibrator manager available");
+            return;
+        }
+        int[] vibratorIds = vibratorManager.getVibratorIds();
+        if (vibratorIds.length == 0) {
+            Ln.d("No vibrators reported by vibrator_manager");
+            return;
+        }
+        for (int vibratorId : vibratorIds) {
+            IVibratorStateListener listener = new IVibratorStateListener.Stub() {
+                @Override
+                public void onVibrating(boolean vibrating) {
+                    if (Ln.isEnabled(Ln.Level.VERBOSE)) {
+                        Ln.v("Vibrator " + vibratorId + " vibrating=" + vibrating);
+                    }
+                    boolean changed;
+                    boolean isVibrating;
+                    synchronized (activeVibrators) {
+                        if (stopped.get()) {
+                            return;
+                        }
+                        boolean wasVibrating = !activeVibrators.isEmpty();
+                        if (vibrating) {
+                            activeVibrators.add(vibratorId);
+                        } else {
+                            activeVibrators.remove(vibratorId);
+                        }
+                        isVibrating = !activeVibrators.isEmpty();
+                        changed = (wasVibrating != isVibrating);
+                    }
+                    if (changed) {
+                        sender.send(DeviceMessage.createVibrate(isVibrating));
+                    }
+                }
+            };
+            if (vibratorManager.registerVibratorStateListener(vibratorId, listener)) {
+                synchronized (vibratorListeners) {
+                    vibratorListeners.put(vibratorId, listener);
+                }
+            }
+        }
+        synchronized (vibratorListeners) {
+            if (!vibratorListeners.isEmpty()) {
+                Ln.i("Registered vibrator state listener for " + vibratorListeners.size() + " vibrator(s)");
+            } else {
+                Ln.w("Failed to register vibrator state listener for " + vibratorIds.length + " vibrator(s)");
             }
         }
     }
@@ -331,6 +406,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     @Override
     public void stop() {
+        stopped.set(true);
         ScheduledFuture<?> pendingOff = pendingDisplayPowerOff.getAndSet(null);
         if (pendingOff != null) {
             pendingOff.cancel(false);
@@ -339,11 +415,27 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             clipboardManager.removePrimaryClipChangedListener(clipChangedListener);
             clipChangedListener = null;
         }
+        if (vibratorManager != null) {
+            Map<Integer, IVibratorStateListener> toUnregister;
+            synchronized (vibratorListeners) {
+                toUnregister = new HashMap<>(vibratorListeners);
+                vibratorListeners.clear();
+            }
+            for (Map.Entry<Integer, IVibratorStateListener> entry : toUnregister.entrySet()) {
+                vibratorManager.unregisterVibratorStateListener(entry.getKey(), entry.getValue());
+            }
+        }
+        synchronized (activeVibrators) {
+            activeVibrators.clear();
+        }
         if (startAppExecutor != null) {
             startAppExecutor.shutdownNow();
         }
         if (fileTransferExecutor != null) {
             fileTransferExecutor.shutdownNow();
+        }
+        if (fileListExecutor != null) {
+            fileListExecutor.shutdownNow();
         }
         if (keepActiveThread != null) {
             keepActiveThread.interrupt();
@@ -613,7 +705,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             source = InputDevice.SOURCE_TOUCHSCREEN;
             // Buttons must not be set for touch events
             buttons = 0;
-            pointer.setUp(action == MotionEvent.ACTION_UP);
+            pointer.setUp(action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL);
         }
 
         int pointerCount = pointersState.update(pointerProperties, pointerCoords);
@@ -1113,6 +1205,29 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         return fileTransferExecutor;
     }
 
+    private synchronized ExecutorService getFileListExecutor() {
+        if (fileListExecutor == null) {
+            fileListExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "file-list");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return fileListExecutor;
+    }
+
+    private static final class ListedFile {
+        private final File file;
+        private final long size;
+        private final long mtime;
+
+        private ListedFile(File file, long size, long mtime) {
+            this.file = file;
+            this.size = size;
+            this.mtime = mtime;
+        }
+    }
+
     private static String escapeJsonString(String s) {
         StringBuilder sb = new StringBuilder(s.length() + 8);
         for (int i = 0; i < s.length(); ++i) {
@@ -1140,41 +1255,64 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         if (sender == null) {
             return;
         }
-        getFileTransferExecutor().submit(() -> {
-            List<File> files = new ArrayList<>();
+        latestFileListRequestId.set(requestId);
+        getFileListExecutor().submit(() -> {
+            if (latestFileListRequestId.get() != requestId) {
+                return;
+            }
+            List<ListedFile> files = new ArrayList<>();
             if (requestedPath == null || requestedPath.isEmpty()) {
                 String[] defaults = {"/sdcard/Download", "/sdcard/DCIM/Camera", "/sdcard/Pictures/Screenshots"};
                 for (String dirPath : defaults) {
-                    collectRegularFiles(new File(dirPath), files);
+                    if (latestFileListRequestId.get() != requestId) {
+                        return;
+                    }
+                    collectRegularFiles(new File(dirPath), files, requestId);
                 }
             } else {
-                String canonical = ControlPolicy.validateScanFilePath(requestedPath);
+                String canonical = ControlPolicy.validateFilePath(requestedPath);
                 if (canonical != null) {
-                    collectRegularFiles(new File(canonical), files);
+                    collectRegularFiles(new File(canonical), files, requestId);
                 }
             }
-            files.sort(Comparator.comparingLong(File::lastModified).reversed());
+            if (latestFileListRequestId.get() != requestId) {
+                return;
+            }
+            Collections.sort(files, (a, b) -> Long.compare(b.mtime, a.mtime));
             int limit = Math.min(files.size(), 60);
             StringBuilder json = new StringBuilder(256 + limit * 128);
             json.append('[');
+            int totalBytes = 2;
+            boolean wroteAny = false;
             for (int i = 0; i < limit; ++i) {
-                File f = files.get(i);
-                if (i > 0) {
-                    json.append(',');
-                }
+                ListedFile item = files.get(i);
+                File f = item.file;
                 String canonicalPath;
                 try {
                     canonicalPath = f.getCanonicalPath();
                 } catch (IOException e) {
                     canonicalPath = f.getAbsolutePath();
                 }
-                json.append("{\"name\":\"").append(escapeJsonString(f.getName()))
-                        .append("\",\"path\":\"").append(escapeJsonString(canonicalPath))
-                        .append("\",\"size\":").append(f.length())
-                        .append(",\"mtime\":").append(f.lastModified())
-                        .append('}');
+                String entry = "{\"name\":\"" + escapeJsonString(f.getName())
+                        + "\",\"path\":\"" + escapeJsonString(canonicalPath)
+                        + "\",\"size\":" + item.size
+                        + ",\"mtime\":" + item.mtime
+                        + '}';
+                int entryBytes = entry.getBytes(StandardCharsets.UTF_8).length + (wroteAny ? 1 : 0);
+                if (totalBytes + entryBytes > 240_000) {
+                    break;
+                }
+                if (wroteAny) {
+                    json.append(',');
+                }
+                json.append(entry);
+                totalBytes += entryBytes;
+                wroteAny = true;
             }
             json.append(']');
+            if (latestFileListRequestId.get() != requestId) {
+                return;
+            }
             try {
                 sender.sendBlocking(DeviceMessage.createFileList(requestId, json.toString()));
             } catch (InterruptedException e) {
@@ -1183,17 +1321,31 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         });
     }
 
-    private static void collectRegularFiles(File dir, List<File> out) {
+    private void collectRegularFiles(File dir, List<ListedFile> out, int requestId) {
         if (!dir.isDirectory()) {
             return;
         }
-        File[] children = dir.listFiles();
-        if (children == null) {
+        String[] names = dir.list();
+        if (names == null) {
             return;
         }
-        for (File child : children) {
-            if (child.isFile() && !child.getName().startsWith(".")) {
-                out.add(child);
+        String dirPath = dir.getPath();
+        for (int i = 0; i < names.length; ++i) {
+            if ((i & 63) == 0 && (latestFileListRequestId.get() != requestId || Thread.currentThread().isInterrupted())) {
+                return;
+            }
+            String name = names[i];
+            if (name.startsWith(".")) {
+                continue;
+            }
+            String fullPath = dirPath + '/' + name;
+            try {
+                StructStat st = Os.stat(fullPath);
+                if (OsConstants.S_ISREG(st.st_mode)) {
+                    out.add(new ListedFile(new File(fullPath), st.st_size, st.st_mtime * 1000L));
+                }
+            } catch (ErrnoException e) {
+                // Skip unreadable or vanished entries
             }
         }
     }
@@ -1203,7 +1355,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             return;
         }
         getFileTransferExecutor().submit(() -> {
-            String canonical = ControlPolicy.validateScanFilePath(requestedPath);
+            String canonical = ControlPolicy.validateFilePath(requestedPath);
             if (canonical == null) {
                 Ln.w("Rejected file_pull path: " + requestedPath);
                 try {
@@ -1214,8 +1366,8 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 return;
             }
             File f = new File(canonical);
-            if (!f.isFile()) {
-                Ln.w("file_pull target is not a regular file: " + canonical);
+            if (!f.isFile() || !ControlPolicy.isValidFileName(f.getName())) {
+                Ln.w("file_pull target is invalid: " + canonical);
                 try {
                     sender.sendBlocking(DeviceMessage.createFileEnd(transferId, true));
                 } catch (InterruptedException e) {
@@ -1223,10 +1375,19 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 }
                 return;
             }
+            boolean opened = false;
             try (InputStream in = new BufferedInputStream(new FileInputStream(f), ControlPolicy.FILE_CHUNK_MAX_BYTES)) {
+                opened = true;
                 sendFileToClient(transferId, f.getName(), f.length(), in);
             } catch (IOException e) {
                 Ln.e("file_pull failed for " + canonical, e);
+                if (!opened) {
+                    try {
+                        sender.sendBlocking(DeviceMessage.createFileEnd(transferId, true));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
             }
         });
     }

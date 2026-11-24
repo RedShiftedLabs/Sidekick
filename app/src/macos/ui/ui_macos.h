@@ -7,7 +7,11 @@
 #include <SDL3/SDL.h>
 
 struct sc_controller;
+struct sc_input_manager;
 struct sc_screen;
+
+typedef void (*sc_macos_input_handler_fn)(struct sc_input_manager *im,
+                                          const SDL_Event *event);
 
 enum handover_tier {
     HANDOVER_TIER_NONE = 0,
@@ -62,7 +66,20 @@ void
 ui_macos_update_content_rect(const SDL_FRect *rect);
 
 void
-ui_macos_attach_display(struct sc_screen *screen);
+ui_macos_attach_display(struct sc_screen *screen,
+                        sc_macos_input_handler_fn input_handler);
+
+void
+ui_macos_on_device_vibrate(bool active);
+
+bool
+ui_macos_is_device_vibrating(void);
+
+uint64_t
+ui_macos_device_vibrate_pulse_count(void);
+
+void
+ui_macos_flush_device_vibrate_for_test(void);
 
 #define sc_ui_macos_configure_window ui_macos_configure_window
 #define sc_ui_macos_update_window ui_macos_update_window

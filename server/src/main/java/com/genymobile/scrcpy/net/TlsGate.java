@@ -122,6 +122,9 @@ public final class TlsGate implements Closeable {
     private volatile Map<String, byte[]> pinnedFingerprints = Collections.emptyMap();
     private volatile Map<String, String> pinnedLabels = Collections.emptyMap();
     private volatile AuditLog auditLog;
+    // Visible for testing
+    @SuppressWarnings("checkstyle:VisibilityModifier")
+    volatile boolean rateLimitLoopback;
 
     private static final class UnpairedClientException extends CertificateException {
         private final String fingerprintHex;
@@ -577,9 +580,6 @@ public final class TlsGate implements Closeable {
             closeQuietly(socket);
         }
     }
-
-    // Visible for testing
-    volatile boolean rateLimitLoopback = false;
 
     private static boolean isLoopback(String ip) {
         return "127.0.0.1".equals(ip) || "::1".equals(ip) || "localhost".equalsIgnoreCase(ip);

@@ -2,14 +2,68 @@ package com.genymobile.scrcpy.companion.ui.theme
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@Immutable
+data class RelaySemanticColors(
+    val success: Color,
+    val onSuccess: Color,
+    val successContainer: Color,
+    val onSuccessContainer: Color,
+    val warning: Color,
+    val onWarning: Color,
+    val warningContainer: Color,
+    val onWarningContainer: Color,
+)
+
+private val LightSemanticColors = RelaySemanticColors(
+    success = Color(0xFF146C2E),
+    onSuccess = Color(0xFFFFFFFF),
+    successContainer = Color(0xFFC4EED0),
+    onSuccessContainer = Color(0xFF072711),
+    warning = Color(0xFF8A5000),
+    onWarning = Color(0xFFFFFFFF),
+    warningContainer = Color(0xFFFFDCC2),
+    onWarningContainer = Color(0xFF2D1600),
+)
+
+private val DarkSemanticColors = RelaySemanticColors(
+    success = Color(0xFF6DD58C),
+    onSuccess = Color(0xFF003915),
+    successContainer = Color(0xFF0F5223),
+    onSuccessContainer = Color(0xFFC4EED0),
+    warning = Color(0xFFFFB870),
+    onWarning = Color(0xFF4A2800),
+    warningContainer = Color(0xFF693C00),
+    onWarningContainer = Color(0xFFFFDCC2),
+)
+
+private val LocalRelaySemanticColors = staticCompositionLocalOf { LightSemanticColors }
+
+object RelayThemeTokens {
+    val semanticColors: RelaySemanticColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalRelaySemanticColors.current
+}
 
 private val FallbackLightColorScheme = lightColorScheme(
     primary = Color(0xFF156B53),
@@ -69,6 +123,74 @@ private val FallbackDarkColorScheme = darkColorScheme(
     outlineVariant = Color(0xFF404944),
 )
 
+private val RelayShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
+)
+
+private val RelayTypography = Typography(
+    headlineSmall = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
+        letterSpacing = (-0.2).sp,
+    ),
+    titleLarge = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
+        letterSpacing = 0.sp,
+    ),
+    titleMedium = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+        letterSpacing = 0.1.sp,
+    ),
+    titleSmall = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.15.sp,
+    ),
+    bodyLarge = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
+    ),
+    bodyMedium = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+    ),
+    bodySmall = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+    ),
+    labelLarge = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+        letterSpacing = 0.1.sp,
+    ),
+    labelMedium = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.25.sp,
+    ),
+    labelSmall = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.4.sp,
+    ),
+)
+
 @Composable
 fun RelayTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
@@ -84,11 +206,16 @@ fun RelayTheme(
         darkTheme -> FallbackDarkColorScheme
         else -> FallbackLightColorScheme
     }
+    val semanticColors = if (darkTheme) DarkSemanticColors else LightSemanticColors
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        content = content,
-    )
+    CompositionLocalProvider(LocalRelaySemanticColors provides semanticColors) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            shapes = RelayShapes,
+            typography = RelayTypography,
+            content = content,
+        )
+    }
 }
 
 @Composable

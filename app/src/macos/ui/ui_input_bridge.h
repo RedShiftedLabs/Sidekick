@@ -12,6 +12,7 @@ struct sc_screen;
 
 @property (nonatomic, weak) NSView *displayView;
 @property (nonatomic, assign) struct sc_input_manager *inputManager;
+@property (nonatomic, assign) void (*inputHandler)(struct sc_input_manager *im, const SDL_Event *event);
 @property (nonatomic, assign) struct sc_controller *controller;
 @property (nonatomic, assign) struct sc_screen *screen;
 @property (nonatomic, strong, readonly) MirrorTrackpadGestureController *trackpadController;
@@ -36,6 +37,8 @@ struct sc_screen;
 - (void)processMagnify:(NSEvent *)event;
 - (void)processRotate:(NSEvent *)event;
 - (void)cancelActiveTrackpadTouches;
+- (void)cancelLeftMouseTouchAtViewPoint:(NSPoint)viewPoint;
+- (void)handleWindowDidResignKey;
 - (void)processKeyDown:(NSEvent *)event;
 - (void)processKeyUp:(NSEvent *)event;
 - (void)processFlagsChanged:(NSEvent *)event;

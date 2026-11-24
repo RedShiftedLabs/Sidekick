@@ -73,6 +73,11 @@ object AdminProtocol {
         return obj[field] as? Boolean
     }
 
+    fun parseErrorField(json: String): String? {
+        val obj = parseObject(json) ?: return null
+        return obj["error"] as? String
+    }
+
     private fun statusFromMap(map: Map<String, Any?>): DaemonStatus? {
         val armed = map["armed"] as? Boolean ?: return null
         val tlsPort = (map["tlsPort"] as? Long)?.toInt() ?: 27183

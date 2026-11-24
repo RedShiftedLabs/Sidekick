@@ -96,21 +96,23 @@ sc_interop_videotoolbox_import(struct sc_interop *interop,
     struct sc_size size = {frame->width, frame->height};
     assert(size.width && size.height);
 
-    bool size_changed = !interop->texture
-                     || interop->frame_size.width != size.width
-                     || interop->frame_size.height != size.height;
-
 #ifdef __APPLE__
     if (ui_macos_is_native_display_active()) {
-        ui_macos_render_pixel_buffer(pixel_buffer, 0);
+        bool vt_size_changed = interop->frame_size.width != size.width
+                            || interop->frame_size.height != size.height;
+        ui_macos_render_pixel_buffer(pixel_buffer, -1);
         interop->frame_size = size;
-        if (size_changed) {
+        if (vt_size_changed) {
             LOGI("Direct VideoToolbox Display (AVSampleBufferDisplayLayer): %" PRIu16 "x%" PRIu16,
                  size.width, size.height);
         }
         return true;
     }
 #endif
+
+    bool size_changed = !interop->texture
+                     || interop->frame_size.width != size.width
+                     || interop->frame_size.height != size.height;
 
     SDL_Colorspace colorspace =
         sc_interop_to_sdl_color_space(frame->colorspace, frame->color_range);

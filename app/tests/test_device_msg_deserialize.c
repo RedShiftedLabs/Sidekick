@@ -156,6 +156,34 @@ static void test_deserialize_file_list(void) {
     sc_device_msg_destroy(&msg);
 }
 
+static void test_deserialize_vibrate(void) {
+    const uint8_t incomplete[] = {
+        DEVICE_MSG_TYPE_VIBRATE,
+    };
+    struct sc_device_msg msg;
+    assert(sc_device_msg_deserialize(incomplete, sizeof(incomplete), &msg) == 0);
+
+    const uint8_t on_input[] = {
+        DEVICE_MSG_TYPE_VIBRATE,
+        0x01,
+    };
+    ssize_t r = sc_device_msg_deserialize(on_input, sizeof(on_input), &msg);
+    assert(r == 2);
+    assert(msg.type == DEVICE_MSG_TYPE_VIBRATE);
+    assert(msg.vibrate.active);
+    sc_device_msg_destroy(&msg);
+
+    const uint8_t off_input[] = {
+        DEVICE_MSG_TYPE_VIBRATE,
+        0x00,
+    };
+    r = sc_device_msg_deserialize(off_input, sizeof(off_input), &msg);
+    assert(r == 2);
+    assert(msg.type == DEVICE_MSG_TYPE_VIBRATE);
+    assert(!msg.vibrate.active);
+    sc_device_msg_destroy(&msg);
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -168,5 +196,6 @@ int main(int argc, char *argv[]) {
     test_deserialize_file_chunk();
     test_deserialize_file_end();
     test_deserialize_file_list();
+    test_deserialize_vibrate();
     return 0;
 }

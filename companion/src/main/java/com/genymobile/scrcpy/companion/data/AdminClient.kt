@@ -98,32 +98,87 @@ class AdminClient(private val config: AdminConfig) {
      * Streams a file from Android to the active Mac session via the loopback AdminServer.
      */
     fun sendFile(fileName: String, totalSize: Long, input: InputStream): Boolean {
-        val safeName = fileName
+        val cleanedName = fileName
             .replace("/", "_")
             .replace("\\", "_")
-            .replace("\r", "")
-            .replace("\n", "")
+            .filterNot { it.isISOControl() }
             .trim()
             .ifEmpty { "shared_file" }
-        openSocket(readTimeoutMs = 30_000).use { socket ->
+        val safeName = truncateUtf8(cleanedName, 255).ifEmpty { "shared_file" }
+        openSocket(readTimeoutMs = 120_000).use { socket ->
             val out = socket.getOutputStream()
             val header = "AUTH ${config.token}\nSEND_FILE $totalSize $safeName\n"
-            out.write(header.toByteArray(Charsets.UTF_8))
             val buf = ByteArray(65536)
             var remaining = totalSize
-            while (remaining > 0L) {
+            var writeError: IOException? = null
+            try {
+                out.write(header.toByteArray(Charsets.UTF_8))
+            } catch (e: IOException) {
+                writeError = e
+            }
+            while (writeError == null && remaining > 0L) {
                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
                 val n = input.read(buf, 0, toRead)
-                if (n <= 0) break
-                out.write(buf, 0, n)
+                if (n < 0) {
+                    throw IOException("Unexpected EOF while reading $safeName ($remaining bytes remaining)")
+                }
+                if (n == 0) {
+                    continue
+                }
+                try {
+                    out.write(buf, 0, n)
+                } catch (e: IOException) {
+                    writeError = e
+                    break
+                }
                 remaining -= n
             }
-            out.flush()
+            if (writeError == null) {
+                try {
+                    out.flush()
+                } catch (e: IOException) {
+                    writeError = e
+                }
+            } else {
+                try {
+                    socket.soTimeout = 2_000
+                } catch (_: IOException) {
+                    // ignore
+                }
+            }
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-            val line = reader.readLine()
-                ?: throw IOException("Daemon closed connection during file transfer")
-            return AdminProtocol.parseBooleanField(line, "sent") ?: false
+            val line = try {
+                reader.readLine()
+            } catch (e: IOException) {
+                if (writeError != null) {
+                    null
+                } else {
+                    throw e
+                }
+            }
+            if (line == null) {
+                throw writeError ?: IOException("Daemon closed connection during file transfer")
+            }
+            val sent = AdminProtocol.parseBooleanField(line, "sent")
+            if (sent == true) {
+                return true
+            }
+            val err = AdminProtocol.parseErrorField(line)
+            if (err == "no_active_session") {
+                return false
+            }
+            throw IOException("Transfer rejected by daemon: ${err ?: "unknown"}")
         }
+    }
+
+    private fun truncateUtf8(text: String, maxBytes: Int): String {
+        val raw = text.toByteArray(Charsets.UTF_8)
+        if (raw.size <= maxBytes) return text
+        var len = maxBytes
+        while (len > 0 && (raw[len].toInt() and 0xC0) == 0x80) {
+            len--
+        }
+        return String(raw, 0, len, Charsets.UTF_8)
     }
 
     /**

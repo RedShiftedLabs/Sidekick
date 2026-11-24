@@ -11,6 +11,8 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmacro-redefined"
@@ -19,6 +21,7 @@
 #include "screen.h"
 #pragma clang diagnostic pop
 
+#include <libavutil/frame.h>
 #include "events.h"
 #include "macos/auth/tls_auth_macos.h"
 #include "util/log.h"
@@ -29,6 +32,7 @@ static MirrorDisplayView *s_activeDisplayView = nil;
 static MirrorInputBridge *s_activeInputBridge = nil;
 static BOOL s_nativeDisplayActive = NO;
 static struct sc_screen *s_attachedScreen = NULL;
+static sc_macos_input_handler_fn s_inputHandler = NULL;
 
 typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
   ActiveEdgeGestureNone = 0,
@@ -207,9 +211,17 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
     [_displayView removeFromSuperview];
     _displayView = nil;
   }
+  _controller = NULL;
+  if (_inputBridge) {
+    _inputBridge.controller = NULL;
+    _inputBridge.inputManager = NULL;
+    _inputBridge.inputHandler = NULL;
+    _inputBridge.screen = NULL;
+  }
   _inputBridge = nil;
   _toolbarController = nil;
   _statusItemController = nil;
+  [_phoneFilesController detachController];
   [_phoneFilesController close];
   _phoneFilesController = nil;
   _leftEdgeIndicator = nil;
@@ -227,7 +239,7 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
 
 - (void)handleWindowDidResignKey:(NSNotification *)notification {
   (void)notification;
-  [_inputBridge cancelActiveTrackpadTouches];
+  [_inputBridge handleWindowDidResignKey];
 }
 
 - (void)setupUI {
@@ -355,9 +367,10 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
 
     _inputBridge = [[MirrorInputBridge alloc]
         initWithDisplayView:_displayView
-               inputManager:(s_attachedScreen ? &s_attachedScreen->im
-                                              : NULL)controller:_controller
+               inputManager:(s_attachedScreen ? &s_attachedScreen->im : NULL)
+                 controller:_controller
                      screen:s_attachedScreen];
+    _inputBridge.inputHandler = s_inputHandler;
     _displayView.inputBridge = _inputBridge;
   }
 
@@ -458,7 +471,11 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
       if (dx > 4.0 && fabs(dx) >= fabs(dy)) {
         if (!_gestureTouchCancelled && dx > 8.0) {
           _gestureTouchCancelled = YES;
-          cancel_touch(self.controller);
+          if (self.inputBridge) {
+            [self.inputBridge cancelLeftMouseTouchAtViewPoint:loc];
+          } else {
+            cancel_touch(self.controller);
+          }
         }
         CGFloat progress = MIN(1.0, dx / 40.0);
         [_leftEdgeIndicator updateWithY:_gestureStartPoint.y progress:progress];
@@ -486,7 +503,11 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
       if (dx > 4.0 && fabs(dx) >= fabs(dy)) {
         if (!_gestureTouchCancelled && dx > 8.0) {
           _gestureTouchCancelled = YES;
-          cancel_touch(self.controller);
+          if (self.inputBridge) {
+            [self.inputBridge cancelLeftMouseTouchAtViewPoint:loc];
+          } else {
+            cancel_touch(self.controller);
+          }
         }
         CGFloat progress = MIN(1.0, dx / 40.0);
         [_rightEdgeIndicator updateWithY:_gestureStartPoint.y
@@ -514,7 +535,11 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
       if (dy > 4.0 && fabs(dy) >= fabs(dx)) {
         if (!_gestureTouchCancelled && dy > 8.0) {
           _gestureTouchCancelled = YES;
-          cancel_touch(self.controller);
+          if (self.inputBridge) {
+            [self.inputBridge cancelLeftMouseTouchAtViewPoint:loc];
+          } else {
+            cancel_touch(self.controller);
+          }
         }
         if (dy >= 40.0 && !_gestureTriggered) {
           _gestureTriggered = YES;
@@ -695,6 +720,16 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
   inject_single_keycode(self.controller, AKEYCODE_APP_SWITCH);
 }
 
+- (void)onLastAppClicked:(id)sender {
+  (void)sender;
+  switch_to_last_app(self.controller);
+}
+
+- (void)onAppSearchClicked:(id)sender {
+  (void)sender;
+  open_app_search(self.controller);
+}
+
 - (void)onHomeClicked:(id)sender {
   (void)sender;
   inject_single_keycode(self.controller, AKEYCODE_HOME);
@@ -745,18 +780,18 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
 - (void)onDisplayPowerOff:(id)sender {
   (void)sender;
   _physicalDisplayOn = NO;
-  set_display_power(self.controller, false);
   _statusItemController.physicalDisplayOn = NO;
   [_statusItemController refreshMenu];
+  set_display_power(self.controller, false);
   LOGI("Physical phone display turned OFF (Cmd+O)");
 }
 
 - (void)onDisplayPowerOn:(id)sender {
   (void)sender;
   _physicalDisplayOn = YES;
-  set_display_power(self.controller, true);
   _statusItemController.physicalDisplayOn = YES;
   [_statusItemController refreshMenu];
+  set_display_power(self.controller, true);
   LOGI("Physical phone display turned ON (Cmd+Shift+O)");
 }
 
@@ -858,8 +893,15 @@ void ui_macos_configure_window(SDL_Window *window,
   } else {
     overlay.controller = controller;
     overlay.inputBridge.controller = controller;
+    overlay.inputBridge.inputHandler = s_inputHandler;
     overlay.phoneFilesController.controller = controller;
+    s_activeDisplayView = overlay.displayView;
+    s_activeInputBridge = overlay.inputBridge;
+    s_nativeDisplayActive = (overlay.displayView != nil);
     [overlay updateLayout];
+    if (overlay.displayView && win.firstResponder != overlay.displayView) {
+      [win makeFirstResponder:overlay.displayView];
+    }
   }
   s_activeMirrorWindow = win;
   apply_app_icon();
@@ -902,18 +944,22 @@ void ui_macos_show_handover_hud(enum handover_tier tier) {
 
 void ui_macos_show_transfer_hud(const char *filename, float progress,
                                 enum sc_transfer_hud_status status) {
-  NSString *name =
-      filename ? [NSString stringWithUTF8String:filename] : @"file";
-  show_transfer_hud(name, progress, status, s_activeMirrorWindow);
+  @autoreleasepool {
+    NSString *name =
+        filename ? [NSString stringWithUTF8String:filename] : @"file";
+    show_transfer_hud(name, progress, status, s_activeMirrorWindow);
+  }
 }
 
 void ui_macos_show_received_file_hud(const char *saved_path) {
   if (!saved_path) {
     return;
   }
-  NSString *path = [NSString stringWithUTF8String:saved_path];
-  if (path.length > 0) {
-    show_received_file_hud(path, s_activeMirrorWindow);
+  @autoreleasepool {
+    NSString *path = [NSString stringWithUTF8String:saved_path];
+    if (path.length > 0) {
+      show_received_file_hud(path, s_activeMirrorWindow);
+    }
   }
 }
 
@@ -930,7 +976,7 @@ void ui_macos_render_pixel_buffer(void *pixel_buffer, int orientation) {
     @autoreleasepool {
       if (s_activeDisplayView) {
         int ori =
-            (orientation != 0)
+            (orientation >= 0)
                 ? orientation
                 : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
         [s_activeDisplayView enqueuePixelBuffer:pb orientation:ori];
@@ -942,7 +988,7 @@ void ui_macos_render_pixel_buffer(void *pixel_buffer, int orientation) {
       @autoreleasepool {
         if (s_activeDisplayView) {
           int ori =
-              (orientation != 0)
+              (orientation >= 0)
                   ? orientation
                   : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
           [s_activeDisplayView enqueuePixelBuffer:pb orientation:ori];
@@ -957,21 +1003,33 @@ void ui_macos_render_software_frame(const void *avframe, int orientation) {
   if (!avframe) {
     return;
   }
-  void (^renderBlock)(void) = ^{
+  if ([NSThread isMainThread]) {
     @autoreleasepool {
       if (s_activeDisplayView) {
         int ori =
-            (orientation != 0)
+            (orientation >= 0)
                 ? orientation
                 : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
         [s_activeDisplayView enqueueSoftwareFrame:avframe orientation:ori];
       }
     }
-  };
-  if ([NSThread isMainThread]) {
-    renderBlock();
   } else {
-    dispatch_async(dispatch_get_main_queue(), renderBlock);
+    __block AVFrame *cloned = av_frame_clone((const AVFrame *)avframe);
+    if (!cloned) {
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      @autoreleasepool {
+        if (s_activeDisplayView) {
+          int ori =
+              (orientation >= 0)
+                  ? orientation
+                  : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
+          [s_activeDisplayView enqueueSoftwareFrame:cloned orientation:ori];
+        }
+        av_frame_free(&cloned);
+      }
+    });
   }
 }
 
@@ -979,11 +1037,18 @@ void ui_macos_update_content_rect(const SDL_FRect *rect) {
   if (!rect) {
     return;
   }
-  NSRect r = NSMakeRect(rect->x, rect->y, rect->w, rect->h);
+  SDL_FRect sdlRect = *rect;
+  int orientation =
+      s_attachedScreen ? (int)s_attachedScreen->orientation : -1;
   void (^updateBlock)(void) = ^{
     @autoreleasepool {
       if (s_activeDisplayView) {
-        [s_activeDisplayView updateContentRect:r];
+        CGFloat viewH = s_activeDisplayView.bounds.size.height;
+        CGFloat appkitY = (viewH > 0.0)
+                              ? MAX(0.0, viewH - (sdlRect.y + sdlRect.h))
+                              : sdlRect.y;
+        NSRect r = NSMakeRect(sdlRect.x, appkitY, sdlRect.w, sdlRect.h);
+        [s_activeDisplayView updateContentRect:r orientation:orientation];
       }
     }
   };
@@ -994,14 +1059,344 @@ void ui_macos_update_content_rect(const SDL_FRect *rect) {
   }
 }
 
-void ui_macos_attach_display(struct sc_screen *screen) {
+void ui_macos_attach_display(struct sc_screen *screen,
+                             sc_macos_input_handler_fn input_handler) {
   s_attachedScreen = screen;
+  s_inputHandler = input_handler;
   if (s_activeInputBridge) {
     s_activeInputBridge.inputManager = screen ? &screen->im : NULL;
+    s_activeInputBridge.inputHandler = input_handler;
     s_activeInputBridge.screen = screen;
   }
-  if (screen && screen->window) {
+  if (!screen) {
+    s_nativeDisplayActive = NO;
+    NSWindow *win = s_activeMirrorWindow;
+    if (win) {
+      MirrorGuardOverlayController *overlay =
+          objc_getAssociatedObject(win, &kOverlayControllerKey);
+      if (overlay) {
+        overlay.controller = NULL;
+        overlay.inputBridge.controller = NULL;
+        overlay.inputBridge.inputManager = NULL;
+        overlay.inputBridge.inputHandler = NULL;
+        overlay.inputBridge.screen = NULL;
+        [overlay.phoneFilesController detachController];
+        [overlay.phoneFilesController close];
+      }
+      objc_setAssociatedObject(win, &kOverlayControllerKey, nil,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    s_activeMirrorWindow = nil;
+    s_activeDisplayView = nil;
+    s_activeInputBridge = nil;
+    ui_macos_on_device_vibrate(false);
+    return;
+  }
+  if (screen->window) {
     const char *title = SDL_GetWindowTitle(screen->window);
     ui_macos_configure_window(screen->window, screen->controller, title);
+  }
+}
+
+typedef CFArrayRef (*MTDeviceCreateListFn)(void);
+typedef void *(*MTDeviceCreateDefaultFn)(void);
+typedef bool (*MTDeviceSupportsActuationFn)(void *);
+typedef int32_t (*MTDeviceGetDeviceIDFn)(void *, uint64_t *);
+typedef CFTypeRef (*MTActuatorCreateFromDeviceIDFn)(uint64_t);
+typedef int32_t (*MTActuatorOpenFn)(CFTypeRef);
+typedef int32_t (*MTActuatorCloseFn)(CFTypeRef);
+typedef int32_t (*MTActuatorActuateFn)(CFTypeRef, int32_t, uint32_t, float, float);
+
+struct sc_mt_actuator_api {
+  bool loaded;
+  MTDeviceCreateListFn createList;
+  MTDeviceCreateDefaultFn createDefault;
+  MTDeviceSupportsActuationFn supportsActuation;
+  MTDeviceGetDeviceIDFn getDeviceID;
+  MTActuatorCreateFromDeviceIDFn createFromDeviceID;
+  MTActuatorOpenFn open;
+  MTActuatorCloseFn close;
+  MTActuatorActuateFn actuate;
+};
+
+static struct sc_mt_actuator_api s_mtApi;
+static CFMutableArrayRef s_mtActuators = NULL;
+static bool s_mtActuatorsOpen = false;
+static dispatch_queue_t s_hapticQueue = nil;
+static dispatch_source_t s_vibrateTimer = nil;
+static NSUInteger s_vibrateTicks = 0;
+static atomic_uint_fast64_t s_vibratePulseCount = 0;
+// ActuationID 15 with durScale 1.33f plays an 8ms pure 100Hz sine segment;
+// streaming every 8ms yields a seamless 100% duty-cycle continuous vibration.
+static const uint64_t kDeviceVibrateStreamIntervalNs = 8ULL * NSEC_PER_MSEC;
+static const NSUInteger kDeviceVibrateMaxTicks = 3750; // ~30s safety cap
+static const int32_t kMtActuationSineId = 15;
+static const float kMtContinuousAmpScale = 1.65f;
+static const float kMtContinuousDurScale = 1.33f;
+
+static void ensure_mt_actuator_api(void) {
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    s_hapticQueue = dispatch_queue_create("com.sidekick.mac.haptic", attr);
+    void *mt = dlopen("/System/Library/PrivateFrameworks/"
+                      "MultitouchSupport.framework/MultitouchSupport",
+                      RTLD_LAZY);
+    if (!mt) {
+      LOGW("MultitouchSupport.framework unavailable; falling back to "
+           "NSHapticFeedbackManager");
+      return;
+    }
+    s_mtApi.createList = (MTDeviceCreateListFn)dlsym(mt, "MTDeviceCreateList");
+    s_mtApi.createDefault =
+        (MTDeviceCreateDefaultFn)dlsym(mt, "MTDeviceCreateDefault");
+    s_mtApi.supportsActuation =
+        (MTDeviceSupportsActuationFn)dlsym(mt, "MTDeviceSupportsActuation");
+    s_mtApi.getDeviceID =
+        (MTDeviceGetDeviceIDFn)dlsym(mt, "MTDeviceGetDeviceID");
+    s_mtApi.createFromDeviceID = (MTActuatorCreateFromDeviceIDFn)dlsym(
+        mt, "MTActuatorCreateFromDeviceID");
+    s_mtApi.open = (MTActuatorOpenFn)dlsym(mt, "MTActuatorOpen");
+    s_mtApi.close = (MTActuatorCloseFn)dlsym(mt, "MTActuatorClose");
+    s_mtApi.actuate = (MTActuatorActuateFn)dlsym(mt, "MTActuatorActuate");
+    s_mtApi.loaded = s_mtApi.supportsActuation && s_mtApi.getDeviceID &&
+                     s_mtApi.createFromDeviceID && s_mtApi.open &&
+                     s_mtApi.close && s_mtApi.actuate &&
+                     (s_mtApi.createList || s_mtApi.createDefault);
+    if (!s_mtApi.loaded) {
+      LOGW("MultitouchSupport actuator symbols missing; falling back to "
+           "NSHapticFeedbackManager");
+    }
+  });
+}
+
+static void refresh_mt_actuators_on_queue(void) {
+  if (!s_mtApi.loaded) {
+    return;
+  }
+  if (s_mtActuators) {
+    CFRelease(s_mtActuators);
+    s_mtActuators = NULL;
+  }
+  s_mtActuators = CFArrayCreateMutable(kCFAllocatorDefault, 0,
+                                       &kCFTypeArrayCallBacks);
+  if (!s_mtActuators) {
+    return;
+  }
+
+  CFArrayRef list = s_mtApi.createList ? s_mtApi.createList() : NULL;
+  if (list) {
+    CFIndex count = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < count; ++i) {
+      void *dev = (void *)CFArrayGetValueAtIndex(list, i);
+      if (!dev || !s_mtApi.supportsActuation(dev)) {
+        continue;
+      }
+      uint64_t devId = 0;
+      if (s_mtApi.getDeviceID(dev, &devId) == 0 && devId != 0) {
+        CFTypeRef act = s_mtApi.createFromDeviceID(devId);
+        if (act) {
+          CFArrayAppendValue(s_mtActuators, act);
+          CFRelease(act);
+        }
+      }
+    }
+    CFRelease(list);
+  } else if (s_mtApi.createDefault) {
+    void *dev = s_mtApi.createDefault();
+    if (dev) {
+      if (s_mtApi.supportsActuation(dev)) {
+        uint64_t devId = 0;
+        if (s_mtApi.getDeviceID(dev, &devId) == 0 && devId != 0) {
+          CFTypeRef act = s_mtApi.createFromDeviceID(devId);
+          if (act) {
+            CFArrayAppendValue(s_mtActuators, act);
+            CFRelease(act);
+          }
+        }
+      }
+      CFRelease((CFTypeRef)dev);
+    }
+  }
+
+  static bool loggedOnce = false;
+  if (!loggedOnce) {
+    loggedOnce = true;
+    CFIndex n = CFArrayGetCount(s_mtActuators);
+    if (n > 0) {
+      LOGI("Initialized direct Force Touch trackpad actuator (%ld device(s))",
+           (long)n);
+    } else {
+      LOGI("No Force Touch MTActuator found; using NSHapticFeedbackManager "
+           "fallback");
+    }
+  }
+}
+
+static void close_mt_actuators_on_queue(void) {
+  if (!s_mtApi.loaded || !s_mtActuators || !s_mtActuatorsOpen) {
+    s_mtActuatorsOpen = false;
+    return;
+  }
+  CFIndex count = CFArrayGetCount(s_mtActuators);
+  for (CFIndex i = 0; i < count; ++i) {
+    CFTypeRef act = CFArrayGetValueAtIndex(s_mtActuators, i);
+    if (act) {
+      s_mtApi.close(act);
+    }
+  }
+  s_mtActuatorsOpen = false;
+}
+
+static bool open_mt_actuators_on_queue(void) {
+  if (!s_mtApi.loaded) {
+    return false;
+  }
+  if (!s_mtActuators) {
+    refresh_mt_actuators_on_queue();
+  }
+  if (!s_mtActuators) {
+    return false;
+  }
+  if (s_mtActuatorsOpen) {
+    return CFArrayGetCount(s_mtActuators) > 0;
+  }
+  bool anyOpen = false;
+  CFIndex count = CFArrayGetCount(s_mtActuators);
+  for (CFIndex i = 0; i < count; ++i) {
+    CFTypeRef act = CFArrayGetValueAtIndex(s_mtActuators, i);
+    if (act && s_mtApi.open(act) == 0) {
+      anyOpen = true;
+    }
+  }
+  s_mtActuatorsOpen = anyOpen;
+  return anyOpen;
+}
+
+static bool actuate_open_mt_array_once(CFArrayRef actuators, int32_t actId,
+                                       float ampScale, float durScale) {
+  bool anySuccess = false;
+  CFIndex count = actuators ? CFArrayGetCount(actuators) : 0;
+  for (CFIndex i = 0; i < count; ++i) {
+    CFTypeRef act = CFArrayGetValueAtIndex(actuators, i);
+    if (act && s_mtApi.actuate(act, actId, 0, ampScale, durScale) == 0) {
+      anySuccess = true;
+    }
+  }
+  return anySuccess;
+}
+
+static bool actuate_stream_chunk_on_queue(void) {
+  if (!open_mt_actuators_on_queue()) {
+    return false;
+  }
+  if (actuate_open_mt_array_once(s_mtActuators, kMtActuationSineId,
+                                 kMtContinuousAmpScale,
+                                 kMtContinuousDurScale)) {
+    return true;
+  }
+  close_mt_actuators_on_queue();
+  refresh_mt_actuators_on_queue();
+  if (!open_mt_actuators_on_queue()) {
+    return false;
+  }
+  return actuate_open_mt_array_once(s_mtActuators, kMtActuationSineId,
+                                    kMtContinuousAmpScale,
+                                    kMtContinuousDurScale);
+}
+
+static void perform_fallback_haptic_on_main(void) {
+  [[NSHapticFeedbackManager defaultPerformer]
+      performFeedbackPattern:NSHapticFeedbackPatternGeneric
+             performanceTime:NSHapticFeedbackPerformanceTimeNow];
+}
+
+static void emit_stream_segment_on_queue(NSUInteger tick) {
+  if (!actuate_stream_chunk_on_queue()) {
+    if ((tick % 6) == 0) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        perform_fallback_haptic_on_main();
+      });
+    }
+  }
+  atomic_fetch_add(&s_vibratePulseCount, 1);
+}
+
+static void stop_device_vibrate_on_queue(void) {
+  if (s_vibrateTimer) {
+    dispatch_source_cancel(s_vibrateTimer);
+    s_vibrateTimer = nil;
+  }
+  s_vibrateTicks = 0;
+  close_mt_actuators_on_queue();
+}
+
+static void apply_device_vibrate_on_queue(bool active) {
+  if (!active) {
+    stop_device_vibrate_on_queue();
+    return;
+  }
+  if (s_vibrateTimer) {
+    // Already streaming continuously; extend timeout without interrupting wave.
+    s_vibrateTicks = 0;
+    return;
+  }
+
+  emit_stream_segment_on_queue(0);
+  s_vibrateTicks = 0;
+
+  dispatch_source_t timer =
+      dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, s_hapticQueue);
+  if (!timer) {
+    return;
+  }
+  dispatch_source_set_timer(
+      timer,
+      dispatch_time(DISPATCH_TIME_NOW, (int64_t)kDeviceVibrateStreamIntervalNs),
+      kDeviceVibrateStreamIntervalNs, 1ULL * NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(timer, ^{
+    s_vibrateTicks++;
+    if (s_vibrateTicks > kDeviceVibrateMaxTicks) {
+      stop_device_vibrate_on_queue();
+      return;
+    }
+    emit_stream_segment_on_queue(s_vibrateTicks);
+  });
+  s_vibrateTimer = timer;
+  dispatch_resume(timer);
+}
+
+void ui_macos_on_device_vibrate(bool active) {
+  ensure_mt_actuator_api();
+  if (!s_hapticQueue) {
+    return;
+  }
+  dispatch_async(s_hapticQueue, ^{
+    apply_device_vibrate_on_queue(active);
+  });
+}
+
+bool ui_macos_is_device_vibrating(void) {
+  ensure_mt_actuator_api();
+  if (!s_hapticQueue) {
+    return false;
+  }
+  __block bool active = false;
+  dispatch_sync(s_hapticQueue, ^{
+    active = (s_vibrateTimer != nil);
+  });
+  return active;
+}
+
+uint64_t ui_macos_device_vibrate_pulse_count(void) {
+  return (uint64_t)atomic_load(&s_vibratePulseCount);
+}
+
+void ui_macos_flush_device_vibrate_for_test(void) {
+  ensure_mt_actuator_api();
+  if (s_hapticQueue) {
+    dispatch_sync(s_hapticQueue, ^{
+    });
   }
 }

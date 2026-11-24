@@ -301,6 +301,8 @@ sc_tls_macos_unlock_device_async(struct sc_controller *controller) {
 
         LOGI("Touch ID verified. Injecting unlock sequence to phone...");
 
+        bool keep_display_off = !atomic_load(&controller->display_power_on);
+
         void (^inject_key)(enum android_keycode, NSTimeInterval) =
             ^(enum android_keycode kc, NSTimeInterval delay_after) {
                 struct sc_control_msg msg;
@@ -358,9 +360,20 @@ sc_tls_macos_unlock_device_async(struct sc_controller *controller) {
         [NSThread sleepForTimeInterval:0.10];
 
         // 5. Enter / Submit
-        inject_key(AKEYCODE_ENTER, 0.05);
+        inject_key(AKEYCODE_ENTER, 0.25);
 
-        // 6. Cleanse PIN in memory immediately
+        // 6. Re-apply display power off only if display-off was desired
+        if (keep_display_off) {
+            struct sc_control_msg msg_power_off;
+            memset(&msg_power_off, 0, sizeof(msg_power_off));
+            msg_power_off.type = SC_CONTROL_MSG_TYPE_SET_DISPLAY_POWER;
+            msg_power_off.set_display_power.on = false;
+            if (!sc_controller_push_msg(controller, &msg_power_off)) {
+                LOGW("Could not re-apply 'set display power' off after unlock");
+            }
+        }
+
+        // 7. Cleanse PIN in memory immediately
         OPENSSL_cleanse(pin, sizeof(pin));
         atomic_store(&s_unlock_in_progress, false);
 

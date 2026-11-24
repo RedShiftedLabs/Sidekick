@@ -15,6 +15,8 @@
 
 #include "controller.h"
 #include "control_msg.h"
+#include "input_manager.h"
+#include "screen.h"
 
 @interface MirrorGuardToolbarController (Testing)
 - (void)onCloseClicked:(id)sender;
@@ -505,6 +507,25 @@ test_menubar_status_item(void) {
         [statusItem updateTier:HANDOVER_TIER_1_USB];
         assert(statusItem.currentTier == HANDOVER_TIER_1_USB);
 
+        // Verify Device Menu shortcuts are properly configured
+        setup_app_menu(@"Pixel 6a", window);
+        NSMenu *mainMenu = [NSApp mainMenu];
+        assert(mainMenu != nil && mainMenu.numberOfItems >= 3);
+        NSMenu *deviceMenu = [mainMenu itemAtIndex:1].submenu;
+        assert(deviceMenu != nil && [deviceMenu.title isEqualToString:@"Device"]);
+        NSMenuItem *powerItem = [deviceMenu itemWithTitle:@"Press Phone Power Button"];
+        assert(powerItem != nil && [powerItem.keyEquivalent isEqualToString:@"p"]);
+        assert(powerItem.keyEquivalentModifierMask == NSEventModifierFlagCommand);
+        NSMenuItem *unlockItem = [deviceMenu itemWithTitle:@"Unlock Phone with Touch ID"];
+        assert(unlockItem != nil && [unlockItem.keyEquivalent isEqualToString:@"u"]);
+        assert(unlockItem.keyEquivalentModifierMask == NSEventModifierFlagCommand);
+        NSMenuItem *dispOffItem = [deviceMenu itemWithTitle:@"Turn Physical Phone Screen Off"];
+        assert(dispOffItem != nil && [dispOffItem.keyEquivalent isEqualToString:@"o"]);
+        assert(dispOffItem.keyEquivalentModifierMask == NSEventModifierFlagCommand);
+        NSMenuItem *dispOnItem = [deviceMenu itemWithTitle:@"Turn Physical Phone Screen On"];
+        assert(dispOnItem != nil && [dispOnItem.keyEquivalent isEqualToString:@"o"]);
+        assert(dispOnItem.keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+
         [statusItem tearDown];
     }
 }
@@ -742,6 +763,281 @@ test_input_bridge_event_forwarding(void) {
     }
 }
 
+static int s_direct_handler_calls = 0;
+static SDL_EventType s_direct_handler_last_type = SDL_EVENT_FIRST;
+static void
+test_direct_input_handler(struct sc_input_manager *im, const SDL_Event *event) {
+    (void)im;
+    s_direct_handler_calls++;
+    s_direct_handler_last_type = event->type;
+}
+
+static void
+test_fixes_regression_cases(void) {
+    @autoreleasepool {
+        // 1. Direct inputHandler function pointer dispatch without dlsym + left mouse cancel
+        struct sc_input_manager dummy_im;
+        memset(&dummy_im, 0, sizeof(dummy_im));
+        dummy_im.mouse_buttons_state = SC_MOUSE_BUTTON_LEFT;
+
+        struct sc_screen dummy_screen;
+        memset(&dummy_screen, 0, sizeof(dummy_screen));
+        dummy_screen.video = true;
+        dummy_screen.frame_size = (struct sc_size){ 1080, 2400 };
+        dummy_screen.content_size = (struct sc_size){ 2400, 1080 };
+        dummy_screen.orientation = SC_ORIENTATION_90;
+        dummy_screen.rect = (SDL_FRect){ 0.0f, 100.0f, 800.0f, 360.0f };
+
+        struct sc_controller dummy_ctrl;
+        memset(&dummy_ctrl, 0, sizeof(dummy_ctrl));
+
+        NSRect viewRect = NSMakeRect(0, 0, 800, 560);
+        MirrorDisplayView *displayView = [[MirrorDisplayView alloc] initWithFrame:viewRect];
+        [displayView updateContentRect:NSMakeRect(0, 100, 800, 360)];
+
+        MirrorInputBridge *bridge = [[MirrorInputBridge alloc] initWithDisplayView:displayView
+                                                                      inputManager:&dummy_im
+                                                                        controller:&dummy_ctrl
+                                                                            screen:&dummy_screen];
+        bridge.inputHandler = test_direct_input_handler;
+        displayView.inputBridge = bridge;
+
+        s_direct_handler_calls = 0;
+        [bridge processTextInput:@"5"];
+        assert(s_direct_handler_calls == 1);
+        assert(s_direct_handler_last_type == SDL_EVENT_TEXT_INPUT);
+
+        // keyDown without Cmd/Ctrl must forward text input for digits via interpretKeyEvents:
+        s_direct_handler_calls = 0;
+        NSEvent *digitKey = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:1.0
+                                         windowNumber:0
+                                              context:nil
+                                           characters:@"5"
+                          charactersIgnoringModifiers:@"5"
+                                            isARepeat:NO
+                                              keyCode:23];
+        [displayView keyDown:digitKey];
+        assert(s_direct_handler_calls >= 2);
+        assert(s_direct_handler_last_type == SDL_EVENT_TEXT_INPUT);
+
+        // Escape/control single chars must NOT dispatch TEXT_INPUT
+        s_direct_handler_calls = 0;
+        [bridge processTextInput:@"\x1b"];
+        assert(s_direct_handler_calls == 0);
+
+        // Test oriented (SC_ORIENTATION_90) visual bounds in CALayer
+        CVPixelBufferRef pb = NULL;
+        CVPixelBufferCreate(kCFAllocatorDefault, 1080, 2400,
+                            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            (__bridge CFDictionaryRef)@{ (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} },
+                            &pb);
+        assert(pb != NULL);
+        [displayView enqueuePixelBuffer:pb orientation:SC_ORIENTATION_90];
+        CFRelease(pb);
+        assert(fabs(displayView.sampleBufferLayer.bounds.size.width - 360.0) < 0.1);
+        assert(fabs(displayView.sampleBufferLayer.bounds.size.height - 800.0) < 0.1);
+        assert(fabs(displayView.sampleBufferLayer.frame.size.width - 800.0) < 0.5);
+        assert(fabs(displayView.sampleBufferLayer.frame.size.height - 360.0) < 0.5);
+
+        // Test cancelLeftMouseTouchAtViewPoint clears mouse_buttons_state and uses SC_POINTER_ID_MOUSE
+        s_msg_count = 0;
+        [bridge cancelLeftMouseTouchAtViewPoint:NSMakePoint(400, 280)];
+        assert((dummy_im.mouse_buttons_state & SC_MOUSE_BUTTON_LEFT) == 0);
+        assert(s_msg_count == 1);
+        assert(s_last_msg.inject_touch_event.action == AMOTION_EVENT_ACTION_CANCEL);
+        assert(s_last_msg.inject_touch_event.pointer_id == SC_POINTER_ID_MOUSE);
+        assert(s_last_msg.inject_touch_event.position.screen_size.width == 1080);
+        assert(s_last_msg.inject_touch_event.position.screen_size.height == 2400);
+
+        // 2. Simultaneous pinch + rotate independent lifecycle & initial Began scroll delta
+        MockTrackpadSink *sink = [[MockTrackpadSink alloc] init];
+        MirrorTrackpadGestureController *trackpad = [[MirrorTrackpadGestureController alloc] initWithSink:sink];
+        NSView *plainView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 800)];
+
+        MockTrackpadEvent *beganDelta = [[MockTrackpadEvent alloc] init];
+        beganDelta.locationInWindow = NSMakePoint(200, 400);
+        beganDelta.hasPreciseScrollingDeltas = YES;
+        beganDelta.phase = NSEventPhaseBegan;
+        beganDelta.scrollingDeltaY = -12.0;
+        [trackpad handleScrollWheel:(NSEvent *)beganDelta inView:plainView];
+        assert(trackpad.isScrollTouchActive);
+        assert(sink.touchCount == 2); // Down + immediate Move
+        assert(sink.lastTouchAction == MirrorTouchActionMove);
+
+        MockTrackpadEvent *pinchStart = [[MockTrackpadEvent alloc] init];
+        pinchStart.locationInWindow = NSMakePoint(200, 400);
+        pinchStart.phase = NSEventPhaseBegan;
+        [trackpad handleMagnify:(NSEvent *)pinchStart inView:plainView];
+
+        MockTrackpadEvent *rotStart = [[MockTrackpadEvent alloc] init];
+        rotStart.locationInWindow = NSMakePoint(200, 400);
+        rotStart.phase = NSEventPhaseBegan;
+        [trackpad handleRotate:(NSEvent *)rotStart inView:plainView];
+        assert(trackpad.isMultiTouchActive);
+
+        MockTrackpadEvent *pinchEnd = [[MockTrackpadEvent alloc] init];
+        pinchEnd.phase = NSEventPhaseEnded;
+        [trackpad handleMagnify:(NSEvent *)pinchEnd inView:plainView];
+        // Rotate is still active!
+        assert(trackpad.isMultiTouchActive);
+
+        MockTrackpadEvent *rotEnd = [[MockTrackpadEvent alloc] init];
+        rotEnd.phase = NSEventPhaseEnded;
+        [trackpad handleRotate:(NSEvent *)rotEnd inView:plainView];
+        assert(!trackpad.isMultiTouchActive);
+        assert(sink.lastTouchAction == MirrorTouchActionUp);
+
+        // 3. updateContentRect:orientation: updates layer transform without a new frame
+        [displayView updateContentRect:NSMakeRect(0, 0, 360, 800) orientation:0];
+        assert(fabs(displayView.sampleBufferLayer.bounds.size.width - 360.0) < 0.1);
+        assert(fabs(displayView.sampleBufferLayer.bounds.size.height - 800.0) < 0.1);
+        assert(fabs(displayView.sampleBufferLayer.frame.size.width - 360.0) < 0.5);
+        assert(fabs(displayView.sampleBufferLayer.frame.size.height - 800.0) < 0.5);
+
+        [displayView updateContentRect:NSMakeRect(0, 0, 800, 360) orientation:3];
+        assert(fabs(displayView.sampleBufferLayer.frame.size.width - 800.0) < 0.5);
+        assert(fabs(displayView.sampleBufferLayer.frame.size.height - 360.0) < 0.5);
+
+        // 4. Margin clicks outside contentRect do not falsely snap onto device edge
+        NSRect letterboxedBounds = NSMakeRect(60, 0, 360, 800);
+        NSPoint farLeftMargin = [trackpad snappedViewPointFromViewPoint:NSMakePoint(10, 400)
+                                                           inViewBounds:letterboxedBounds];
+        assert(fabs(farLeftMargin.x - 10.0) < 0.1);
+        NSPoint nearLeftEdge = [trackpad snappedViewPointFromViewPoint:NSMakePoint(54, 400)
+                                                          inViewBounds:letterboxedBounds];
+        assert(fabs(nearLeftEdge.x - 60.0) < 0.1);
+
+        // 5. handleWindowDidResignKey cancels held left-mouse touch and clears stuck mod state
+        dummy_im.mouse_buttons_state |= SC_MOUSE_BUTTON_LEFT;
+        SDL_SetModState(SDL_KMOD_GUI);
+        s_msg_count = 0;
+        [bridge handleWindowDidResignKey];
+        assert((dummy_im.mouse_buttons_state & SC_MOUSE_BUTTON_LEFT) == 0);
+        assert(SDL_GetModState() == 0);
+        assert(s_msg_count == 1);
+        assert(s_last_msg.inject_touch_event.action == AMOTION_EVENT_ACTION_CANCEL);
+        assert(s_last_msg.inject_touch_event.pointer_id == SC_POINTER_ID_MOUSE);
+
+        // 6. Precision scroll without phases + Cmd-mid-scroll cancellation via Sink
+        MirrorTrackpadGestureController *phaseTrackpad =
+            [[MirrorTrackpadGestureController alloc] initWithSink:bridge];
+        // Smooth precision mouse scroll (phase=None, momentumPhase=None) goes to controller directly
+        s_msg_count = 0;
+        MockTrackpadEvent *smoothMouseScroll = [[MockTrackpadEvent alloc] init];
+        smoothMouseScroll.locationInWindow = NSMakePoint(200, 400);
+        smoothMouseScroll.hasPreciseScrollingDeltas = YES;
+        smoothMouseScroll.phase = NSEventPhaseNone;
+        smoothMouseScroll.momentumPhase = NSEventPhaseNone;
+        smoothMouseScroll.scrollingDeltaY = -4.0;
+        [phaseTrackpad handleScrollWheel:(NSEvent *)smoothMouseScroll inView:plainView];
+        assert(!phaseTrackpad.isScrollTouchActive);
+        assert(s_msg_count == 1);
+        assert(s_last_msg.type == SC_CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT);
+        assert(fabsf(s_last_msg.inject_scroll_event.vscroll - (-4.0f)) < 0.01f);
+
+        // Trackpad scroll active, then Command pressed mid-scroll -> must cancel scroll touch
+        MockTrackpadEvent *scrollBegin = [[MockTrackpadEvent alloc] init];
+        scrollBegin.locationInWindow = NSMakePoint(200, 400);
+        scrollBegin.hasPreciseScrollingDeltas = YES;
+        scrollBegin.phase = NSEventPhaseBegan;
+        [phaseTrackpad handleScrollWheel:(NSEvent *)scrollBegin inView:plainView];
+        assert(phaseTrackpad.isScrollTouchActive);
+
+        s_msg_count = 0;
+        MockTrackpadEvent *cmdMidScroll = [[MockTrackpadEvent alloc] init];
+        cmdMidScroll.locationInWindow = NSMakePoint(200, 400);
+        cmdMidScroll.hasPreciseScrollingDeltas = YES;
+        cmdMidScroll.phase = NSEventPhaseChanged;
+        cmdMidScroll.modifierFlags = NSEventModifierFlagCommand;
+        cmdMidScroll.scrollingDeltaY = -5.0;
+        [phaseTrackpad handleScrollWheel:(NSEvent *)cmdMidScroll inView:plainView];
+        assert(!phaseTrackpad.isScrollTouchActive);
+        assert(s_msg_count == 1);
+        assert(s_last_msg.inject_touch_event.action == AMOTION_EVENT_ACTION_CANCEL);
+
+        // 7. Keypad keycode mapping produces non-unknown SDL_SCANCODE_KP_0
+        __block SDL_Event kpEvent;
+        memset(&kpEvent, 0, sizeof(kpEvent));
+        MirrorInputBridge *kpBridge = [[MirrorInputBridge alloc] initWithDisplayView:plainView
+                                                                        inputManager:NULL
+                                                                          controller:NULL
+                                                                              screen:NULL];
+        kpBridge.onSdlEvent = ^(const SDL_Event *ev) { kpEvent = *ev; };
+        NSEvent *macKp0 = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                           location:NSZeroPoint
+                                      modifierFlags:0
+                                          timestamp:1.0
+                                       windowNumber:0
+                                            context:nil
+                                         characters:@"0"
+                        charactersIgnoringModifiers:@"0"
+                                          isARepeat:NO
+                                            keyCode:82];
+        [kpBridge processKeyDown:macKp0];
+        assert(kpEvent.type == SDL_EVENT_KEY_DOWN);
+        assert(kpEvent.key.scancode == SDL_SCANCODE_KP_0);
+        assert(kpEvent.key.key == SDLK_KP_0);
+
+        // 8. Guard against mouse injection before video rect is initialized (no assert crash)
+        struct sc_screen zeroRectScreen = *bridge.screen;
+        zeroRectScreen.rect = (SDL_FRect){0, 0, 0, 0};
+        bridge.screen = &zeroRectScreen;
+        s_msg_count = 0;
+        NSEvent *zeroClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                location:NSMakePoint(100, 100)
+                                           modifierFlags:0
+                                               timestamp:1.0
+                                            windowNumber:0
+                                                 context:nil
+                                             eventNumber:1
+                                              clickCount:1
+                                                pressure:1.0f];
+        [bridge processMouseDown:zeroClick];
+        assert(s_msg_count == 0);
+
+        // 9. Device vibration continuous streaming haptic lifecycle
+        ui_macos_flush_device_vibrate_for_test();
+        uint64_t initialPulses = ui_macos_device_vibrate_pulse_count();
+        assert(!ui_macos_is_device_vibrating());
+
+        // Short tap still emits initial segment and stops cleanly
+        ui_macos_on_device_vibrate(true);
+        assert(ui_macos_is_device_vibrating());
+        ui_macos_on_device_vibrate(false);
+        assert(!ui_macos_is_device_vibrating());
+        ui_macos_flush_device_vibrate_for_test();
+        assert(ui_macos_device_vibrate_pulse_count() >= initialPulses + 1);
+
+        // Continuous vibration streams 8ms 100Hz segments seamlessly (> 4 segments in 60ms)
+        uint64_t beforeStream = ui_macos_device_vibrate_pulse_count();
+        ui_macos_on_device_vibrate(true);
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+        assert(ui_macos_is_device_vibrating());
+        ui_macos_on_device_vibrate(true);
+        assert(ui_macos_is_device_vibrating());
+        ui_macos_on_device_vibrate(false);
+        assert(!ui_macos_is_device_vibrating());
+        ui_macos_flush_device_vibrate_for_test();
+        assert(ui_macos_device_vibrate_pulse_count() >= beforeStream + 5);
+
+        // Background thread dispatch + attach_display(NULL, NULL) cleanup
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            ui_macos_on_device_vibrate(true);
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        assert(ui_macos_is_device_vibrating());
+        ui_macos_attach_display(NULL, NULL);
+        assert(!ui_macos_is_device_vibrating());
+        ui_macos_flush_device_vibrate_for_test();
+    }
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -756,6 +1052,7 @@ int main(int argc, char *argv[]) {
     test_hud_function_call();
     test_display_view_and_avsamplebuffer_layer();
     test_input_bridge_event_forwarding();
+    test_fixes_regression_cases();
 
     return 0;
 }

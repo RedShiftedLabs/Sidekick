@@ -72,4 +72,60 @@ public class DeviceMessageWriterTest {
 
     Assert.assertArrayEquals(expected, actual);
   }
+
+  @Test
+  public void testSerializeFileTransferMessages() throws IOException {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    DeviceMessageWriter writer = new DeviceMessageWriter(bos);
+
+    writer.write(DeviceMessage.createFileBegin(7, 12345L, "hello.txt"));
+    writer.write(DeviceMessage.createFileChunk(7, new byte[] {10, 20, 30}));
+    writer.write(DeviceMessage.createFileEnd(7, false));
+    writer.write(DeviceMessage.createFileList(99, "[{\"name\":\"a.png\"}]"));
+
+    byte[] bytes = bos.toByteArray();
+    java.io.DataInputStream dis = new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes));
+
+    Assert.assertEquals(DeviceMessage.TYPE_FILE_BEGIN, dis.readUnsignedByte());
+    Assert.assertEquals(7, dis.readInt());
+    Assert.assertEquals(12345L, dis.readLong());
+    int nameLen = dis.readUnsignedByte();
+    byte[] nameBuf = new byte[nameLen];
+    dis.readFully(nameBuf);
+    Assert.assertEquals("hello.txt", new String(nameBuf, StandardCharsets.UTF_8));
+
+    Assert.assertEquals(DeviceMessage.TYPE_FILE_CHUNK, dis.readUnsignedByte());
+    Assert.assertEquals(7, dis.readInt());
+    int chunkLen = dis.readInt();
+    byte[] chunkBuf = new byte[chunkLen];
+    dis.readFully(chunkBuf);
+    Assert.assertArrayEquals(new byte[] {10, 20, 30}, chunkBuf);
+
+    Assert.assertEquals(DeviceMessage.TYPE_FILE_END, dis.readUnsignedByte());
+    Assert.assertEquals(7, dis.readInt());
+    Assert.assertFalse(dis.readBoolean());
+
+    Assert.assertEquals(DeviceMessage.TYPE_FILE_LIST, dis.readUnsignedByte());
+    Assert.assertEquals(99, dis.readInt());
+    int jsonLen = dis.readInt();
+    byte[] jsonBuf = new byte[jsonLen];
+    dis.readFully(jsonBuf);
+    Assert.assertEquals("[{\"name\":\"a.png\"}]", new String(jsonBuf, StandardCharsets.UTF_8));
+    Assert.assertEquals(-1, dis.read());
+  }
+
+  @Test
+  public void testSerializeVibrate() throws IOException {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    DeviceMessageWriter writer = new DeviceMessageWriter(bos);
+
+    writer.write(DeviceMessage.createVibrate(true));
+    writer.write(DeviceMessage.createVibrate(false));
+
+    byte[] expected = new byte[] {
+        DeviceMessage.TYPE_VIBRATE, 1,
+        DeviceMessage.TYPE_VIBRATE, 0,
+    };
+    Assert.assertArrayEquals(expected, bos.toByteArray());
+  }
 }

@@ -58,6 +58,7 @@ sc_controller_init(struct sc_controller *controller, sc_socket control_socket,
 
     controller->control_socket = control_socket;
     controller->stopped = false;
+    atomic_init(&controller->display_power_on, true);
 
     controller->resize_display.width = 0;
     controller->resize_display.height = 0;
@@ -121,6 +122,10 @@ sc_controller_push_msg(struct sc_controller *controller,
     // Otherwise, the msg is discarded
 
     sc_mutex_unlock(&controller->mutex);
+
+    if (pushed && msg->type == SC_CONTROL_MSG_TYPE_SET_DISPLAY_POWER) {
+        atomic_store(&controller->display_power_on, msg->set_display_power.on);
+    }
 
     return pushed;
 }

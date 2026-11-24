@@ -17,6 +17,7 @@ struct sc_controller;
 - (void)togglePopoverRelativeToView:(NSView *)anchorView;
 - (void)refreshCurrentFolder;
 - (void)close;
+- (void)detachController;
 
 @end
 #endif
@@ -32,3 +33,6 @@ ui_macos_take_pending_pull(uint32_t transfer_id,
                            size_t out_dest_size,
                            sc_pull_completion_cb *out_cb,
                            void **out_ctx);
+
+bool
+ui_macos_cancel_pending_pull(uint32_t transfer_id);

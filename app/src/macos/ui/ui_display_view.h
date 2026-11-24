@@ -18,6 +18,7 @@
 - (void)enqueuePixelBuffer:(CVPixelBufferRef)pixelBuffer orientation:(int)orientation;
 - (void)enqueueSoftwareFrame:(const void *)avframe orientation:(int)orientation;
 - (void)updateContentRect:(NSRect)rect;
+- (void)updateContentRect:(NSRect)rect orientation:(int)orientation;
 - (void)clearDisplay;
 
 @end

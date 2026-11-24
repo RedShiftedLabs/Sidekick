@@ -31,6 +31,8 @@ ln -sf "${BUNDLE_NAME}" "${BUNDLE_DIR}/Contents/MacOS/scrcpy"
 if [[ -f "${ROOT_DIR}/build/server/scrcpy-server" ]]; then
     echo "==> Bundling scrcpy-server into ${BUNDLE_DIR}/Contents/Resources/scrcpy-server..."
     cp "${ROOT_DIR}/build/server/scrcpy-server" "${BUNDLE_DIR}/Contents/Resources/scrcpy-server"
+    mkdir -p "${ROOT_DIR}/companion/src/main/assets"
+    cp "${ROOT_DIR}/build/server/scrcpy-server" "${ROOT_DIR}/companion/src/main/assets/scrcpy-server.jar"
 fi
 
 # Copy MacOSside.icns / AppIcon.icns

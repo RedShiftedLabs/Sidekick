@@ -27,7 +27,7 @@ configure_macos_window(struct sc_screen *screen) {
     }
     const char *title = SDL_GetWindowTitle(screen->window);
     ui_macos_configure_window(screen->window, screen->controller, title);
-    ui_macos_attach_display(screen);
+    ui_macos_attach_display(screen, sc_input_manager_handle_event);
 }
 #else
 static inline void
@@ -879,7 +879,7 @@ sc_screen_join(struct sc_screen *screen) {
 void
 sc_screen_destroy(struct sc_screen *screen) {
 #ifdef __APPLE__
-    ui_macos_attach_display(NULL);
+    ui_macos_attach_display(NULL, NULL);
 #endif
 #ifndef NDEBUG
     assert(!screen->open);
@@ -1315,6 +1315,27 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
         // The mouse capture handler consumed the event
         return;
     }
+
+#ifdef __APPLE__
+    if (ui_macos_is_native_display_active() && !sc_screen_is_relative_mode(screen)) {
+        // Native AppKit MirrorDisplayView delivers keyboard, text, mouse, wheel,
+        // and file-drop events directly via MirrorInputBridge. Skip SDL's duplicate
+        // Cocoa window input events so keystrokes and shortcuts are never fired twice.
+        switch (event->type) {
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_MOUSE_MOTION:
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_MOUSE_WHEEL:
+            case SDL_EVENT_DROP_FILE:
+                return;
+            default:
+                break;
+        }
+    }
+#endif
 
     sc_input_manager_handle_event(&screen->im, event);
 }

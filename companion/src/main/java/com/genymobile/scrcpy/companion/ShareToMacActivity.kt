@@ -15,6 +15,7 @@ import com.genymobile.scrcpy.companion.data.AdminConfigStore
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 
 /**
  * Lightweight Share Sheet target ("Send to Mac (Sidekick)") accepting ACTION_SEND and
@@ -25,6 +26,9 @@ class ShareToMacActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            return
+        }
 
         val uris = extractSharedUris(intent)
         if (uris.isEmpty()) {
@@ -54,14 +58,18 @@ class ShareToMacActivity : Activity() {
                 try {
                     val (name, knownSize) = queryDisplayNameAndSize(appCtx, uri)
                     lastName = name
-                    val ok = if (knownSize >= 0L) {
-                        appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                    val ok = if (knownSize > 0L) {
+                        val stream = appCtx.contentResolver.openInputStream(uri)
+                            ?: throw IOException("Could not open shared file")
+                        stream.use { input ->
                             client.sendFile(name, knownSize, input)
-                        } ?: false
+                        }
                     } else {
                         val tmp = File.createTempFile("sidekick_share_", ".tmp", appCtx.cacheDir)
                         try {
-                            appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                            val stream = appCtx.contentResolver.openInputStream(uri)
+                                ?: throw IOException("Could not open shared file")
+                            stream.use { input ->
                                 FileOutputStream(tmp).use { out -> input.copyTo(out, 65536) }
                             }
                             FileInputStream(tmp).use { fis ->
@@ -89,15 +97,16 @@ class ShareToMacActivity : Activity() {
                     else -> "Failed to send to Mac: ${lastError ?: "unknown error"}"
                 }
                 Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+                if (!isFinishing && !isDestroyed) {
+                    finish()
+                }
             }
         }, "Sidekick-ShareToMac").start()
-
-        finish()
     }
 
     private fun extractSharedUris(intent: Intent?): List<Uri> {
         if (intent == null) return emptyList()
-        return when (intent.action) {
+        val list = when (intent.action) {
             Intent.ACTION_SEND -> {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -108,38 +117,51 @@ class ShareToMacActivity : Activity() {
                 listOfNotNull(uri)
             }
             Intent.ACTION_SEND_MULTIPLE -> {
-                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
-                list?.filterNotNull().orEmpty()
+                raw?.filterNotNull().orEmpty()
             }
             else -> emptyList()
         }
+        if (list.isNotEmpty()) {
+            return list
+        }
+        val clip = intent.clipData ?: return emptyList()
+        val fromClip = ArrayList<Uri>(clip.itemCount)
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { fromClip.add(it) }
+        }
+        return fromClip
     }
 
     private fun queryDisplayNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
         var name: String? = null
         var size = -1L
-        context.contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                    name = cursor.getString(nameIdx)
-                }
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                    size = cursor.getLong(sizeIdx)
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        name = cursor.getString(nameIdx)
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
                 }
             }
+        } catch (_: Exception) {
+            // Fall back to URI lastPathSegment and temp-file stream sizing
         }
         val fallback = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "shared_file"
         return Pair(name?.ifBlank { null } ?: fallback, size)

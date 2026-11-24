@@ -158,6 +158,13 @@ sc_device_msg_deserialize(const uint8_t *buf, size_t len,
             msg->file_list.json = json;
             return 9 + json_len;
         }
+        case DEVICE_MSG_TYPE_VIBRATE: {
+            if (len < 2) {
+                return 0; // incomplete
+            }
+            msg->vibrate.active = buf[1] != 0;
+            return 2;
+        }
         default:
             LOGW("Unknown device message type: %d", (int) msg->type);
             return -1; // error, we cannot recover

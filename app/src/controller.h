@@ -3,6 +3,7 @@
 
 #include "common.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "control_msg.h"
@@ -20,6 +21,7 @@ struct sc_controller {
     sc_mutex mutex;
     sc_cond msg_cond;
     bool stopped;
+    atomic_bool display_power_on;
 
     struct sc_control_msg_queue queue;
 

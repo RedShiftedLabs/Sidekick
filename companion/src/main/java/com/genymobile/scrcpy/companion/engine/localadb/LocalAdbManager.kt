@@ -1,6 +1,8 @@
 package com.genymobile.scrcpy.companion.engine.localadb
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import dadb.AdbKeyPair
 import dadb.Dadb
@@ -9,7 +11,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
 
 /**
  * Autonomous local ADB client embedded directly inside the Companion App.
@@ -25,6 +30,7 @@ class LocalAdbManager(private val context: Context) {
         private const val PREFS_NAME = "local_adb_prefs"
         private const val KEY_SAVED_PORT = "saved_adb_port"
         private const val KEY_IS_PAIRED = "is_adb_paired"
+        private const val KEY_DEPLOYED_APK_TIME = "deployed_apk_update_time"
         const val DEFAULT_PORT = 5555
     }
 
@@ -65,23 +71,65 @@ class LocalAdbManager(private val context: Context) {
         prefs.edit().putBoolean(KEY_IS_PAIRED, paired).apply()
     }
 
+    private fun getApkLastUpdateTime(): Long {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            info.lastUpdateTime
+        }.getOrDefault(0L)
+    }
+
+    fun needsServerSyncForUpdatedApp(): Boolean {
+        if (!isPaired()) return false
+        val apkTime = getApkLastUpdateTime()
+        return apkTime > 0L && prefs.getLong(KEY_DEPLOYED_APK_TIME, -1L) != apkTime
+    }
+
+    private fun sha256Hex(input: InputStream): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16384)
+        var n: Int
+        while (input.read(buf).also { n = it } != -1) {
+            if (n > 0) digest.update(buf, 0, n)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     /**
      * Ensures scrcpy-server.jar is extracted from app assets to app-private storage
-     * and pushed to /data/local/tmp/scrcpy-tls/scrcpy-server.jar via ADB.
+     * and stays synchronized with the APK asset whenever rebuilt.
      */
     private fun extractAssetServer(): File {
         val target = File(context.filesDir, "scrcpy-server.jar")
-        if (!target.exists() || target.length() == 0L) {
-            runCatching {
+        runCatching {
+            val assetHash = context.assets.open("scrcpy-server.jar").use { sha256Hex(it) }
+            val existingHash = if (target.exists() && target.length() > 0L) {
+                FileInputStream(target).use { sha256Hex(it) }
+            } else {
+                ""
+            }
+            if (assetHash != existingHash) {
+                val tmp = File(context.filesDir, "scrcpy-server.jar.tmp")
                 context.assets.open("scrcpy-server.jar").use { input ->
-                    FileOutputStream(target).use { output ->
+                    FileOutputStream(tmp).use { output ->
                         input.copyTo(output)
                     }
                 }
-                Log.i(TAG, "Extracted scrcpy-server.jar from assets (${target.length()} bytes)")
-            }.onFailure {
-                Log.e(TAG, "Failed extracting scrcpy-server.jar from assets", it)
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                Log.i(TAG, "Updated scrcpy-server.jar from assets (${target.length()} bytes)")
             }
+        }.onFailure {
+            Log.e(TAG, "Failed extracting scrcpy-server.jar from assets", it)
         }
         return target
     }
@@ -112,6 +160,88 @@ class LocalAdbManager(private val context: Context) {
     }
 
     /**
+     * Checks if the deployed /data/local/tmp/scrcpy-tls/scrcpy-server.jar differs from the APK asset,
+     * and if so pushes the updated jar and restarts the daemon. Returns true if the daemon was restarted.
+     */
+    suspend fun upgradeDaemonIfServerChanged(port: Int = getSavedPort()): Result<Boolean> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            runCatching {
+                val localJar = extractAssetServer()
+                val keyPair = getKeyPair()
+                val apkTime = getApkLastUpdateTime()
+
+                Dadb.create("127.0.0.1", port, keyPair).use { dadb ->
+                    setPaired(true)
+                    savePort(port)
+
+                    if (!localJar.exists()) {
+                        if (apkTime > 0L) prefs.edit().putLong(KEY_DEPLOYED_APK_TIME, apkTime).apply()
+                        return@use false
+                    }
+
+                    val localHash = FileInputStream(localJar).use { sha256Hex(it) }
+                    val remoteHash = dadb.shell(
+                        "sha256sum /data/local/tmp/scrcpy-tls/scrcpy-server.jar 2>/dev/null | cut -d' ' -f1 || echo ''"
+                    ).output.trim()
+
+                    if (remoteHash == localHash) {
+                        if (apkTime > 0L) prefs.edit().putLong(KEY_DEPLOYED_APK_TIME, apkTime).apply()
+                        return@use false
+                    }
+
+                    Log.i(TAG, "Detected stale scrcpy-server.jar ($remoteHash != $localHash); pushing update and restarting daemon...")
+                    dadb.shell("mkdir -p /data/local/tmp/scrcpy-tls")
+                    dadb.push(localJar, "/data/local/tmp/scrcpy-tls/scrcpy-server.jar")
+                    dadb.shell("chmod 644 /data/local/tmp/scrcpy-tls/scrcpy-server.jar")
+
+                    val restartScript = buildSpawnDaemonScript()
+                    val resp = dadb.shell(restartScript)
+                    Log.i(TAG, "upgradeDaemonIfServerChanged executed: ${resp.output}")
+                    if (apkTime > 0L) prefs.edit().putLong(KEY_DEPLOYED_APK_TIME, apkTime).apply()
+                    true
+                }
+            }.onFailure {
+                Log.e(TAG, "upgradeDaemonIfServerChanged failed on 127.0.0.1:$port", it)
+            }
+        }
+    }
+
+    private fun buildSpawnDaemonScript(): String {
+        return """
+            if [ -f /data/local/tmp/scrcpy-tls/daemon.pid ]; then
+                OLD_PID=${'$'}(cat /data/local/tmp/scrcpy-tls/daemon.pid 2>/dev/null)
+                if [ -n "${'$'}OLD_PID" ]; then
+                    kill "${'$'}OLD_PID" 2>/dev/null || true
+                    sleep 0.3
+                    kill -9 "${'$'}OLD_PID" 2>/dev/null || true
+                fi
+            fi
+            for p in ${'$'}(pgrep -f '[c]om\.genymobile\.scrcpy\.Server' 2>/dev/null || true); do
+                [ "${'$'}p" != "${'$'}${'$'}" ] && [ "${'$'}p" != "${'$'}PPID" ] && kill -9 "${'$'}p" 2>/dev/null || true
+            done
+            sleep 0.3
+            cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false 2>/dev/null
+            cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
+            cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
+            if [ -f /data/local/tmp/scrcpy-tls/start-daemon.sh ]; then
+                sh /data/local/tmp/scrcpy-tls/start-daemon.sh
+            else
+                SERVER_CLS="com.genymobile.scrcpy.""Server"
+                CLASSPATH=/data/local/tmp/scrcpy-tls/scrcpy-server.jar nohup app_process / "${'$'}SERVER_CLS" 5.0.1 \
+                  log_level=info cleanup=false power_on=true turn_screen_off=true control_groups=core,clipboard,uhid,app \
+                  tls_port=27183 tls_keystore=/data/local/tmp/scrcpy-tls/server.p12 \
+                  tls_keystore_pass_file=/data/local/tmp/scrcpy-tls/keystore.pass \
+                  tls_clients=/data/local/tmp/scrcpy-tls/clients.txt \
+                  tls_armed_file=/data/local/tmp/scrcpy-tls/armed \
+                  tls_admin_port=27184 tls_admin_token_file=/data/local/tmp/scrcpy-tls/companion.token \
+                  tls_audit_file=/data/local/tmp/scrcpy-tls/audit.jsonl \
+                  max_size=1920 max_fps=60 video_bit_rate=8000000 </dev/null >/data/local/tmp/scrcpy-tls/daemon.log 2>&1 &
+                echo ${'$'}! > /data/local/tmp/scrcpy-tls/daemon.pid
+            fi
+        """.trimIndent()
+    }
+
+    /**
      * Spawns or restarts the scrcpy-server daemon over local ADB.
      */
     suspend fun spawnDaemon(port: Int = getSavedPort()): Result<String> = withContext(Dispatchers.IO) {
@@ -119,6 +249,7 @@ class LocalAdbManager(private val context: Context) {
             runCatching {
                 val localJar = extractAssetServer()
                 val keyPair = getKeyPair()
+                val apkTime = getApkLastUpdateTime()
 
                 Dadb.create("127.0.0.1", port, keyPair).use { dadb ->
                     setPaired(true)
@@ -127,36 +258,22 @@ class LocalAdbManager(private val context: Context) {
                     // Ensure remote directory exists
                     dadb.shell("mkdir -p /data/local/tmp/scrcpy-tls")
 
-                    // Push server jar if missing or empty on remote
-                    val checkStat = dadb.shell("stat -c %s /data/local/tmp/scrcpy-tls/scrcpy-server.jar 2>/dev/null || echo 0").output.trim()
-                    if (checkStat.toLongOrNull() ?: 0L < 1000L && localJar.exists()) {
-                        Log.i(TAG, "Pushing scrcpy-server.jar to /data/local/tmp/scrcpy-tls...")
-                        dadb.push(localJar, "/data/local/tmp/scrcpy-tls/scrcpy-server.jar")
-                        dadb.shell("chmod 644 /data/local/tmp/scrcpy-tls/scrcpy-server.jar")
+                    // Push server jar if missing or outdated on remote
+                    if (localJar.exists()) {
+                        val localHash = FileInputStream(localJar).use { sha256Hex(it) }
+                        val remoteHash = dadb.shell(
+                            "sha256sum /data/local/tmp/scrcpy-tls/scrcpy-server.jar 2>/dev/null | cut -d' ' -f1 || echo ''"
+                        ).output.trim()
+                        if (remoteHash != localHash) {
+                            Log.i(TAG, "Pushing updated scrcpy-server.jar to /data/local/tmp/scrcpy-tls...")
+                            dadb.push(localJar, "/data/local/tmp/scrcpy-tls/scrcpy-server.jar")
+                            dadb.shell("chmod 644 /data/local/tmp/scrcpy-tls/scrcpy-server.jar")
+                        }
                     }
 
-                    // If start-daemon.sh exists, invoke it; otherwise spawn app_process directly
-                    val spawnScript = """
-                        cmd wifi force-overlay-config-value bool config_wifiBridgedSoftApSupported enabled false 2>/dev/null
-                        cmd wifi force-overlay-config-value bool config_wifiSoftap24ghzSupported enabled false 2>/dev/null
-                        cmd wifi force-overlay-config-value string config_wifiSoftap5gChannelList enabled '36-48,149-165' 2>/dev/null
-                        if [ -f /data/local/tmp/scrcpy-tls/start-daemon.sh ]; then
-                            sh /data/local/tmp/scrcpy-tls/start-daemon.sh
-                        else
-                            CLASSPATH=/data/local/tmp/scrcpy-tls/scrcpy-server.jar nohup app_process / com.genymobile.scrcpy.Server 5.0.1 \
-                              log_level=info cleanup=false power_on=true turn_screen_off=true control_groups=core,clipboard,uhid,app \
-                              tls_port=27183 tls_keystore=/data/local/tmp/scrcpy-tls/server.p12 \
-                              tls_keystore_pass_file=/data/local/tmp/scrcpy-tls/keystore.pass \
-                              tls_clients=/data/local/tmp/scrcpy-tls/clients.txt \
-                              tls_armed_file=/data/local/tmp/scrcpy-tls/armed \
-                              tls_admin_port=27184 tls_admin_token_file=/data/local/tmp/scrcpy-tls/companion.token \
-                              tls_audit_file=/data/local/tmp/scrcpy-tls/audit.jsonl \
-                              max_size=1920 max_fps=60 video_bit_rate=8000000 </dev/null >/data/local/tmp/scrcpy-tls/daemon.log 2>&1 &
-                            echo ${'$'}! > /data/local/tmp/scrcpy-tls/daemon.pid
-                        fi
-                    """.trimIndent()
-
-                    val resp = dadb.shell(spawnScript)
+                    // Stop any existing scrcpy-server daemon so the updated jar takes effect cleanly
+                    val resp = dadb.shell(buildSpawnDaemonScript())
+                    if (apkTime > 0L) prefs.edit().putLong(KEY_DEPLOYED_APK_TIME, apkTime).apply()
                     Log.i(TAG, "spawnDaemon executed: ${resp.output}")
                     resp.output
                 }

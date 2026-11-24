@@ -203,13 +203,13 @@ size_t sc_control_msg_serialize(const struct sc_control_msg *msg,
   case SC_CONTROL_MSG_TYPE_FILE_LIST: {
     sc_write32be(&buf[1], msg->file_list.request_id);
     size_t len = write_string(&buf[5], msg->file_list.path,
-                              SC_CONTROL_MSG_SCAN_FILE_PATH_MAX_LENGTH);
+                              SC_CONTROL_MSG_FILE_PATH_MAX_LENGTH);
     return 5 + len;
   }
   case SC_CONTROL_MSG_TYPE_FILE_PULL: {
     sc_write32be(&buf[1], msg->file_pull.transfer_id);
     size_t len = write_string(&buf[5], msg->file_pull.path,
-                              SC_CONTROL_MSG_SCAN_FILE_PATH_MAX_LENGTH);
+                              SC_CONTROL_MSG_FILE_PATH_MAX_LENGTH);
     return 5 + len;
   }
   case SC_CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL:

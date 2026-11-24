@@ -39,9 +39,6 @@
 #include "util/tick.h"
 #include "util/timeout.h"
 
-#ifdef __APPLE__
-# include "macos/auth/tls_auth_macos.h"
-#endif
 #include "video_regulator.h"
 
 #define SC_BACKPRESSURE_THRESHOLD 8 // in-flight frames in video regulator
@@ -897,10 +894,6 @@ enum scrcpy_exit_code scrcpy(struct scrcpy_options *options) {
     if (!sc_controller_push_msg(&s->controller, &msg)) {
       LOGW("Could not request 'set display power'");
     }
-#ifdef __APPLE__
-    LOGI("Auto-triggering Apple Touch ID phone unlock...");
-    sc_tls_macos_unlock_device_async(&s->controller);
-#endif
   }
 
   if (options->time_limit) {

@@ -120,8 +120,12 @@
 - (NSMenuItem *)createItemWithTitle:(NSString *)title
                              action:(SEL)action
                       keyEquivalent:(NSString *)keyEquivalent
+                       modifierMask:(NSEventModifierFlags)modifierMask
                              symbol:(NSString *)symbolName {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:keyEquivalent ?: @""];
+    if (keyEquivalent && keyEquivalent.length > 0) {
+        item.keyEquivalentModifierMask = modifierMask;
+    }
     item.target = self;
     if (symbolName) {
         if (@available(macOS 11.0, *)) {
@@ -180,36 +184,46 @@
 
         [statusMenu addItem:[NSMenuItem separatorItem]];
 
+        NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+        NSEventModifierFlags cmdShift = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        NSEventModifierFlags cmdCtrl = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+
         // 2. Device Quick Controls
         [statusMenu addItem:[self createItemWithTitle:@"Phone Files…"
                                                action:@selector(onPhoneFilesItemClicked:)
-                                        keyEquivalent:@""
+                                        keyEquivalent:@"f"
+                                         modifierMask:cmdShift
                                                symbol:@"folder.fill"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Take Screenshot"
                                                action:@selector(onScreenshotItemClicked:)
-                                        keyEquivalent:@""
+                                        keyEquivalent:@"s"
+                                         modifierMask:cmdShift
                                                symbol:@"camera.viewfinder"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Unlock Device (Touch ID)"
                                                action:@selector(onUnlockItemClicked:)
-                                        keyEquivalent:@""
+                                        keyEquivalent:@"u"
+                                         modifierMask:cmd
                                                symbol:@"lock.fill"]];
 
         NSString *powerTitle = _physicalDisplayOn ? @"Turn Phone Display Off" : @"Turn Phone Display On";
         [statusMenu addItem:[self createItemWithTitle:powerTitle
                                                action:@selector(onPowerItemClicked:)
                                         keyEquivalent:@"o"
+                                         modifierMask:_physicalDisplayOn ? cmd : cmdShift
                                                symbol:@"power"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Volume Up"
                                                action:@selector(onVolumeUpItemClicked:)
-                                        keyEquivalent:@""
+                                        keyEquivalent:@"+"
+                                         modifierMask:cmd
                                                symbol:@"speaker.wave.3.fill"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Volume Down"
                                                action:@selector(onVolumeDownItemClicked:)
-                                        keyEquivalent:@""
+                                        keyEquivalent:@"-"
+                                         modifierMask:cmd
                                                symbol:@"speaker.wave.1.fill"]];
 
         [statusMenu addItem:[NSMenuItem separatorItem]];
@@ -218,21 +232,25 @@
         [statusMenu addItem:[self createItemWithTitle:@"Home"
                                                action:@selector(onHomeItemClicked:)
                                         keyEquivalent:@"h"
+                                         modifierMask:cmdShift
                                                symbol:@"house.fill"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Back"
                                                action:@selector(onBackItemClicked:)
-                                        keyEquivalent:@"b"
+                                        keyEquivalent:@"["
+                                         modifierMask:cmd
                                                symbol:@"chevron.backward"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"App Switcher (Recents)"
                                                action:@selector(onAppSwitchItemClicked:)
-                                        keyEquivalent:@"s"
+                                        keyEquivalent:@"r"
+                                         modifierMask:cmdShift
                                                symbol:@"square.stack.fill"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Notification Shade"
                                                action:@selector(onExpandNotificationsItemClicked:)
                                         keyEquivalent:@"n"
+                                         modifierMask:cmdShift
                                                symbol:@"bell.fill"]];
 
         [statusMenu addItem:[NSMenuItem separatorItem]];
@@ -241,6 +259,7 @@
         [statusMenu addItem:[self createItemWithTitle:@"Google Account & Cloud Sync…"
                                                action:@selector(onAccountClicked:)
                                         keyEquivalent:@""
+                                         modifierMask:0
                                                symbol:@"person.crop.circle"]];
 
         [statusMenu addItem:[NSMenuItem separatorItem]];
@@ -249,16 +268,19 @@
         [statusMenu addItem:[self createItemWithTitle:@"Bring to Front"
                                                action:@selector(onBringToFront:)
                                         keyEquivalent:@""
+                                         modifierMask:0
                                                symbol:@"arrow.up.forward.app"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Toggle Full Screen"
                                                action:@selector(onToggleFullScreenItemClicked:)
                                         keyEquivalent:@"f"
+                                         modifierMask:cmdCtrl
                                                symbol:@"arrow.up.left.and.arrow.down.right"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Minimize Window"
                                                action:@selector(onMinimizeItemClicked:)
                                         keyEquivalent:@"m"
+                                         modifierMask:cmd
                                                symbol:@"minus"]];
 
         [statusMenu addItem:[NSMenuItem separatorItem]];
@@ -267,6 +289,7 @@
         [statusMenu addItem:[self createItemWithTitle:[NSString stringWithFormat:@"Quit %@", _deviceTitle ?: @"Sidekick"]
                                                action:@selector(onCloseItemClicked:)
                                         keyEquivalent:@"q"
+                                         modifierMask:cmd
                                                symbol:@"xmark.circle.fill"]];
 
         _statusItem.menu = statusMenu;

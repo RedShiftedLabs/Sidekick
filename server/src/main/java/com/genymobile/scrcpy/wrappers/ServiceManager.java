@@ -32,6 +32,7 @@ public final class ServiceManager {
     private static ClipboardManager clipboardManager;
     private static ActivityManager activityManager;
     private static CameraManager cameraManager;
+    private static VibratorManager vibratorManager;
 
     private ServiceManager() {
         /* not instantiable */
@@ -108,5 +109,12 @@ public final class ServiceManager {
             }
         }
         return cameraManager;
+    }
+
+    public static VibratorManager getVibratorManager() {
+        if (vibratorManager == null) {
+            vibratorManager = VibratorManager.create();
+        }
+        return vibratorManager;
     }
 }

@@ -112,4 +112,36 @@ public class ControlPolicyTest {
     Assert.assertFalse(ControlPolicy.isValidDisplaySize(16385, 1080));
     Assert.assertFalse(ControlPolicy.isValidDisplaySize(1920, 16385));
   }
+
+  @Test
+  public void testFileTransferPolicyAndValidation() {
+    ControlPolicy coreOnly = new ControlPolicy(ControlPolicy.GROUP_CORE, false);
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_FILE_BEGIN));
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_FILE_CHUNK));
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_FILE_END));
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_FILE_LIST));
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_FILE_PULL));
+
+    ControlPolicy all = ControlPolicy.allowAll(false);
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_FILE_BEGIN));
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_FILE_CHUNK));
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_FILE_END));
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_FILE_LIST));
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_FILE_PULL));
+
+    Assert.assertTrue(ControlPolicy.isValidFileName("photo.png"));
+    Assert.assertFalse(ControlPolicy.isValidFileName(null));
+    Assert.assertFalse(ControlPolicy.isValidFileName(""));
+    Assert.assertFalse(ControlPolicy.isValidFileName(".."));
+    Assert.assertFalse(ControlPolicy.isValidFileName("a/b.png"));
+    Assert.assertFalse(ControlPolicy.isValidFileName("a\\b.png"));
+
+    StringBuilder longPath = new StringBuilder("/storage/emulated/0/Download/");
+    for (int i = 0; i < 300; ++i) {
+      longPath.append('a');
+    }
+    Assert.assertEquals(longPath.toString(), ControlPolicy.validateFilePath(longPath.toString()));
+    Assert.assertNull(ControlPolicy.validateFilePath("/storage/emulated/0/../../data/local/tmp/secret"));
+    Assert.assertNull(ControlPolicy.validateFilePath("/data/local/tmp/foo"));
+  }
 }

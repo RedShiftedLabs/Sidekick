@@ -14,6 +14,7 @@
     NSTrackingArea *_trackingArea;
     NSView *_dropOverlayView;
     NSTextField *_dropOverlayLabel;
+    int _currentOrientation;
 }
 @end
 
@@ -63,16 +64,47 @@
     [self addTrackingArea:_trackingArea];
 }
 
-- (void)layout {
-    [super layout];
+- (void)applySampleBufferLayerLayout {
+    NSRect targetRect = NSIsEmptyRect(_contentRect) ? self.bounds : _contentRect;
+    BOOL swapAxes = ((_currentOrientation & 1) != 0);
+    NSSize layerSize = swapAxes
+        ? NSMakeSize(targetRect.size.height, targetRect.size.width)
+        : targetRect.size;
+
+    CATransform3D transform = CATransform3DIdentity;
+    if (_currentOrientation & 4) {
+        transform = CATransform3DScale(transform, -1.0, 1.0, 1.0);
+    }
+    CGFloat angle = 0.0;
+    switch (_currentOrientation & 3) {
+        case 1: // SC_ORIENTATION_90 (90 deg CW)
+            angle = -M_PI / 2.0;
+            break;
+        case 2: // SC_ORIENTATION_180
+            angle = M_PI;
+            break;
+        case 3: // SC_ORIENTATION_270 (270 deg CW = 90 deg CCW)
+            angle = M_PI / 2.0;
+            break;
+        default:
+            angle = 0.0;
+            break;
+    }
+    if (angle != 0.0) {
+        transform = CATransform3DConcat(transform, CATransform3DMakeRotation(angle, 0.0, 0.0, 1.0));
+    }
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if (NSIsEmptyRect(_contentRect)) {
-        _sampleBufferLayer.frame = self.bounds;
-    } else {
-        _sampleBufferLayer.frame = _contentRect;
-    }
+    _sampleBufferLayer.transform = transform;
+    _sampleBufferLayer.bounds = NSMakeRect(0, 0, layerSize.width, layerSize.height);
+    _sampleBufferLayer.position = CGPointMake(NSMidX(targetRect), NSMidY(targetRect));
     [CATransaction commit];
+}
+
+- (void)layout {
+    [super layout];
+    [self applySampleBufferLayerLayout];
     if (_dropOverlayView) {
         _dropOverlayView.frame = self.bounds;
         CGFloat pillW = MIN(self.bounds.size.width - 32.0, 220.0);
@@ -82,12 +114,16 @@
     }
 }
 
-- (void)updateContentRect:(NSRect)rect {
+- (void)updateContentRect:(NSRect)rect orientation:(int)orientation {
     _contentRect = rect;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _sampleBufferLayer.frame = rect;
-    [CATransaction commit];
+    if (orientation >= 0) {
+        _currentOrientation = (orientation <= 7) ? orientation : 0;
+    }
+    [self applySampleBufferLayerLayout];
+}
+
+- (void)updateContentRect:(NSRect)rect {
+    [self updateContentRect:rect orientation:-1];
 }
 
 - (void)enqueuePixelBuffer:(CVPixelBufferRef)pixelBuffer orientation:(int)orientation {
@@ -138,26 +174,11 @@
         [_sampleBufferLayer flushAndRemoveImage];
     }
 
-    CGFloat angle = 0.0;
-    switch (orientation) {
-        case 1: // SC_ORIENTATION_90 (90 deg CW)
-            angle = -M_PI / 2.0;
-            break;
-        case 2: // SC_ORIENTATION_180
-            angle = M_PI;
-            break;
-        case 3: // SC_ORIENTATION_270 (270 deg CW = 90 deg CCW)
-            angle = M_PI / 2.0;
-            break;
-        default:
-            angle = 0.0;
-            break;
+    int clampedOrientation = (orientation >= 0 && orientation <= 7) ? orientation : 0;
+    if (_currentOrientation != clampedOrientation) {
+        _currentOrientation = clampedOrientation;
     }
-    if (angle != 0.0) {
-        _sampleBufferLayer.transform = CATransform3DMakeRotation(angle, 0.0, 0.0, 1.0);
-    } else {
-        _sampleBufferLayer.transform = CATransform3DIdentity;
-    }
+    [self applySampleBufferLayerLayout];
 
     [_sampleBufferLayer enqueueSampleBuffer:sampleBuffer];
     CFRelease(sampleBuffer);
@@ -351,6 +372,14 @@
     if (_inputBridge) {
         [_inputBridge processKeyDown:event];
     }
+    NSEventModifierFlags shortcutMods = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+    if ((event.modifierFlags & shortcutMods) == 0) {
+        [self interpretKeyEvents:@[event]];
+    }
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    (void)selector;
 }
 
 - (void)keyUp:(NSEvent *)event {

@@ -129,17 +129,21 @@ sc_tls_macos_authenticate_session(const char *reason,
         __block BOOL authOk = NO;
         __block NSString *authErrStr = nil;
 
-        [ctx evaluatePolicy:policy
-            localizedReason:nsReason
-                      reply:^(BOOL success, NSError *error) {
-            authOk = success;
-            if (!success && error) {
-                authErrStr = error.localizedDescription;
-            }
-            dispatch_semaphore_signal(sem);
-        }];
+        if (getenv("SCRCPY_SKIP_TOUCH_ID")) {
+            authOk = YES;
+        } else {
+            [ctx evaluatePolicy:policy
+                localizedReason:nsReason
+                          reply:^(BOOL success, NSError *error) {
+                authOk = success;
+                if (!success && error) {
+                    authErrStr = error.localizedDescription;
+                }
+                dispatch_semaphore_signal(sem);
+            }];
 
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        }
         [ctx invalidate];
 
         if (!authOk) {

@@ -2,6 +2,7 @@
 #define SC_TLS_H
 
 #include "common.h"
+#include "net.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -111,5 +112,11 @@ sc_tls_interrupt(struct sc_tls_conn *conn);
 
 void
 sc_tls_destroy(struct sc_tls_conn *conn);
+
+struct sc_intr;
+
+sc_socket
+sc_tls_connect_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
+                      struct sc_tls_ctx *ctx, uint8_t role, int timeout_ms);
 
 #endif

@@ -76,6 +76,7 @@ src = [
     'src/util/tls.c',
     'src/util/tls_auth_macos.m',
     'src/util/ui_macos.m',
+    'src/util/handover_proxy.c',
     'src/util/webrtc_bridge.m',
 ]
 
@@ -299,6 +300,25 @@ if get_option('buildtype') == 'debug'
             'src/util/webrtc_bridge.m',
             'src/util/log.c',
             'src/util/tick.c',
+        ]],
+        ['test_handover', [
+            'tests/test_handover.c',
+            'src/util/handover_proxy.c',
+            'src/util/log.c',
+            'src/util/net.c',
+            'src/util/net_intr.c',
+            'src/util/thread.c',
+            'src/util/tick.c',
+            'src/util/tls.c',
+            'src/util/intr.c',
+            'src/util/ui_macos.m',
+            'src/util/webrtc_bridge.m',
+            'src/util/p2p_macos.m',
+            'src/util/p2p_crypto.c',
+            'src/util/tls_auth_macos.m',
+            'src/control_msg.c',
+            'src/util/str.c',
+            'src/util/strbuf.c',
         ]],
     ]
 

@@ -79,5 +79,6 @@ cat << EOF > "${BUNDLE_DIR}/Contents/Info.plist"
 EOF
 
 codesign --force --sign - "${BUNDLE_DIR}" 2>/dev/null || true
+ln -sf "${BUNDLE_NAME}.app" "${ROOT_DIR}/Pixel 6a.app"
 
 echo "==> ${BUNDLE_NAME}.app bundle created at ${BUNDLE_DIR}"

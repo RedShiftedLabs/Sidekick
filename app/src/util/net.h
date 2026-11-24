@@ -95,6 +95,12 @@ bool
 net_resolve_ipv4(const char *host, uint32_t *ipv4);
 
 /**
+ * Create a bidirectional connected socketpair
+ */
+bool
+net_socketpair(sc_socket *sv0, sc_socket *sv1);
+
+/**
  * Upgrade a connected socket to pinned mutual-auth TLS 1.3
  */
 bool

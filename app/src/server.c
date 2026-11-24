@@ -20,6 +20,7 @@
 #include "util/tls.h"
 #include "util/tls_auth_macos.h"
 #include "util/webrtc_bridge.h"
+#include "util/handover_proxy.h"
 
 #include <openssl/crypto.h>
 
@@ -1025,36 +1026,6 @@ parse_host_port(const char *dst, char **host_out, uint16_t *port_out) {
     return true;
 }
 
-static sc_socket
-connect_tls_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
-                   struct sc_tls_ctx *ctx, uint8_t role, int timeout_ms) {
-    sc_socket sock = net_socket();
-    if (sock == SC_SOCKET_NONE) {
-        return SC_SOCKET_NONE;
-    }
-
-    net_set_tcp_nodelay(sock, true);
-
-    int conn_timeout = timeout_ms > 0 ? timeout_ms : 1500;
-    if (!net_connect_intr_timeout(intr, sock, addr, port, conn_timeout)) {
-        net_close(sock);
-        return SC_SOCKET_NONE;
-    }
-
-    if (!net_upgrade_tls_intr(intr, sock, ctx, SC_TLS_HANDSHAKE_TIMEOUT_MS)) {
-        net_close(sock);
-        return SC_SOCKET_NONE;
-    }
-
-    if (net_send_all_intr(intr, sock, &role, 1) != 1) {
-        LOGE("Failed to send TLS stream role %u", (unsigned) role);
-        net_close(sock);
-        return SC_SOCKET_NONE;
-    }
-
-    return sock;
-}
-
 static int
 run_server_tls(struct sc_server *server) {
     const struct sc_server_params *params = &server->params;
@@ -1224,7 +1195,9 @@ run_server_tls(struct sc_server *server) {
     bool resolved_via_mdns = false;
     bool p2p_active = false;
     bool webrtc_active = false;
+    (void) webrtc_active;
     struct sc_webrtc_bridge *webrtc_bridge = NULL;
+    struct sc_handover_proxy *proxy = NULL;
     struct sc_p2p_session p2p_session;
     memset(&p2p_session, 0, sizeof(p2p_session));
 
@@ -1497,167 +1470,35 @@ run_server_tls(struct sc_server *server) {
     sc_socket audio_socket = SC_SOCKET_NONE;
     sc_socket control_socket = SC_SOCKET_NONE;
 
-    // Open the first enabled mTLS stream with P2P post-DHCP retry and automatic
-    // LAN -> signed BLE P2P fallback (works for video, --no-video audio-only,
-    // and --no-video --no-audio control-only sessions alike).
-    struct {
-        bool enabled;
-        uint8_t role;
-        sc_socket *out;
-    } streams[3] = {
-        { params->video, SC_TLS_ROLE_VIDEO, &video_socket },
-        { params->audio, SC_TLS_ROLE_AUDIO, &audio_socket },
-        { params->control, SC_TLS_ROLE_CONTROL, &control_socket },
+    struct sc_handover_params hparams = {
+        .intr = &server->intr,
+        .tls_ctx = tls_ctx,
+        .port = port,
+        .configured_addr = addr,
+        .peer_device_id = peer_device_id,
+        .cloud_backend = cloud_backend,
+        .cloud_user_id = cloud_user_id,
+        .ble_key_path = ble_key_path,
+        .ble_counter_path = ble_counter_path,
+        .video = params->video,
+        .audio = params->audio,
+        .control = params->control,
     };
-
-    bool opened_first_stream = false;
-    for (size_t i = 0; i < ARRAY_LEN(streams); ++i) {
-        if (!streams[i].enabled) {
-            continue;
-        }
-        sc_socket sock = SC_SOCKET_NONE;
-        if (!opened_first_stream && !has_explicit_dst && !p2p_active && !webrtc_active) {
-            // Tier 1: Wired Hardware USB loopback (127.0.0.1:27183)
-            uint32_t loopback_ip = 0x7F000001;
-            sc_socket usb_sock = connect_tls_stream(&server->intr, loopback_ip, port, tls_ctx, streams[i].role, 500);
-            if (usb_sock != SC_SOCKET_NONE) {
-                LOGI("[Tier 1] Connected instantly over Wired USB loopback at 127.0.0.1:%" PRIu16, port);
-                sock = usb_sock;
-                addr = loopback_ip;
-                free(host);
-                host = strdup("127.0.0.1 (USB Wired)");
-            }
-
-            // Tier 2: 5 GHz RSDB Hotspot / Wi-Fi Default Gateway (10.x.x.1:27183)
-            if (sock == SC_SOCKET_NONE) {
-                uint32_t gw_ip = 0;
-                if (sc_p2p_macos_wifi_gateway_ipv4(&gw_ip) && gw_ip != 0 && gw_ip != loopback_ip) {
-                    sc_socket gw_sock = connect_tls_stream(&server->intr, gw_ip, port, tls_ctx, streams[i].role, 500);
-                    if (gw_sock != SC_SOCKET_NONE) {
-                        sock = gw_sock;
-                        addr = gw_ip;
-                        free(host);
-                        if (asprintf(&host, "%u.%u.%u.%u (5 GHz Hotspot Gateway)",
-                                     (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
-                                     (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
-                            host = NULL;
-                        }
-                        LOGI("[Tier 2] Connected over 5 GHz Hotspot Gateway at %s:%" PRIu16, host ? host : "(ip)", port);
-                    }
-                }
-            }
-
-            // Priority Candidate: Direct configured or mDNS-resolved address
-            if (sock == SC_SOCKET_NONE && addr != 0 && addr != loopback_ip) {
-                sock = connect_tls_stream(&server->intr, addr, port, tls_ctx,
-                                          streams[i].role, 1000);
-            }
-
-            // Tier 3: WebRTC DataChannel over STUN (stun:stun.l.google.com:19302)
-            // Traverses NAT and bypasses AP isolation on enterprise/campus WLANs (e.g. IISERB WLAN).
-            if (sock == SC_SOCKET_NONE) {
-                LOGI("[Tier 3] Direct LAN / Hotspot unreachable; engaging WebRTC DataChannel over STUN...");
-                struct sc_webrtc_config wcfg = {
-                    .stun_server = SC_WEBRTC_DEFAULT_STUN,
-                    .cloud_backend = cloud_backend ? cloud_backend : "",
-                    .user_id = cloud_user_id ? cloud_user_id : "",
-                    .peer_device_id = peer_device_id ? peer_device_id : "android_peer",
-                    .ble_key_path = ble_key_path ? ble_key_path : "",
-                    .ble_counter_path = ble_counter_path ? ble_counter_path : "",
-                    .timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS,
-                };
-                webrtc_bridge = sc_webrtc_bridge_create(&wcfg);
-                uint16_t webrtc_port = 0;
-                if (webrtc_bridge && sc_webrtc_bridge_start(webrtc_bridge, &webrtc_port)) {
-                    webrtc_active = true;
-                    addr = loopback_ip;
-                    port = webrtc_port;
-                    free(host);
-                    host = strdup("127.0.0.1 (Tier 3 WebRTC DataChannel)");
-                    sock = connect_tls_stream(&server->intr, addr, port, tls_ctx, streams[i].role, 3000);
-                    if (sock != SC_SOCKET_NONE) {
-                        LOGI("[Tier 3] Connected over WebRTC DataChannel bridge at 127.0.0.1:%" PRIu16, port);
-                    } else {
-                        LOGW("[Tier 3] Connected to bridge port %" PRIu16 " but TLS handshake failed", port);
-                        webrtc_active = false;
-                        sc_webrtc_bridge_destroy(webrtc_bridge);
-                        webrtc_bridge = NULL;
-                    }
-                } else if (webrtc_bridge) {
-                    sc_webrtc_bridge_destroy(webrtc_bridge);
-                    webrtc_bridge = NULL;
-                }
-            }
-        } else {
-            int max_attempts = (webrtc_active || p2p_active) ? 3 : 1;
-            for (int attempt = 0; attempt < max_attempts; ++attempt) {
-                sock = connect_tls_stream(&server->intr, addr, port, tls_ctx,
-                                          streams[i].role, 3000);
-                if (sock != SC_SOCKET_NONE) {
-                    break;
-                }
-                if (attempt + 1 < max_attempts) {
-                    LOGW("mTLS stream attempt %d failed; retrying in 250 ms...",
-                         attempt + 1);
-                    if (!sc_server_sleep(server, sc_tick_now() + SC_TICK_FROM_MS(250))) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // If the first stream on a LAN fallback host failed (e.g. off-router /
-        // client-isolated Wi-Fi), automatically fall back to signed BLE Wi-Fi P2P.
-        if (sock == SC_SOCKET_NONE && !opened_first_stream
-                && !has_explicit_dst && !p2p_active && ble_key_path) {
-            uint8_t ble_key[SC_P2P_KEY_LEN];
-            if (sc_p2p_load_ble_key(ble_key_path, ble_key)) {
-                LOGW("Direct LAN mTLS to %s:%" PRIu16
-                     " failed; falling back to routerless signed BLE Wi-Fi P2P...",
-                     host, port);
-                bool p2p_ok = sc_p2p_macos_connect(ble_key, ble_counter_path,
-                                                   SC_P2P_DEFAULT_TIMEOUT_MS,
-                                                   &p2p_session);
-                OPENSSL_cleanse(ble_key, sizeof(ble_key));
-                if (p2p_ok) {
-                    p2p_active = true;
-                    addr = p2p_session.ipv4;
-                    port = p2p_session.tls_port;
-                    free(host);
-                    if (asprintf(&host, "%u.%u.%u.%u",
-                                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF,
-                                 (addr >> 8) & 0xFF, addr & 0xFF) == -1) {
-                        host = NULL;
-                    }
-                    tls_start = sc_tick_now();
-                    for (int attempt = 0; attempt < 3; ++attempt) {
-                        sock = connect_tls_stream(&server->intr, addr, port,
-                                                  tls_ctx, streams[i].role, 2000);
-                        if (sock != SC_SOCKET_NONE) {
-                            break;
-                        }
-                        if (attempt + 1 < 3) {
-                            if (!sc_server_sleep(server, sc_tick_now() + SC_TICK_FROM_MS(250))) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (sock == SC_SOCKET_NONE) {
-            goto fail_sockets;
-        }
-        *streams[i].out = sock;
-        opened_first_stream = true;
+    proxy = sc_handover_proxy_create(&hparams);
+    if (!proxy) {
+        goto fail_sockets;
     }
 
-    LOGI("Pinned TLS 1.3 mTLS streams established in %" PRId64 " ms",
-         SC_TICK_TO_MS(sc_tick_now() - tls_start));
+    enum sc_handover_tier initial_tier = SC_HANDOVER_TIER_NONE;
+    if (!sc_handover_proxy_start(proxy, &video_socket, &audio_socket, &control_socket, &initial_tier)) {
+        LOGE("Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot, Tier 3 WebRTC)");
+        sc_handover_proxy_destroy(proxy);
+        proxy = NULL;
+        goto fail_sockets;
+    }
 
-    sc_tls_ctx_destroy(tls_ctx);
-    tls_ctx = NULL;
+    LOGI("Pinned TLS 1.3 mTLS streams established via Handover Proxy (Tier %d) in %" PRId64 " ms",
+         (int) initial_tier, SC_TICK_TO_MS(sc_tick_now() - tls_start));
 
     sc_socket first_socket = params->video ? video_socket
                            : params->audio ? audio_socket
@@ -1668,16 +1509,22 @@ run_server_tls(struct sc_server *server) {
     uint8_t dummy;
     if (net_recv_all_intr(&server->intr, first_socket, &dummy, 1) != 1) {
         LOGE("TLS daemon rejected or closed session before ready");
+        sc_handover_proxy_destroy(proxy);
+        proxy = NULL;
         goto fail_sockets;
     }
 
     if (!device_read_info(&server->intr, first_socket, &server->info)) {
+        sc_handover_proxy_destroy(proxy);
+        proxy = NULL;
         goto fail_sockets;
     }
 
     if (asprintf(&server->serial, "tls://%s:%" PRIu16,
-                 host ? host : "p2p", port) == -1) {
+                 host ? host : "handover-proxy", port) == -1) {
         server->serial = NULL;
+        sc_handover_proxy_destroy(proxy);
+        proxy = NULL;
         goto fail_sockets;
     }
     free(host);
@@ -1694,6 +1541,10 @@ run_server_tls(struct sc_server *server) {
         sc_cond_wait(&server->cond_stopped, &server->mutex);
     }
     sc_mutex_unlock(&server->mutex);
+
+    sc_handover_proxy_stop(proxy);
+    sc_handover_proxy_destroy(proxy);
+    proxy = NULL;
 
     if (server->video_socket != SC_SOCKET_NONE) {
         net_interrupt(server->video_socket);
@@ -1721,6 +1572,10 @@ run_server_tls(struct sc_server *server) {
     return 0;
 
 fail_sockets:
+    if (proxy) {
+        sc_handover_proxy_destroy(proxy);
+        proxy = NULL;
+    }
     if (webrtc_bridge) {
         sc_webrtc_bridge_destroy(webrtc_bridge);
     }

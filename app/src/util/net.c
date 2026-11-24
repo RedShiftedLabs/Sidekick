@@ -433,3 +433,83 @@ net_upgrade_tls(sc_socket socket, struct sc_tls_ctx *ctx, int timeout_ms) {
     return false;
 #endif
 }
+
+bool
+net_socketpair(sc_socket *sv0, sc_socket *sv1) {
+    assert(sv0);
+    assert(sv1);
+#ifndef _WIN32
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+        perror("socketpair");
+        return false;
+    }
+#ifndef HAVE_SOCK_CLOEXEC
+    set_cloexec_flag(sv[0]);
+    set_cloexec_flag(sv[1]);
+#endif
+    int bufsize = 1024 * 1024;
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+    setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+
+    *sv0 = wrap(sv[0]);
+    *sv1 = wrap(sv[1]);
+    if (!*sv0 || !*sv1) {
+        if (*sv0) {
+            net_close(*sv0);
+            *sv0 = SC_SOCKET_NONE;
+        }
+        if (*sv1) {
+            net_close(*sv1);
+            *sv1 = SC_SOCKET_NONE;
+        }
+        return false;
+    }
+    return true;
+#else
+    sc_socket listener = net_socket();
+    if (listener == SC_SOCKET_NONE) {
+        return false;
+    }
+    if (!net_listen(listener, IPV4_LOCALHOST, 0, 1)) {
+        net_close(listener);
+        return false;
+    }
+
+    sc_raw_socket raw_listener = unwrap(listener);
+    SOCKADDR_IN sin;
+    socklen_t len = sizeof(sin);
+    if (getsockname(raw_listener, (SOCKADDR *) &sin, &len) < 0) {
+        net_close(listener);
+        return false;
+    }
+    uint16_t port = ntohs(sin.sin_port);
+
+    sc_socket s0 = net_socket();
+    if (s0 == SC_SOCKET_NONE) {
+        net_close(listener);
+        return false;
+    }
+    if (!net_connect(s0, IPV4_LOCALHOST, port)) {
+        net_close(s0);
+        net_close(listener);
+        return false;
+    }
+
+    sc_socket s1 = net_accept(listener);
+    net_close(listener);
+    if (s1 == SC_SOCKET_NONE) {
+        net_close(s0);
+        return false;
+    }
+
+    net_set_tcp_nodelay(s0, true);
+    net_set_tcp_nodelay(s1, true);
+
+    *sv0 = s0;
+    *sv1 = s1;
+    return true;
+#endif
+}

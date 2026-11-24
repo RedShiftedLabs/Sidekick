@@ -22,6 +22,8 @@
 #include <openssl/x509.h>
 
 #include "util/log.h"
+#include "util/net.h"
+#include "util/net_intr.h"
 
 struct sc_tls_ctx {
     SSL_CTX *ssl_ctx;
@@ -679,4 +681,34 @@ sc_tls_destroy(struct sc_tls_conn *conn) {
     }
     pthread_mutex_destroy(&conn->mutex);
     free(conn);
+}
+
+sc_socket
+sc_tls_connect_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
+                      struct sc_tls_ctx *ctx, uint8_t role, int timeout_ms) {
+    sc_socket sock = net_socket();
+    if (sock == SC_SOCKET_NONE) {
+        return SC_SOCKET_NONE;
+    }
+
+    net_set_tcp_nodelay(sock, true);
+
+    int conn_timeout = timeout_ms > 0 ? timeout_ms : 1500;
+    if (!net_connect_intr_timeout(intr, sock, addr, port, conn_timeout)) {
+        net_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
+    if (!net_upgrade_tls_intr(intr, sock, ctx, SC_TLS_HANDSHAKE_TIMEOUT_MS)) {
+        net_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
+    if (net_send_all_intr(intr, sock, &role, 1) != 1) {
+        LOGE("Failed to send TLS stream role %u", (unsigned) role);
+        net_close(sock);
+        return SC_SOCKET_NONE;
+    }
+
+    return sock;
 }

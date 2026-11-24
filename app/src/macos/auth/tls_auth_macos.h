@@ -1,5 +1,4 @@
-#ifndef SC_TLS_AUTH_MACOS_H
-#define SC_TLS_AUTH_MACOS_H
+#pragma once
 
 #include "common.h"
 
@@ -41,4 +40,3 @@ sc_tls_macos_lookup_device_pin(char *out_pin, size_t out_cap, bool *has_pin);
 void
 sc_tls_macos_unlock_device_async(struct sc_controller *controller);
 
-#endif

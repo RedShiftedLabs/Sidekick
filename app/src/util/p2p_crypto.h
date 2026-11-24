@@ -1,6 +1,4 @@
-#ifndef SC_P2P_CRYPTO_H
-#define SC_P2P_CRYPTO_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -113,5 +111,3 @@ sc_p2p_next_counter(const char *counter_path, uint64_t server_floor);
 
 bool
 sc_p2p_random_nonce(uint8_t out_nonce[SC_P2P_NONCE_LEN]);
-
-#endif

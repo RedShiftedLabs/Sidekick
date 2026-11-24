@@ -1,6 +1,4 @@
-#ifndef SC_TLS_H
-#define SC_TLS_H
-
+#pragma once
 #include "common.h"
 #include "net.h"
 
@@ -118,5 +116,3 @@ struct sc_intr;
 sc_socket
 sc_tls_connect_stream(struct sc_intr *intr, uint32_t addr, uint16_t port,
                       struct sc_tls_ctx *ctx, uint8_t role, int timeout_ms);
-
-#endif

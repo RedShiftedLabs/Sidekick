@@ -8,6 +8,12 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUNDLE_NAME="Sidekick"
 BUNDLE_DIR="${ROOT_DIR}/${BUNDLE_NAME}.app"
 
+if [[ -z "${JAVA_HOME:-}" ]] || [[ ! -d "${JAVA_HOME:-}" ]]; then
+    if /usr/libexec/java_home &>/dev/null; then
+        export JAVA_HOME="$(/usr/libexec/java_home)"
+    fi
+fi
+
 echo "==> Building scrcpy native engine with ninja..."
 ninja -C "${ROOT_DIR}/build"
 

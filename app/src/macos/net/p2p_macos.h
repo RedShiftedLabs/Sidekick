@@ -1,5 +1,4 @@
-#ifndef SC_P2P_MACOS_H
-#define SC_P2P_MACOS_H
+#pragma once
 
 #include "common.h"
 #include "util/p2p_crypto.h"
@@ -10,17 +9,17 @@
 #define SC_P2P_DEFAULT_TIMEOUT_MS 20000
 
 struct sc_p2p_session {
-    uint32_t ipv4;       // host byte order (e.g. 192.168.49.1)
-    uint16_t tls_port;
-    uint8_t band;
-    uint8_t last_error_code; // SC_P2P_ERR_* from verified phone response on failure
-    bool associated_p2p;
-    int64_t ble_discover_ms;
-    int64_t ble_gatt_ms;
-    int64_t wifi_scan_ms;
-    int64_t wifi_join_ms;
-    int64_t dhcp_ready_ms;
-    int64_t total_ms;
+  uint32_t ipv4;       // host byte order (e.g. 192.168.49.1)
+  uint16_t tls_port;
+  uint8_t band;
+  uint8_t last_error_code; // SC_P2P_ERR_* from verified phone response on failure
+  bool associated_p2p;
+  int64_t ble_discover_ms;
+  int64_t ble_gatt_ms;
+  int64_t wifi_scan_ms;
+  int64_t wifi_join_ms;
+  int64_t dhcp_ready_ms;
+  int64_t total_ms;
 };
 
 /**
@@ -64,4 +63,3 @@ sc_p2p_macos_wifi_gateway_ipv4(uint32_t *out_ipv4);
 void
 sc_p2p_macos_teardown(struct sc_p2p_session *session);
 
-#endif

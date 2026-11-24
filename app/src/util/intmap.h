@@ -1,6 +1,4 @@
-#ifndef SC_ARRAYMAP_H
-#define SC_ARRAYMAP_H
-
+#pragma once
 #include "common.h"
 
 #include <stddef.h>
@@ -21,5 +19,3 @@ sc_intmap_find_entry(const struct sc_intmap_entry entries[], size_t len,
  */
 #define SC_INTMAP_FIND_ENTRY(MAP, KEY) \
     sc_intmap_find_entry(MAP, ARRAY_LEN(MAP), KEY)
-
-#endif

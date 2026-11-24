@@ -10,18 +10,18 @@
 
 #include "util/log.h"
 #include "util/net_intr.h"
-#include "util/p2p_macos.h"
+#include "macos/net/p2p_macos.h"
 #include "util/thread.h"
 #include "util/tick.h"
 #include "util/tls.h"
-#include "util/webrtc_bridge.h"
+#include "macos/net/webrtc_bridge.h"
 
-#define SC_HANDOVER_PROBE_TIMEOUT_MS 300
-#define SC_HANDOVER_CONNECT_TIMEOUT_MS 2500
-#define SC_HANDOVER_WATCHER_INTERVAL_MS 1000
+#define HANDOVER_PROBE_TIMEOUT_MS 300
+#define HANDOVER_CONNECT_TIMEOUT_MS 2500
+#define HANDOVER_WATCHER_INTERVAL_MS 1000
 
-struct sc_handover_proxy {
-    struct sc_handover_params params;
+struct handover_proxy {
+    struct handover_params params;
 
     // Sockets exposed to scrcpy (local client ends of socketpairs)
     sc_socket local_client_video;
@@ -43,7 +43,7 @@ struct sc_handover_proxy {
     uint16_t webrtc_port;
 
     // State & synchronization
-    atomic_int current_tier; // enum sc_handover_tier
+    atomic_int current_tier; // enum handover_tier
     atomic_bool stopped;
     atomic_bool in_handover;
     atomic_bool upstream_eof_flag;
@@ -68,7 +68,7 @@ struct sc_handover_proxy {
 };
 
 static void
-sc_handover_proxy_on_upstream_eof(struct sc_handover_proxy *hp, sc_socket sock) {
+handover_proxy_on_upstream_eof(struct handover_proxy *hp, sc_socket sock) {
     sc_mutex_lock(&hp->mutex);
     if (!atomic_load(&hp->stopped) && !atomic_load(&hp->in_handover)) {
         if (sock == hp->upstream_video || sock == hp->upstream_audio || sock == hp->upstream_control) {
@@ -81,7 +81,7 @@ sc_handover_proxy_on_upstream_eof(struct sc_handover_proxy *hp, sc_socket sock) 
 
 static int
 run_forwarder_video(void *data) {
-    struct sc_handover_proxy *hp = data;
+    struct handover_proxy *hp = data;
     uint8_t buf[65536];
 
     while (!atomic_load(&hp->stopped)) {
@@ -101,7 +101,7 @@ run_forwarder_video(void *data) {
 
         ssize_t r = net_recv(upstream, buf, sizeof(buf));
         if (r <= 0) {
-            sc_handover_proxy_on_upstream_eof(hp, upstream);
+            handover_proxy_on_upstream_eof(hp, upstream);
             continue;
         }
 
@@ -118,7 +118,7 @@ run_forwarder_video(void *data) {
 
 static int
 run_forwarder_audio(void *data) {
-    struct sc_handover_proxy *hp = data;
+    struct handover_proxy *hp = data;
     uint8_t buf[65536];
 
     while (!atomic_load(&hp->stopped)) {
@@ -138,7 +138,7 @@ run_forwarder_audio(void *data) {
 
         ssize_t r = net_recv(upstream, buf, sizeof(buf));
         if (r <= 0) {
-            sc_handover_proxy_on_upstream_eof(hp, upstream);
+            handover_proxy_on_upstream_eof(hp, upstream);
             continue;
         }
 
@@ -154,7 +154,7 @@ run_forwarder_audio(void *data) {
 
 static int
 run_forwarder_control_in(void *data) {
-    struct sc_handover_proxy *hp = data;
+    struct handover_proxy *hp = data;
     uint8_t buf[4096];
 
     while (!atomic_load(&hp->stopped)) {
@@ -174,7 +174,7 @@ run_forwarder_control_in(void *data) {
 
         ssize_t r = net_recv(upstream, buf, sizeof(buf));
         if (r <= 0) {
-            sc_handover_proxy_on_upstream_eof(hp, upstream);
+            handover_proxy_on_upstream_eof(hp, upstream);
             continue;
         }
 
@@ -190,7 +190,7 @@ run_forwarder_control_in(void *data) {
 
 static int
 run_forwarder_control_out(void *data) {
-    struct sc_handover_proxy *hp = data;
+    struct handover_proxy *hp = data;
     uint8_t buf[4096];
 
     while (!atomic_load(&hp->stopped)) {
@@ -213,13 +213,13 @@ run_forwarder_control_out(void *data) {
 }
 
 static bool
-probe_tier_1(struct sc_handover_proxy *hp) {
+probe_tier_1(struct handover_proxy *hp) {
     uint32_t loopback_ip = 0x7F000001;
     sc_socket s = net_socket();
     if (s == SC_SOCKET_NONE) {
         return false;
     }
-    bool ok = net_connect_timeout(s, loopback_ip, hp->params.port, SC_HANDOVER_PROBE_TIMEOUT_MS);
+    bool ok = net_connect_timeout(s, loopback_ip, hp->params.port, HANDOVER_PROBE_TIMEOUT_MS);
     net_close(s);
     if (ok) {
         return true;
@@ -232,18 +232,18 @@ probe_tier_1(struct sc_handover_proxy *hp) {
     if (s == SC_SOCKET_NONE) {
         return false;
     }
-    ok = net_connect_timeout(s, loopback_ip, hp->params.port, SC_HANDOVER_PROBE_TIMEOUT_MS);
+    ok = net_connect_timeout(s, loopback_ip, hp->params.port, HANDOVER_PROBE_TIMEOUT_MS);
     net_close(s);
     return ok;
 }
 
 static bool
-probe_tier_2(struct sc_handover_proxy *hp, uint32_t *out_addr) {
+probe_tier_2(struct handover_proxy *hp, uint32_t *out_addr) {
     uint32_t gw_ip = 0;
     if (sc_p2p_macos_wifi_gateway_ipv4(&gw_ip) && gw_ip != 0 && gw_ip != 0x7F000001) {
         sc_socket s = net_socket();
         if (s != SC_SOCKET_NONE) {
-            bool ok = net_connect_timeout(s, gw_ip, hp->params.port, SC_HANDOVER_PROBE_TIMEOUT_MS);
+            bool ok = net_connect_timeout(s, gw_ip, hp->params.port, HANDOVER_PROBE_TIMEOUT_MS);
             net_close(s);
             if (ok) {
                 if (out_addr) *out_addr = gw_ip;
@@ -254,7 +254,7 @@ probe_tier_2(struct sc_handover_proxy *hp, uint32_t *out_addr) {
     if (hp->params.configured_addr != 0 && hp->params.configured_addr != 0x7F000001) {
         sc_socket s = net_socket();
         if (s != SC_SOCKET_NONE) {
-            bool ok = net_connect_timeout(s, hp->params.configured_addr, hp->params.port, SC_HANDOVER_PROBE_TIMEOUT_MS);
+            bool ok = net_connect_timeout(s, hp->params.configured_addr, hp->params.port, HANDOVER_PROBE_TIMEOUT_MS);
             net_close(s);
             if (ok) {
                 if (out_addr) *out_addr = hp->params.configured_addr;
@@ -266,25 +266,25 @@ probe_tier_2(struct sc_handover_proxy *hp, uint32_t *out_addr) {
 }
 
 static bool
-connect_tier_mTLS(struct sc_handover_proxy *hp,
-                  enum sc_handover_tier tier,
+connect_tier_mTLS(struct handover_proxy *hp,
+                  enum handover_tier tier,
                   sc_socket *out_v,
                   sc_socket *out_a,
                   sc_socket *out_c) {
     uint32_t addr = 0;
     uint16_t port = hp->params.port;
 
-    if (tier == SC_HANDOVER_TIER_1_USB) {
+    if (tier == HANDOVER_TIER_1_USB) {
         addr = 0x7F000001;
         port = hp->params.port;
         int r = system("/opt/homebrew/bin/adb forward tcp:27183 tcp:27183 >/dev/null 2>&1 || adb forward tcp:27183 tcp:27183 >/dev/null 2>&1");
         (void) r;
-    } else if (tier == SC_HANDOVER_TIER_2_HOTSPOT) {
+    } else if (tier == HANDOVER_TIER_2_HOTSPOT) {
         if (!probe_tier_2(hp, &addr)) {
             return false;
         }
         port = hp->params.port;
-    } else if (tier == SC_HANDOVER_TIER_3_WEBRTC) {
+    } else if (tier == HANDOVER_TIER_3_WEBRTC) {
         if (!hp->webrtc_bridge) {
             struct sc_webrtc_config wcfg = {
                 .stun_server = SC_WEBRTC_DEFAULT_STUN,
@@ -316,7 +316,7 @@ connect_tier_mTLS(struct sc_handover_proxy *hp,
 
     if (hp->params.video) {
         v = sc_tls_connect_stream(hp->params.intr, addr, port, hp->params.tls_ctx,
-                                  SC_TLS_ROLE_VIDEO, SC_HANDOVER_CONNECT_TIMEOUT_MS);
+                                  SC_TLS_ROLE_VIDEO, HANDOVER_CONNECT_TIMEOUT_MS);
         if (v == SC_SOCKET_NONE) {
             goto fail;
         }
@@ -324,7 +324,7 @@ connect_tier_mTLS(struct sc_handover_proxy *hp,
 
     if (hp->params.audio) {
         a = sc_tls_connect_stream(hp->params.intr, addr, port, hp->params.tls_ctx,
-                                  SC_TLS_ROLE_AUDIO, SC_HANDOVER_CONNECT_TIMEOUT_MS);
+                                  SC_TLS_ROLE_AUDIO, HANDOVER_CONNECT_TIMEOUT_MS);
         if (a == SC_SOCKET_NONE) {
             goto fail;
         }
@@ -332,7 +332,7 @@ connect_tier_mTLS(struct sc_handover_proxy *hp,
 
     if (hp->params.control) {
         c = sc_tls_connect_stream(hp->params.intr, addr, port, hp->params.tls_ctx,
-                                  SC_TLS_ROLE_CONTROL, SC_HANDOVER_CONNECT_TIMEOUT_MS);
+                                  SC_TLS_ROLE_CONTROL, HANDOVER_CONNECT_TIMEOUT_MS);
         if (c == SC_SOCKET_NONE) {
             goto fail;
         }
@@ -351,8 +351,8 @@ fail:
 }
 
 bool
-sc_handover_proxy_trigger_handover(struct sc_handover_proxy *hp,
-                                   enum sc_handover_tier target_tier) {
+handover_proxy_trigger_handover(struct handover_proxy *hp,
+                                   enum handover_tier target_tier) {
     if (atomic_load(&hp->stopped)) {
         return false;
     }
@@ -362,7 +362,7 @@ sc_handover_proxy_trigger_handover(struct sc_handover_proxy *hp,
         return false;
     }
 
-    enum sc_handover_tier old_tier = atomic_load(&hp->current_tier);
+    enum handover_tier old_tier = atomic_load(&hp->current_tier);
     if (target_tier == old_tier && !atomic_load(&hp->upstream_eof_flag)) {
         atomic_store(&hp->in_handover, false);
         return true;
@@ -370,8 +370,8 @@ sc_handover_proxy_trigger_handover(struct sc_handover_proxy *hp,
 
     LOGI("[Handover Proxy] Connecting new upstream streams on Tier %d (%s)...",
          (int) target_tier,
-         target_tier == SC_HANDOVER_TIER_1_USB ? "Wired USB" :
-         target_tier == SC_HANDOVER_TIER_2_HOTSPOT ? "5 GHz Hotspot" : "WebRTC");
+         target_tier == HANDOVER_TIER_1_USB ? "Wired USB" :
+         target_tier == HANDOVER_TIER_2_HOTSPOT ? "5 GHz Hotspot" : "WebRTC");
 
     sc_socket new_v = SC_SOCKET_NONE;
     sc_socket new_a = SC_SOCKET_NONE;
@@ -447,14 +447,14 @@ sc_handover_proxy_trigger_handover(struct sc_handover_proxy *hp,
     if (old_c != SC_SOCKET_NONE) { net_interrupt(old_c); net_close(old_c); }
 
     // If leaving Tier 3, tear down WebRTC bridge to conserve power
-    if (target_tier != SC_HANDOVER_TIER_3_WEBRTC && hp->webrtc_bridge) {
+    if (target_tier != HANDOVER_TIER_3_WEBRTC && hp->webrtc_bridge) {
         sc_webrtc_bridge_destroy(hp->webrtc_bridge);
         hp->webrtc_bridge = NULL;
         hp->webrtc_port = 0;
     }
 
     // Show native macOS HUD pill
-    sc_ui_macos_show_handover_hud(target_tier);
+    ui_macos_show_handover_hud(target_tier);
     LOGI("[Handover Proxy] Handover complete! Switched from Tier %d -> Tier %d",
          (int) old_tier, (int) target_tier);
 
@@ -464,11 +464,11 @@ sc_handover_proxy_trigger_handover(struct sc_handover_proxy *hp,
 
 static int
 run_watcher(void *data) {
-    struct sc_handover_proxy *hp = data;
+    struct handover_proxy *hp = data;
 
     while (!atomic_load(&hp->stopped)) {
         sc_mutex_lock(&hp->mutex);
-        sc_tick deadline = sc_tick_now() + SC_TICK_FROM_MS(SC_HANDOVER_WATCHER_INTERVAL_MS);
+        sc_tick deadline = sc_tick_now() + SC_TICK_FROM_MS(HANDOVER_WATCHER_INTERVAL_MS);
         while (!atomic_load(&hp->stopped) && !atomic_load(&hp->upstream_eof_flag)) {
             if (!sc_cond_timedwait(&hp->cond_watcher, &hp->mutex, deadline)) {
                 break; // timeout reached
@@ -480,25 +480,25 @@ run_watcher(void *data) {
             break;
         }
 
-        enum sc_handover_tier cur = atomic_load(&hp->current_tier);
+        enum handover_tier cur = atomic_load(&hp->current_tier);
         bool upstream_dead = atomic_load(&hp->upstream_eof_flag);
 
         // Priority 1: Check Tier 1 promote
-        if (cur != SC_HANDOVER_TIER_1_USB) {
+        if (cur != HANDOVER_TIER_1_USB) {
             if (probe_tier_1(hp)) {
                 LOGI("[Handover Watcher] Tier 1 (USB) detected; promoting from Tier %d -> Tier 1", (int) cur);
-                if (sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_1_USB)) {
+                if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_1_USB)) {
                     continue;
                 }
             }
         }
 
         // Priority 2: If on Tier 3, check Tier 2 promote
-        if (cur == SC_HANDOVER_TIER_3_WEBRTC) {
+        if (cur == HANDOVER_TIER_3_WEBRTC) {
             uint32_t gw_ip = 0;
             if (probe_tier_2(hp, &gw_ip)) {
                 LOGI("[Handover Watcher] Tier 2 (Hotspot) detected; promoting from Tier 3 -> Tier 2");
-                if (sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_2_HOTSPOT)) {
+                if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_2_HOTSPOT)) {
                     continue;
                 }
             }
@@ -509,24 +509,24 @@ run_watcher(void *data) {
             LOGW("[Handover Watcher] Active upstream link on Tier %d failed; attempting demotion...", (int) cur);
             bool recovered = false;
 
-            if (cur != SC_HANDOVER_TIER_1_USB && probe_tier_1(hp)) {
-                if (sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_1_USB)) {
+            if (cur != HANDOVER_TIER_1_USB && probe_tier_1(hp)) {
+                if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_1_USB)) {
                     recovered = true;
                 }
             }
 
-            if (!recovered && cur != SC_HANDOVER_TIER_2_HOTSPOT) {
+            if (!recovered && cur != HANDOVER_TIER_2_HOTSPOT) {
                 uint32_t gw_ip = 0;
                 if (probe_tier_2(hp, &gw_ip)) {
-                    if (sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_2_HOTSPOT)) {
+                    if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_2_HOTSPOT)) {
                         recovered = true;
                     }
                 }
             }
 
-            if (!recovered && cur != SC_HANDOVER_TIER_3_WEBRTC) {
+            if (!recovered && cur != HANDOVER_TIER_3_WEBRTC) {
                 LOGI("[Handover Watcher] Demoting to Tier 3 (WebRTC DataChannel)...");
-                if (sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_3_WEBRTC)) {
+                if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_3_WEBRTC)) {
                     recovered = true;
                 }
             }
@@ -539,16 +539,16 @@ run_watcher(void *data) {
                     sc_cond_timedwait(&hp->cond_watcher, &hp->mutex, retry_deadline);
                     sc_mutex_unlock(&hp->mutex);
 
-                    if (probe_tier_1(hp) && sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_1_USB)) {
+                    if (probe_tier_1(hp) && handover_proxy_trigger_handover(hp, HANDOVER_TIER_1_USB)) {
                         recovered = true;
                         break;
                     }
                     uint32_t gw = 0;
-                    if (probe_tier_2(hp, &gw) && sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_2_HOTSPOT)) {
+                    if (probe_tier_2(hp, &gw) && handover_proxy_trigger_handover(hp, HANDOVER_TIER_2_HOTSPOT)) {
                         recovered = true;
                         break;
                     }
-                    if (sc_handover_proxy_trigger_handover(hp, SC_HANDOVER_TIER_3_WEBRTC)) {
+                    if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_3_WEBRTC)) {
                         recovered = true;
                         break;
                     }
@@ -581,12 +581,12 @@ run_watcher(void *data) {
     return 0;
 }
 
-struct sc_handover_proxy *
-sc_handover_proxy_create(const struct sc_handover_params *params) {
+struct handover_proxy *
+handover_proxy_create(const struct handover_params *params) {
     assert(params);
     assert(params->tls_ctx);
 
-    struct sc_handover_proxy *hp = calloc(1, sizeof(*hp));
+    struct handover_proxy *hp = calloc(1, sizeof(*hp));
     if (!hp) {
         LOG_OOM();
         return NULL;
@@ -610,7 +610,7 @@ sc_handover_proxy_create(const struct sc_handover_params *params) {
     hp->upstream_audio = SC_SOCKET_NONE;
     hp->upstream_control = SC_SOCKET_NONE;
 
-    atomic_init(&hp->current_tier, SC_HANDOVER_TIER_NONE);
+    atomic_init(&hp->current_tier, HANDOVER_TIER_NONE);
     atomic_init(&hp->stopped, false);
     atomic_init(&hp->in_handover, false);
     atomic_init(&hp->upstream_eof_flag, false);
@@ -652,11 +652,11 @@ sc_handover_proxy_create(const struct sc_handover_params *params) {
 }
 
 bool
-sc_handover_proxy_start(struct sc_handover_proxy *hp,
+handover_proxy_start(struct handover_proxy *hp,
                         sc_socket *out_video,
                         sc_socket *out_audio,
                         sc_socket *out_control,
-                        enum sc_handover_tier *out_initial_tier) {
+                        enum handover_tier *out_initial_tier) {
     assert(hp);
 
     if (hp->params.video) {
@@ -678,37 +678,37 @@ sc_handover_proxy_start(struct sc_handover_proxy *hp,
         }
     }
 
-    enum sc_handover_tier established_tier = SC_HANDOVER_TIER_NONE;
+    enum handover_tier established_tier = HANDOVER_TIER_NONE;
     sc_socket v = SC_SOCKET_NONE, a = SC_SOCKET_NONE, c = SC_SOCKET_NONE;
 
     if (probe_tier_1(hp)) {
         LOGI("[Handover Proxy] Attempting initial connection on Tier 1 (USB)...");
-        if (connect_tier_mTLS(hp, SC_HANDOVER_TIER_1_USB, &v, &a, &c)) {
-            established_tier = SC_HANDOVER_TIER_1_USB;
+        if (connect_tier_mTLS(hp, HANDOVER_TIER_1_USB, &v, &a, &c)) {
+            established_tier = HANDOVER_TIER_1_USB;
             LOGI("[Handover Proxy] Connected initial streams on Tier 1 (USB)");
         }
     }
 
-    if (established_tier == SC_HANDOVER_TIER_NONE) {
+    if (established_tier == HANDOVER_TIER_NONE) {
         uint32_t addr = 0;
         if (probe_tier_2(hp, &addr)) {
             LOGI("[Handover Proxy] Attempting initial connection on Tier 2 (Hotspot)...");
-            if (connect_tier_mTLS(hp, SC_HANDOVER_TIER_2_HOTSPOT, &v, &a, &c)) {
-                established_tier = SC_HANDOVER_TIER_2_HOTSPOT;
+            if (connect_tier_mTLS(hp, HANDOVER_TIER_2_HOTSPOT, &v, &a, &c)) {
+                established_tier = HANDOVER_TIER_2_HOTSPOT;
                 LOGI("[Handover Proxy] Connected initial streams on Tier 2 (Hotspot)");
             }
         }
     }
 
-    if (established_tier == SC_HANDOVER_TIER_NONE) {
+    if (established_tier == HANDOVER_TIER_NONE) {
         LOGI("[Handover Proxy] Attempting initial connection on Tier 3 (WebRTC DataChannel)...");
-        if (connect_tier_mTLS(hp, SC_HANDOVER_TIER_3_WEBRTC, &v, &a, &c)) {
-            established_tier = SC_HANDOVER_TIER_3_WEBRTC;
+        if (connect_tier_mTLS(hp, HANDOVER_TIER_3_WEBRTC, &v, &a, &c)) {
+            established_tier = HANDOVER_TIER_3_WEBRTC;
             LOGI("[Handover Proxy] Connected initial streams on Tier 3 (WebRTC DataChannel)");
         }
     }
 
-    if (established_tier == SC_HANDOVER_TIER_NONE) {
+    if (established_tier == HANDOVER_TIER_NONE) {
         LOGE("[Handover Proxy] Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot, Tier 3 WebRTC)");
         return false;
     }
@@ -760,19 +760,19 @@ sc_handover_proxy_start(struct sc_handover_proxy *hp,
     if (out_control) *out_control = hp->local_client_control;
     if (out_initial_tier) *out_initial_tier = established_tier;
 
-    sc_ui_macos_show_handover_hud(established_tier);
+    ui_macos_show_handover_hud(established_tier);
 
     return true;
 }
 
-enum sc_handover_tier
-sc_handover_proxy_get_current_tier(struct sc_handover_proxy *hp) {
+enum handover_tier
+handover_proxy_get_current_tier(struct handover_proxy *hp) {
     assert(hp);
     return atomic_load(&hp->current_tier);
 }
 
 void
-sc_handover_proxy_stop(struct sc_handover_proxy *hp) {
+handover_proxy_stop(struct handover_proxy *hp) {
     if (!hp || atomic_load(&hp->stopped)) {
         return;
     }
@@ -829,12 +829,12 @@ sc_handover_proxy_stop(struct sc_handover_proxy *hp) {
 }
 
 void
-sc_handover_proxy_destroy(struct sc_handover_proxy *hp) {
+handover_proxy_destroy(struct handover_proxy *hp) {
     if (!hp) {
         return;
     }
 
-    sc_handover_proxy_stop(hp);
+    handover_proxy_stop(hp);
 
     if (hp->local_server_video != SC_SOCKET_NONE) {
         net_close(hp->local_server_video);

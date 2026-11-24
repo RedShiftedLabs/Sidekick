@@ -1,6 +1,4 @@
-#ifndef SC_PROCESS_H
-#define SC_PROCESS_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -159,5 +157,3 @@ sc_process_observer_join(struct sc_process_observer *observer);
  */
 void
 sc_process_observer_destroy(struct sc_process_observer *observer);
-
-#endif

@@ -1,6 +1,4 @@
-#ifndef SC_TERM_H
-#define SC_TERM_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -36,5 +34,3 @@ sc_term_save_title(void);
  */
 void
 sc_term_restore_title(void);
-
-#endif

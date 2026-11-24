@@ -1,5 +1,4 @@
-#ifndef SC_WEBRTC_BRIDGE_H
-#define SC_WEBRTC_BRIDGE_H
+#pragma once
 
 #include "common.h"
 #include <stdbool.h>
@@ -43,4 +42,3 @@ sc_webrtc_bridge_start(struct sc_webrtc_bridge *bridge, uint16_t *out_port);
 void
 sc_webrtc_bridge_destroy(struct sc_webrtc_bridge *bridge);
 
-#endif

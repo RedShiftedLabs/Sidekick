@@ -1,6 +1,4 @@
-#ifndef SC_MEMORY_H
-#define SC_MEMORY_H
-
+#pragma once
 #include <stddef.h>
 
 /**
@@ -11,5 +9,3 @@
  */
 void *
 sc_allocarray(size_t nmemb, size_t size);
-
-#endif

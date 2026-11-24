@@ -12,7 +12,7 @@
 #include "util/log.h"
 #include "util/sdl.h"
 #ifdef __APPLE__
-# include "util/ui_macos.h"
+# include "macos/ui/ui_macos.h"
 #endif
 
 #define DISPLAY_MARGINS 96
@@ -26,7 +26,7 @@ configure_macos_window(struct sc_screen *screen) {
         return;
     }
     const char *title = SDL_GetWindowTitle(screen->window);
-    sc_ui_macos_configure_window(screen->window, screen->controller, title);
+    ui_macos_configure_window(screen->window, screen->controller, title);
 }
 #else
 static inline void
@@ -387,7 +387,7 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
     }
 
 #ifdef __APPLE__
-    sc_ui_macos_update_window(screen->window);
+    ui_macos_update_window(screen->window);
 #endif
 
     if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
@@ -689,7 +689,7 @@ sc_screen_init(struct sc_screen *screen,
             LOGW("Could not set window icon: %s", SDL_GetError());
         }
 #else
-        sc_ui_macos_apply_app_icon();
+        ui_macos_apply_app_icon();
 #endif
 
         if (!params->video) {

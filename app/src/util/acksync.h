@@ -1,6 +1,4 @@
-#ifndef SC_ACK_SYNC_H
-#define SC_ACK_SYNC_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -65,5 +63,3 @@ sc_acksync_wait(struct sc_acksync *as, uint64_t ack, sc_tick deadline);
  */
 void
 sc_acksync_interrupt(struct sc_acksync *as);
-
-#endif

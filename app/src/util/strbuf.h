@@ -1,6 +1,4 @@
-#ifndef SC_STRBUF_H
-#define SC_STRBUF_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -74,5 +72,3 @@ sc_strbuf_append_str_truncate_utf8(struct sc_strbuf *buf, const char *utf8,
  */
 void
 sc_strbuf_shrink(struct sc_strbuf *buf);
-
-#endif

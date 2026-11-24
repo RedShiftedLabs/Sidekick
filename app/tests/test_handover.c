@@ -8,7 +8,10 @@
 #include "util/log.h"
 #include "util/net.h"
 #include "util/handover_proxy.h"
-#include "util/ui_macos.h"
+#include "util/thread.h"
+#include "util/tick.h"
+#include <SDL3/SDL_timer.h>
+#include "macos/ui/ui_macos.h"
 #include "controller.h"
 
 bool
@@ -57,30 +60,30 @@ test_socketpair_bidirectional(void) {
 static void
 test_tier_priority_promotion(void) {
     // Priority order: Tier 1 > Tier 2 > Tier 3
-    assert(SC_HANDOVER_TIER_1_USB < SC_HANDOVER_TIER_2_HOTSPOT);
-    assert(SC_HANDOVER_TIER_2_HOTSPOT < SC_HANDOVER_TIER_3_WEBRTC);
+    assert(HANDOVER_TIER_1_USB < HANDOVER_TIER_2_HOTSPOT);
+    assert(HANDOVER_TIER_2_HOTSPOT < HANDOVER_TIER_3_WEBRTC);
 
-    enum sc_handover_tier current = SC_HANDOVER_TIER_3_WEBRTC;
+    enum handover_tier current = HANDOVER_TIER_3_WEBRTC;
 
     // Auto-promote: Tier 3 -> Tier 2 if Hotspot is detected
     bool tier2_detected = true;
     bool tier1_detected = false;
-    if (current == SC_HANDOVER_TIER_3_WEBRTC && tier2_detected && !tier1_detected) {
-        current = SC_HANDOVER_TIER_2_HOTSPOT;
+    if (current == HANDOVER_TIER_3_WEBRTC && tier2_detected && !tier1_detected) {
+        current = HANDOVER_TIER_2_HOTSPOT;
     }
-    assert(current == SC_HANDOVER_TIER_2_HOTSPOT);
+    assert(current == HANDOVER_TIER_2_HOTSPOT);
 
     // Auto-promote: Tier 2 -> Tier 1 if USB is detected
     tier1_detected = true;
     if (tier1_detected) {
-        current = SC_HANDOVER_TIER_1_USB;
+        current = HANDOVER_TIER_1_USB;
     }
-    assert(current == SC_HANDOVER_TIER_1_USB);
+    assert(current == HANDOVER_TIER_1_USB);
 }
 
 static void
 test_tier_demotion_and_disconnect(void) {
-    enum sc_handover_tier current = SC_HANDOVER_TIER_1_USB;
+    enum handover_tier current = HANDOVER_TIER_1_USB;
 
     // Simulate USB unplugged (Tier 1 lost) -> Demote to Tier 2 (Hotspot available)
     bool usb_available = false;
@@ -88,25 +91,25 @@ test_tier_demotion_and_disconnect(void) {
     bool webrtc_available = true;
 
     if (!usb_available && hotspot_available) {
-        current = SC_HANDOVER_TIER_2_HOTSPOT;
+        current = HANDOVER_TIER_2_HOTSPOT;
     }
-    assert(current == SC_HANDOVER_TIER_2_HOTSPOT);
+    assert(current == HANDOVER_TIER_2_HOTSPOT);
 
     // Simulate Hotspot dropped (Tier 2 lost) -> Demote to Tier 3 (WebRTC)
     hotspot_available = false;
     if (!hotspot_available && webrtc_available) {
-        current = SC_HANDOVER_TIER_3_WEBRTC;
+        current = HANDOVER_TIER_3_WEBRTC;
     }
-    assert(current == SC_HANDOVER_TIER_3_WEBRTC);
+    assert(current == HANDOVER_TIER_3_WEBRTC);
 
     // Disconnect condition: i not in {1, 2, 3}
     webrtc_available = false;
     bool disconnected = false;
     if (!usb_available && !hotspot_available && !webrtc_available) {
-        current = SC_HANDOVER_TIER_NONE;
+        current = HANDOVER_TIER_NONE;
         disconnected = true;
     }
-    assert(current == SC_HANDOVER_TIER_NONE);
+    assert(current == HANDOVER_TIER_NONE);
     assert(disconnected);
 }
 
@@ -181,9 +184,112 @@ test_handover_proxy_socket_decoupling(void) {
 static void
 test_hud_tier_notifications(void) {
     // Calling HUD functions for all 3 tiers must not crash or leak
-    sc_ui_macos_show_handover_hud(SC_HANDOVER_TIER_1_USB);
-    sc_ui_macos_show_handover_hud(SC_HANDOVER_TIER_2_HOTSPOT);
-    sc_ui_macos_show_handover_hud(SC_HANDOVER_TIER_3_WEBRTC);
+    ui_macos_show_handover_hud(HANDOVER_TIER_1_USB);
+    ui_macos_show_handover_hud(HANDOVER_TIER_2_HOTSPOT);
+    ui_macos_show_handover_hud(HANDOVER_TIER_3_WEBRTC);
+}
+
+struct signal_helper {
+    sc_mutex mutex;
+    sc_cond cond;
+    bool ready;
+};
+
+static int
+run_signaler(void *data) {
+    struct signal_helper *sh = data;
+    SDL_Delay(20);
+    sc_mutex_lock(&sh->mutex);
+    sh->ready = true;
+    sc_cond_signal(&sh->cond);
+    sc_mutex_unlock(&sh->mutex);
+    return 0;
+}
+
+static void
+test_cond_timedwait(void) {
+    sc_mutex mutex;
+    bool ok = sc_mutex_init(&mutex);
+    assert(ok);
+
+    sc_cond cond;
+    ok = sc_cond_init(&cond);
+    assert(ok);
+
+    sc_mutex_lock(&mutex);
+
+    // Case 1: Deadline in the past should return false immediately
+    sc_tick past = sc_tick_now() - SC_TICK_FROM_MS(100);
+    bool signaled = sc_cond_timedwait(&cond, &mutex, past);
+    assert(!signaled);
+
+    // Case 2: Deadline at current time should return false immediately
+    sc_tick now = sc_tick_now();
+    signaled = sc_cond_timedwait(&cond, &mutex, now);
+    assert(!signaled);
+
+    // Case 3: Short timeout (15ms) should time out cleanly without assert failure
+    sc_tick future = sc_tick_now() + SC_TICK_FROM_MS(15);
+    signaled = sc_cond_timedwait(&cond, &mutex, future);
+    assert(!signaled);
+
+    sc_mutex_unlock(&mutex);
+
+    // Case 4: Signaled before deadline
+    struct signal_helper sh;
+    ok = sc_mutex_init(&sh.mutex);
+    assert(ok);
+    ok = sc_cond_init(&sh.cond);
+    assert(ok);
+    sh.ready = false;
+
+    sc_thread thread;
+    ok = sc_thread_create(&thread, run_signaler, "test-signal", &sh);
+    assert(ok);
+
+    sc_mutex_lock(&sh.mutex);
+    sc_tick deadline = sc_tick_now() + SC_TICK_FROM_MS(1000);
+    while (!sh.ready) {
+        signaled = sc_cond_timedwait(&sh.cond, &sh.mutex, deadline);
+        if (!signaled) {
+            break;
+        }
+    }
+    assert(sh.ready);
+    assert(signaled);
+    sc_mutex_unlock(&sh.mutex);
+
+    sc_thread_join(&thread, NULL);
+    sc_cond_destroy(&sh.cond);
+    sc_mutex_destroy(&sh.mutex);
+
+    // Case 5: Large deadline clamping (INT64_MAX) with signal
+    ok = sc_mutex_init(&sh.mutex);
+    assert(ok);
+    ok = sc_cond_init(&sh.cond);
+    assert(ok);
+    sh.ready = false;
+
+    ok = sc_thread_create(&thread, run_signaler, "test-sig-max", &sh);
+    assert(ok);
+
+    sc_mutex_lock(&sh.mutex);
+    while (!sh.ready) {
+        signaled = sc_cond_timedwait(&sh.cond, &sh.mutex, INT64_MAX);
+        if (!signaled) {
+            break;
+        }
+    }
+    assert(sh.ready);
+    assert(signaled);
+    sc_mutex_unlock(&sh.mutex);
+
+    sc_thread_join(&thread, NULL);
+    sc_cond_destroy(&sh.cond);
+    sc_mutex_destroy(&sh.mutex);
+
+    sc_cond_destroy(&cond);
+    sc_mutex_destroy(&mutex);
 }
 
 int main(int argc, char *argv[]) {
@@ -195,6 +301,7 @@ int main(int argc, char *argv[]) {
     test_tier_demotion_and_disconnect();
     test_handover_proxy_socket_decoupling();
     test_hud_tier_notifications();
+    test_cond_timedwait();
 
     return 0;
 }

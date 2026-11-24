@@ -1,6 +1,4 @@
-#ifndef SC_AUDIOBUF_H
-#define SC_AUDIOBUF_H
-
+#pragma once
 #include "common.h"
 
 #include <assert.h>
@@ -65,5 +63,3 @@ sc_audiobuf_can_read(struct sc_audiobuf *buf) {
     uint32_t tail = atomic_load_explicit(&buf->tail, memory_order_acquire);
     return (buf->alloc_size + head - tail) % buf->alloc_size;
 }
-
-#endif

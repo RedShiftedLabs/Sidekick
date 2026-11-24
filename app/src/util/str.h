@@ -1,6 +1,4 @@
-#ifndef SC_STR_H
-#define SC_STR_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -128,5 +126,3 @@ sc_str_remove_trailing_cr(char *s, size_t len);
  */
 char *
 sc_str_to_hex_string(const uint8_t *data, size_t len);
-
-#endif

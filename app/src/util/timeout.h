@@ -1,6 +1,4 @@
-#ifndef SC_TIMEOUT_H
-#define SC_TIMEOUT_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -39,5 +37,3 @@ sc_timeout_stop(struct sc_timeout *timeout);
 
 void
 sc_timeout_join(struct sc_timeout *timeout);
-
-#endif

@@ -1,6 +1,4 @@
-#ifndef SC_BINARY_H
-#define SC_BINARY_H
-
+#pragma once
 #include "common.h"
 
 #include <assert.h>
@@ -91,5 +89,3 @@ sc_float_to_i16fp(float f) {
     }
     return (int16_t) i;
 }
-
-#endif

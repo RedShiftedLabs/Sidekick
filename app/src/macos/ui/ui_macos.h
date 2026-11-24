@@ -1,0 +1,38 @@
+#pragma once
+
+#include "common.h"
+#include <SDL3/SDL.h>
+
+struct sc_controller;
+
+enum handover_tier {
+    HANDOVER_TIER_NONE = 0,
+    HANDOVER_TIER_1_USB = 1,
+    HANDOVER_TIER_2_HOTSPOT = 2,
+    HANDOVER_TIER_3_WEBRTC = 3,
+};
+
+typedef enum handover_tier sc_handover_tier;
+#define SC_HANDOVER_TIER_NONE HANDOVER_TIER_NONE
+#define SC_HANDOVER_TIER_1_USB HANDOVER_TIER_1_USB
+#define SC_HANDOVER_TIER_2_HOTSPOT HANDOVER_TIER_2_HOTSPOT
+#define SC_HANDOVER_TIER_3_WEBRTC HANDOVER_TIER_3_WEBRTC
+
+void
+ui_macos_configure_window(SDL_Window *window,
+                          struct sc_controller *controller,
+                          const char *title);
+
+void
+ui_macos_update_window(SDL_Window *window);
+
+void
+ui_macos_apply_app_icon(void);
+
+void
+ui_macos_show_handover_hud(enum handover_tier tier);
+
+#define sc_ui_macos_configure_window ui_macos_configure_window
+#define sc_ui_macos_update_window ui_macos_update_window
+#define sc_ui_macos_apply_app_icon ui_macos_apply_app_icon
+#define sc_ui_macos_show_handover_hud ui_macos_show_handover_hud

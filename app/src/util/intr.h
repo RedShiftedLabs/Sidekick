@@ -1,6 +1,4 @@
-#ifndef SC_INTR_H
-#define SC_INTR_H
-
+#pragma once
 #include "common.h"
 
 #include <stdatomic.h>
@@ -74,5 +72,3 @@ sc_intr_is_interrupted(struct sc_intr *intr) {
  */
 void
 sc_intr_destroy(struct sc_intr *intr);
-
-#endif

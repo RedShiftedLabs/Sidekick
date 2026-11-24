@@ -8,7 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "util/webrtc_bridge.h"
+#include "macos/net/webrtc_bridge.h"
 
 static void
 test_webrtc_bridge_create_destroy(void) {

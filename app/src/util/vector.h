@@ -1,6 +1,4 @@
-#ifndef SC_VECTOR_H
-#define SC_VECTOR_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -537,5 +535,3 @@ sc_char_array_move(char *array, size_t idx, size_t count, size_t target)
     } \
     idx; \
 })
-
-#endif

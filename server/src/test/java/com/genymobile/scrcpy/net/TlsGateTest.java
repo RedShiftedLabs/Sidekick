@@ -23,299 +23,299 @@ import javax.net.ssl.X509TrustManager;
 
 public class TlsGateTest {
 
-    private static final char[] PASS = "testpass".toCharArray();
+  private static final char[] PASS = "testpass".toCharArray();
 
-    private static final TlsGate.Log NOOP_LOG = new TlsGate.Log() {
+  private static final TlsGate.Log NOOP_LOG = new TlsGate.Log() {
+    @Override
+    public void info(String message) {
+    }
+
+    @Override
+    public void warn(String message) {
+    }
+
+    @Override
+    public void error(String message, Throwable t) {
+    }
+  };
+
+  @Rule
+  public TemporaryFolder tmp = new TemporaryFolder();
+
+  private File generatePkcs12(String name) throws Exception {
+    File p12 = new File(tmp.getRoot(), name + ".p12");
+    String keytool = System.getProperty("java.home") + File.separator + "bin" + File.separator + "keytool";
+    ProcessBuilder pb = new ProcessBuilder(
+      keytool, "-genkeypair",
+      "-alias", name,
+      "-keyalg", "EC",
+      "-groupname", "secp256r1",
+      "-dname", "CN=" + name,
+      "-validity", "1",
+      "-storetype", "PKCS12",
+      "-keystore", p12.getAbsolutePath(),
+      "-storepass", new String(PASS),
+      "-keypass", new String(PASS)
+    );
+    pb.redirectErrorStream(true);
+    Process proc = pb.start();
+    try (InputStream in = proc.getInputStream()) {
+      byte[] buf = new byte[1024];
+      while (in.read(buf) != -1) {
+        // drain
+      }
+    }
+    int exit = proc.waitFor();
+    Assert.assertEquals("keytool failed", 0, exit);
+    return p12;
+  }
+
+  private String getSpkiHex(File p12, String alias) throws Exception {
+    KeyStore ks = KeyStore.getInstance("PKCS12");
+    try (InputStream in = new FileInputStream(p12)) {
+      ks.load(in, PASS);
+    }
+    X509Certificate cert = (X509Certificate) ks.getCertificate(alias);
+    return TlsGate.toHex(TlsGate.spkiSha256(cert));
+  }
+
+  private SSLSocket connectClient(int port, File clientP12) throws Exception {
+    KeyStore ks = KeyStore.getInstance("PKCS12");
+    try (InputStream in = new FileInputStream(clientP12)) {
+      ks.load(in, PASS);
+    }
+    KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    kmf.init(ks, PASS);
+
+    TrustManager[] trustAll = new TrustManager[] {
+      new X509TrustManager() {
         @Override
-        public void info(String message) {
+        public void checkClientTrusted(X509Certificate[] chain, String authType) {
         }
 
         @Override
-        public void warn(String message) {
+        public void checkServerTrusted(X509Certificate[] chain, String authType) {
         }
 
         @Override
-        public void error(String message, Throwable t) {
+        public X509Certificate[] getAcceptedIssuers() {
+          return new X509Certificate[0];
         }
+      }
     };
 
-    @Rule
-    public TemporaryFolder tmp = new TemporaryFolder();
+    SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+    ctx.init(kmf.getKeyManagers(), trustAll, null);
+    SSLSocket sock = (SSLSocket) ctx.getSocketFactory().createSocket("127.0.0.1", port);
+    sock.setEnabledProtocols(new String[] {"TLSv1.3"});
+    sock.setSoTimeout(3000);
+    return sock;
+  }
 
-    private File generatePkcs12(String name) throws Exception {
-        File p12 = new File(tmp.getRoot(), name + ".p12");
-        String keytool = System.getProperty("java.home") + File.separator + "bin" + File.separator + "keytool";
-        ProcessBuilder pb = new ProcessBuilder(
-                keytool, "-genkeypair",
-                "-alias", name,
-                "-keyalg", "EC",
-                "-groupname", "secp256r1",
-                "-dname", "CN=" + name,
-                "-validity", "1",
-                "-storetype", "PKCS12",
-                "-keystore", p12.getAbsolutePath(),
-                "-storepass", new String(PASS),
-                "-keypass", new String(PASS)
-        );
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        try (InputStream in = proc.getInputStream()) {
-            byte[] buf = new byte[1024];
-            while (in.read(buf) != -1) {
-                // drain
-            }
-        }
-        int exit = proc.waitFor();
-        Assert.assertEquals("keytool failed", 0, exit);
-        return p12;
+  private void writeFile(File f, String content) throws IOException {
+    try (OutputStream out = new FileOutputStream(f)) {
+      out.write(content.getBytes(StandardCharsets.UTF_8));
     }
+  }
 
-    private String getSpkiHex(File p12, String alias) throws Exception {
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (InputStream in = new FileInputStream(p12)) {
-            ks.load(in, PASS);
+  @Test
+  public void testPinnedClientAcceptedAndUnpairedAndPlaintextRejected() throws Exception {
+    File serverP12 = generatePkcs12("server");
+    File goodClientP12 = generatePkcs12("good");
+    File badClientP12 = generatePkcs12("bad");
+
+    String goodFp = getSpkiHex(goodClientP12, "good");
+    File clientsFile = new File(tmp.getRoot(), "clients.txt");
+    writeFile(clientsFile, goodFp + " my-mac\n");
+
+    File armedFile = new File(tmp.getRoot(), "armed");
+    writeFile(armedFile, "1\n");
+
+    try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
+      gate.rateLimitLoopback = true;
+      int port = gate.getLocalPort();
+
+      // 1. Plaintext TCP client must be rejected quickly and never reach readyQueue
+      try (Socket plain = new Socket("127.0.0.1", port)) {
+        plain.setSoTimeout(3000);
+        plain.getOutputStream().write("GET / HTTP/1.1\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        plain.getOutputStream().flush();
+        try {
+          int b = plain.getInputStream().read();
+          // Server either closes immediately (-1) or sends a TLS alert then closes
+          if (b != -1) {
+            byte[] drain = new byte[64];
+            plain.getInputStream().read(drain);
+          }
+        } catch (IOException expected) {
+          // Connection reset is also expected
         }
-        X509Certificate cert = (X509Certificate) ks.getCertificate(alias);
-        return TlsGate.toHex(TlsGate.spkiSha256(cert));
-    }
+      }
+      Assert.assertNull(gate.poll(200));
 
-    private SSLSocket connectClient(int port, File clientP12) throws Exception {
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (InputStream in = new FileInputStream(clientP12)) {
-            ks.load(in, PASS);
+      // 2. Unpaired TLS client cert must be rejected
+      try (SSLSocket bad = connectClient(port, badClientP12)) {
+        try {
+          bad.startHandshake();
+          bad.getOutputStream().write(TlsGate.ROLE_VIDEO);
+          bad.getOutputStream().flush();
+          int r = bad.getInputStream().read();
+          Assert.assertEquals(-1, r);
+        } catch (IOException expected) {
+          // Handshake alert expected
         }
-        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        kmf.init(ks, PASS);
+      }
+      Assert.assertNull(gate.poll(200));
 
-        TrustManager[] trustAll = new TrustManager[] {
-            new X509TrustManager() {
-                @Override
-                public void checkClientTrusted(X509Certificate[] chain, String authType) {
-                }
+      // 3. Pinned client cert must be accepted and deliver role
+      try (SSLSocket good = connectClient(port, goodClientP12)) {
+        good.startHandshake();
+        good.getOutputStream().write(TlsGate.ROLE_CONTROL);
+        good.getOutputStream().flush();
 
-                @Override
-                public void checkServerTrusted(X509Certificate[] chain, String authType) {
-                }
+        TlsGate.Peer peer = gate.poll(3000);
+        Assert.assertNotNull("Expected paired peer to be accepted", peer);
+        Assert.assertEquals(TlsGate.ROLE_CONTROL, peer.role);
+        Assert.assertEquals(goodFp, peer.fingerprint);
+        Assert.assertEquals("my-mac", peer.label);
+        peer.socket.close();
+      }
 
-                @Override
-                public X509Certificate[] getAcceptedIssuers() {
-                    return new X509Certificate[0];
-                }
-            }
-        };
-
-        SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-        ctx.init(kmf.getKeyManagers(), trustAll, null);
-        SSLSocket sock = (SSLSocket) ctx.getSocketFactory().createSocket("127.0.0.1", port);
-        sock.setEnabledProtocols(new String[] {"TLSv1.3"});
-        sock.setSoTimeout(3000);
-        return sock;
-    }
-
-    private void writeFile(File f, String content) throws IOException {
-        try (OutputStream out = new FileOutputStream(f)) {
-            out.write(content.getBytes(StandardCharsets.UTF_8));
+      // 4. Disarming kill-switch file must reject even pinned client
+      writeFile(armedFile, "0\n");
+      try (SSLSocket disarmed = connectClient(port, goodClientP12)) {
+        try {
+          disarmed.startHandshake();
+          Assert.fail("Expected connection to fail when disarmed");
+        } catch (IOException expected) {
+          // expected
         }
-    }
+      }
+      Assert.assertNull(gate.poll(200));
 
-    @Test
-    public void testPinnedClientAcceptedAndUnpairedAndPlaintextRejected() throws Exception {
-        File serverP12 = generatePkcs12("server");
-        File goodClientP12 = generatePkcs12("good");
-        File badClientP12 = generatePkcs12("bad");
+      // 5. Re-arm, then same-second equal-length replacement in clientsFile (revoking good, pairing bad)
+      writeFile(armedFile, "1\n");
+      String badFp = getSpkiHex(badClientP12, "bad");
+      long prevMtime = clientsFile.lastModified();
+      writeFile(clientsFile, badFp + " my-mac\n");
+      // Explicitly force identical mtime to simulate 1-second filesystem granularity
+      clientsFile.setLastModified(prevMtime);
 
-        String goodFp = getSpkiHex(goodClientP12, "good");
-        File clientsFile = new File(tmp.getRoot(), "clients.txt");
-        writeFile(clientsFile, goodFp + " my-mac\n");
-
-        File armedFile = new File(tmp.getRoot(), "armed");
-        writeFile(armedFile, "1\n");
-
-        try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
-            gate.rateLimitLoopback = true;
-            int port = gate.getLocalPort();
-
-            // 1. Plaintext TCP client must be rejected quickly and never reach readyQueue
-            try (Socket plain = new Socket("127.0.0.1", port)) {
-                plain.setSoTimeout(3000);
-                plain.getOutputStream().write("GET / HTTP/1.1\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-                plain.getOutputStream().flush();
-                try {
-                    int b = plain.getInputStream().read();
-                    // Server either closes immediately (-1) or sends a TLS alert then closes
-                    if (b != -1) {
-                        byte[] drain = new byte[64];
-                        plain.getInputStream().read(drain);
-                    }
-                } catch (IOException expected) {
-                    // Connection reset is also expected
-                }
-            }
-            Assert.assertNull(gate.poll(200));
-
-            // 2. Unpaired TLS client cert must be rejected
-            try (SSLSocket bad = connectClient(port, badClientP12)) {
-                try {
-                    bad.startHandshake();
-                    bad.getOutputStream().write(TlsGate.ROLE_VIDEO);
-                    bad.getOutputStream().flush();
-                    int r = bad.getInputStream().read();
-                    Assert.assertEquals(-1, r);
-                } catch (IOException expected) {
-                    // Handshake alert expected
-                }
-            }
-            Assert.assertNull(gate.poll(200));
-
-            // 3. Pinned client cert must be accepted and deliver role
-            try (SSLSocket good = connectClient(port, goodClientP12)) {
-                good.startHandshake();
-                good.getOutputStream().write(TlsGate.ROLE_CONTROL);
-                good.getOutputStream().flush();
-
-                TlsGate.Peer peer = gate.poll(3000);
-                Assert.assertNotNull("Expected paired peer to be accepted", peer);
-                Assert.assertEquals(TlsGate.ROLE_CONTROL, peer.role);
-                Assert.assertEquals(goodFp, peer.fingerprint);
-                Assert.assertEquals("my-mac", peer.label);
-                peer.socket.close();
-            }
-
-            // 4. Disarming kill-switch file must reject even pinned client
-            writeFile(armedFile, "0\n");
-            try (SSLSocket disarmed = connectClient(port, goodClientP12)) {
-                try {
-                    disarmed.startHandshake();
-                    Assert.fail("Expected connection to fail when disarmed");
-                } catch (IOException expected) {
-                    // expected
-                }
-            }
-            Assert.assertNull(gate.poll(200));
-
-            // 5. Re-arm, then same-second equal-length replacement in clientsFile (revoking good, pairing bad)
-            writeFile(armedFile, "1\n");
-            String badFp = getSpkiHex(badClientP12, "bad");
-            long prevMtime = clientsFile.lastModified();
-            writeFile(clientsFile, badFp + " my-mac\n");
-            // Explicitly force identical mtime to simulate 1-second filesystem granularity
-            clientsFile.setLastModified(prevMtime);
-
-            // Previously paired client ("good") must be rejected immediately even with identical mtime & length
-            try (SSLSocket revoked = connectClient(port, goodClientP12)) {
-                try {
-                    revoked.startHandshake();
-                    revoked.getOutputStream().write(TlsGate.ROLE_VIDEO);
-                    revoked.getOutputStream().flush();
-                    int r = revoked.getInputStream().read();
-                    Assert.assertEquals(-1, r);
-                } catch (IOException expected) {
-                    // expected
-                }
-            }
-            Assert.assertNull(gate.poll(200));
-
-            // Newly paired client ("bad") must be accepted immediately
-            try (SSLSocket swapped = connectClient(port, badClientP12)) {
-                swapped.startHandshake();
-                swapped.getOutputStream().write(TlsGate.ROLE_VIDEO);
-                swapped.getOutputStream().flush();
-                TlsGate.Peer peer = gate.poll(3000);
-                Assert.assertNotNull("Expected replacement client to be accepted", peer);
-                Assert.assertEquals(badFp, peer.fingerprint);
-                peer.socket.close();
-            }
-
-            // 6. TLS 1.2 downgrade attempt must be rejected
-            try (SSLSocket tls12 = connectClient(port, badClientP12)) {
-                tls12.setEnabledProtocols(new String[] {"TLSv1.2"});
-                try {
-                    tls12.startHandshake();
-                    Assert.fail("Expected TLS 1.2 client to be rejected");
-                } catch (IOException expected) {
-                    // expected
-                }
-            }
-            Assert.assertNull(gate.poll(200));
-
-            // 7. resetAssembly() must drain any stale queued sockets and re-enable accepting
-            try (SSLSocket stale = connectClient(port, badClientP12)) {
-                stale.startHandshake();
-                stale.getOutputStream().write(TlsGate.ROLE_AUDIO);
-                stale.getOutputStream().flush();
-                // Wait briefly for socket to enter readyQueue
-                Thread.sleep(150);
-                gate.resetAssembly();
-                Assert.assertNull("Expected resetAssembly() to drain stale queued sockets", gate.poll(100));
-            }
-
-            // 8. Re-arm, then revoke all clients -> must reject immediately
-            writeFile(armedFile, "1\n");
-            writeFile(clientsFile, "# revoked\n");
-            try (SSLSocket revoked = connectClient(port, badClientP12)) {
-                try {
-                    revoked.startHandshake();
-                    revoked.getOutputStream().write(TlsGate.ROLE_VIDEO);
-                    revoked.getOutputStream().flush();
-                    int r = revoked.getInputStream().read();
-                    Assert.assertEquals(-1, r);
-                } catch (IOException expected) {
-                    // expected
-                }
-            }
-            Assert.assertNull(gate.poll(200));
+      // Previously paired client ("good") must be rejected immediately even with identical mtime & length
+      try (SSLSocket revoked = connectClient(port, goodClientP12)) {
+        try {
+          revoked.startHandshake();
+          revoked.getOutputStream().write(TlsGate.ROLE_VIDEO);
+          revoked.getOutputStream().flush();
+          int r = revoked.getInputStream().read();
+          Assert.assertEquals(-1, r);
+        } catch (IOException expected) {
+          // expected
         }
-    }
+      }
+      Assert.assertNull(gate.poll(200));
 
-    @Test
-    public void testRateLimitingAfterRepeatedFailures() throws Exception {
-        File serverP12 = generatePkcs12("server-rl");
-        File goodClientP12 = generatePkcs12("good-rl");
-        String goodFp = getSpkiHex(goodClientP12, "good-rl");
+      // Newly paired client ("bad") must be accepted immediately
+      try (SSLSocket swapped = connectClient(port, badClientP12)) {
+        swapped.startHandshake();
+        swapped.getOutputStream().write(TlsGate.ROLE_VIDEO);
+        swapped.getOutputStream().flush();
+        TlsGate.Peer peer = gate.poll(3000);
+        Assert.assertNotNull("Expected replacement client to be accepted", peer);
+        Assert.assertEquals(badFp, peer.fingerprint);
+        peer.socket.close();
+      }
 
-        File clientsFile = new File(tmp.getRoot(), "clients-rl.txt");
-        writeFile(clientsFile, goodFp + " mac\n");
-        File armedFile = new File(tmp.getRoot(), "armed-rl");
-        writeFile(armedFile, "1\n");
-
-        try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
-            gate.rateLimitLoopback = true;
-            int port = gate.getLocalPort();
-
-            // Trigger 5 consecutive plaintext failures from 127.0.0.1
-            for (int i = 0; i < 5; ++i) {
-                try (Socket plain = new Socket("127.0.0.1", port)) {
-                    plain.setSoTimeout(2000);
-                    plain.getOutputStream().write("BAD\r\n".getBytes(StandardCharsets.US_ASCII));
-                    plain.getOutputStream().flush();
-                    try {
-                        while (plain.getInputStream().read() != -1) {
-                            // drain until server closes
-                        }
-                    } catch (IOException ignored) {
-                        // expected
-                    }
-                }
-            }
-
-            // Immediately after 5th failure, even a valid client from the same IP must be throttled
-            long start = System.currentTimeMillis();
-            boolean rejected = false;
-            try (SSLSocket throttled = connectClient(port, goodClientP12)) {
-                try {
-                    throttled.startHandshake();
-                    throttled.getOutputStream().write(TlsGate.ROLE_VIDEO);
-                    throttled.getOutputStream().flush();
-                    int r = throttled.getInputStream().read();
-                    rejected = (r == -1);
-                } catch (IOException expected) {
-                    rejected = true;
-                }
-            }
-            long elapsed = System.currentTimeMillis() - start;
-            Assert.assertTrue("Expected IP to be rate-limited immediately after 5 failures", rejected);
-            Assert.assertTrue("Expected fast drop when rate-limited (took " + elapsed + "ms)", elapsed < 1000);
-            Assert.assertNull(gate.poll(100));
+      // 6. TLS 1.2 downgrade attempt must be rejected
+      try (SSLSocket tls12 = connectClient(port, badClientP12)) {
+        tls12.setEnabledProtocols(new String[] {"TLSv1.2"});
+        try {
+          tls12.startHandshake();
+          Assert.fail("Expected TLS 1.2 client to be rejected");
+        } catch (IOException expected) {
+          // expected
         }
+      }
+      Assert.assertNull(gate.poll(200));
+
+      // 7. resetAssembly() must drain any stale queued sockets and re-enable accepting
+      try (SSLSocket stale = connectClient(port, badClientP12)) {
+        stale.startHandshake();
+        stale.getOutputStream().write(TlsGate.ROLE_AUDIO);
+        stale.getOutputStream().flush();
+        // Wait briefly for socket to enter readyQueue
+        Thread.sleep(150);
+        gate.resetAssembly();
+        Assert.assertNull("Expected resetAssembly() to drain stale queued sockets", gate.poll(100));
+      }
+
+      // 8. Re-arm, then revoke all clients -> must reject immediately
+      writeFile(armedFile, "1\n");
+      writeFile(clientsFile, "# revoked\n");
+      try (SSLSocket revoked = connectClient(port, badClientP12)) {
+        try {
+          revoked.startHandshake();
+          revoked.getOutputStream().write(TlsGate.ROLE_VIDEO);
+          revoked.getOutputStream().flush();
+          int r = revoked.getInputStream().read();
+          Assert.assertEquals(-1, r);
+        } catch (IOException expected) {
+          // expected
+        }
+      }
+      Assert.assertNull(gate.poll(200));
     }
+  }
+
+  @Test
+  public void testRateLimitingAfterRepeatedFailures() throws Exception {
+    File serverP12 = generatePkcs12("server-rl");
+    File goodClientP12 = generatePkcs12("good-rl");
+    String goodFp = getSpkiHex(goodClientP12, "good-rl");
+
+    File clientsFile = new File(tmp.getRoot(), "clients-rl.txt");
+    writeFile(clientsFile, goodFp + " mac\n");
+    File armedFile = new File(tmp.getRoot(), "armed-rl");
+    writeFile(armedFile, "1\n");
+
+    try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
+      gate.rateLimitLoopback = true;
+      int port = gate.getLocalPort();
+
+      // Trigger 5 consecutive plaintext failures from 127.0.0.1
+      for (int i = 0; i < 5; ++i) {
+        try (Socket plain = new Socket("127.0.0.1", port)) {
+          plain.setSoTimeout(2000);
+          plain.getOutputStream().write("BAD\r\n".getBytes(StandardCharsets.US_ASCII));
+          plain.getOutputStream().flush();
+          try {
+            while (plain.getInputStream().read() != -1) {
+              // drain until server closes
+            }
+          } catch (IOException ignored) {
+            // expected
+          }
+        }
+      }
+
+      // Immediately after 5th failure, even a valid client from the same IP must be throttled
+      long start = System.currentTimeMillis();
+      boolean rejected = false;
+      try (SSLSocket throttled = connectClient(port, goodClientP12)) {
+        try {
+          throttled.startHandshake();
+          throttled.getOutputStream().write(TlsGate.ROLE_VIDEO);
+          throttled.getOutputStream().flush();
+          int r = throttled.getInputStream().read();
+          rejected = (r == -1);
+        } catch (IOException expected) {
+          rejected = true;
+        }
+      }
+      long elapsed = System.currentTimeMillis() - start;
+      Assert.assertTrue("Expected IP to be rate-limited immediately after 5 failures", rejected);
+      Assert.assertTrue("Expected fast drop when rate-limited (took " + elapsed + "ms)", elapsed < 1000);
+      Assert.assertNull(gate.poll(100));
+    }
+  }
 }

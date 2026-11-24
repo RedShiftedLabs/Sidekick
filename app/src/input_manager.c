@@ -15,7 +15,7 @@
 #include "util/sdl.h"
 
 #ifdef __APPLE__
-# include "util/tls_auth_macos.h"
+# include "macos/auth/tls_auth_macos.h"
 #endif
 
 void

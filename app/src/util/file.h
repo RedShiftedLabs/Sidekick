@@ -1,6 +1,4 @@
-#ifndef SC_FILE_H
-#define SC_FILE_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -45,5 +43,3 @@ sc_file_build_path(const char *dir, const char *filename);
  */
 bool
 sc_file_is_regular(const char *path);
-
-#endif

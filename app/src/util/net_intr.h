@@ -1,6 +1,4 @@
-#ifndef SC_NET_INTR_H
-#define SC_NET_INTR_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -44,5 +42,3 @@ net_send_all_intr(struct sc_intr *intr, sc_socket socket, const void *buf,
 bool
 net_upgrade_tls_intr(struct sc_intr *intr, sc_socket socket,
                      struct sc_tls_ctx *ctx, int timeout_ms);
-
-#endif

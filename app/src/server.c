@@ -11,15 +11,15 @@
 #include "util/env.h"
 #include "util/file.h"
 #include "util/log.h"
-#include "util/mdns_macos.h"
+#include "macos/net/mdns_macos.h"
 #include "util/net_intr.h"
 #include "util/p2p_crypto.h"
-#include "util/p2p_macos.h"
+#include "macos/net/p2p_macos.h"
 #include "util/process.h"
 #include "util/str.h"
 #include "util/tls.h"
-#include "util/tls_auth_macos.h"
-#include "util/webrtc_bridge.h"
+#include "macos/auth/tls_auth_macos.h"
+#include "macos/net/webrtc_bridge.h"
 #include "util/handover_proxy.h"
 
 #include <openssl/crypto.h>
@@ -1197,7 +1197,7 @@ run_server_tls(struct sc_server *server) {
     bool webrtc_active = false;
     (void) webrtc_active;
     struct sc_webrtc_bridge *webrtc_bridge = NULL;
-    struct sc_handover_proxy *proxy = NULL;
+    struct handover_proxy *proxy = NULL;
     struct sc_p2p_session p2p_session;
     memset(&p2p_session, 0, sizeof(p2p_session));
 
@@ -1470,7 +1470,7 @@ run_server_tls(struct sc_server *server) {
     sc_socket audio_socket = SC_SOCKET_NONE;
     sc_socket control_socket = SC_SOCKET_NONE;
 
-    struct sc_handover_params hparams = {
+    struct handover_params hparams = {
         .intr = &server->intr,
         .tls_ctx = tls_ctx,
         .port = port,
@@ -1484,15 +1484,15 @@ run_server_tls(struct sc_server *server) {
         .audio = params->audio,
         .control = params->control,
     };
-    proxy = sc_handover_proxy_create(&hparams);
+    proxy = handover_proxy_create(&hparams);
     if (!proxy) {
         goto fail_sockets;
     }
 
-    enum sc_handover_tier initial_tier = SC_HANDOVER_TIER_NONE;
-    if (!sc_handover_proxy_start(proxy, &video_socket, &audio_socket, &control_socket, &initial_tier)) {
+    enum handover_tier initial_tier = HANDOVER_TIER_NONE;
+    if (!handover_proxy_start(proxy, &video_socket, &audio_socket, &control_socket, &initial_tier)) {
         LOGE("Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot, Tier 3 WebRTC)");
-        sc_handover_proxy_destroy(proxy);
+        handover_proxy_destroy(proxy);
         proxy = NULL;
         goto fail_sockets;
     }
@@ -1509,13 +1509,13 @@ run_server_tls(struct sc_server *server) {
     uint8_t dummy;
     if (net_recv_all_intr(&server->intr, first_socket, &dummy, 1) != 1) {
         LOGE("TLS daemon rejected or closed session before ready");
-        sc_handover_proxy_destroy(proxy);
+        handover_proxy_destroy(proxy);
         proxy = NULL;
         goto fail_sockets;
     }
 
     if (!device_read_info(&server->intr, first_socket, &server->info)) {
-        sc_handover_proxy_destroy(proxy);
+        handover_proxy_destroy(proxy);
         proxy = NULL;
         goto fail_sockets;
     }
@@ -1523,7 +1523,7 @@ run_server_tls(struct sc_server *server) {
     if (asprintf(&server->serial, "tls://%s:%" PRIu16,
                  host ? host : "handover-proxy", port) == -1) {
         server->serial = NULL;
-        sc_handover_proxy_destroy(proxy);
+        handover_proxy_destroy(proxy);
         proxy = NULL;
         goto fail_sockets;
     }
@@ -1542,8 +1542,8 @@ run_server_tls(struct sc_server *server) {
     }
     sc_mutex_unlock(&server->mutex);
 
-    sc_handover_proxy_stop(proxy);
-    sc_handover_proxy_destroy(proxy);
+    handover_proxy_stop(proxy);
+    handover_proxy_destroy(proxy);
     proxy = NULL;
 
     if (server->video_socket != SC_SOCKET_NONE) {
@@ -1573,7 +1573,7 @@ run_server_tls(struct sc_server *server) {
 
 fail_sockets:
     if (proxy) {
-        sc_handover_proxy_destroy(proxy);
+        handover_proxy_destroy(proxy);
         proxy = NULL;
     }
     if (webrtc_bridge) {

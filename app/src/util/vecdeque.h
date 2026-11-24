@@ -1,6 +1,4 @@
-#ifndef SC_VECDEQUE_H
-#define SC_VECDEQUE_H
-
+#pragma once
 #include "common.h"
 
 #include <assert.h>
@@ -377,5 +375,3 @@ sc_vecdeque_growsize_(size_t value)
  */
 #define sc_vecdeque_pop(pv) \
     (*sc_vecdeque_popref(pv))
-
-#endif

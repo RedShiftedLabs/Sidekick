@@ -1,5 +1,4 @@
-#ifndef SC_MDNS_MACOS_H
-#define SC_MDNS_MACOS_H
+#pragma once
 
 #include "common.h"
 
@@ -43,4 +42,3 @@ sc_mdns_discover(const char *expected_instance,
                  int timeout_ms,
                  struct sc_mdns_result *out);
 
-#endif

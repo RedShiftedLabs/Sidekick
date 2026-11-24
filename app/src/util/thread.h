@@ -1,6 +1,4 @@
-#ifndef SC_THREAD_H
-#define SC_THREAD_H
-
+#pragma once
 #include "common.h"
 
 #include <stdatomic.h>
@@ -93,5 +91,3 @@ sc_cond_signal(sc_cond *cond);
 
 void
 sc_cond_broadcast(sc_cond *cond);
-
-#endif

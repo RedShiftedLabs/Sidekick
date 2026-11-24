@@ -1,6 +1,4 @@
-#ifndef SC_NET_H
-#define SC_NET_H
-
+#pragma once
 #include "common.h"
 
 #include <stdbool.h>
@@ -105,5 +103,3 @@ net_socketpair(sc_socket *sv0, sc_socket *sv1);
  */
 bool
 net_upgrade_tls(sc_socket socket, struct sc_tls_ctx *ctx, int timeout_ms);
-
-#endif

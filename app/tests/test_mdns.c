@@ -7,7 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "util/mdns_macos.h"
+#include "macos/net/mdns_macos.h"
 
 static void
 test_mdns_name_validation(void) {

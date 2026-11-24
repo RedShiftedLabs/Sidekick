@@ -1,6 +1,4 @@
-#ifndef SC_LOG_H
-#define SC_LOG_H
-
+#pragma once
 #include "common.h"
 
 #include <SDL3/SDL_log.h>
@@ -31,5 +29,3 @@ sc_log(enum sc_log_level level, const char *fmt, ...);
 
 void
 sc_log_configure(void);
-
-#endif

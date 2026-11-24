@@ -1,6 +1,4 @@
-#ifndef SC_AVERAGE
-#define SC_AVERAGE
-
+#pragma once
 #include "common.h"
 
 struct sc_average {
@@ -33,5 +31,3 @@ sc_average_push(struct sc_average *avg, float value);
  */
 float
 sc_average_get(struct sc_average *avg);
-
-#endif

@@ -1,6 +1,4 @@
-#ifndef SC_SDL_H
-#define SC_SDL_H
-
+#pragma once
 #include "common.h"
 
 #include <stdint.h>
@@ -36,5 +34,3 @@ sc_sdl_render_clear(SDL_Renderer *renderer);
 
 void
 sc_sdl_render_present(SDL_Renderer *renderer);
-
-#endif

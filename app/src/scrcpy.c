@@ -40,7 +40,7 @@
 #include "util/timeout.h"
 
 #ifdef __APPLE__
-# include "util/tls_auth_macos.h"
+# include "macos/auth/tls_auth_macos.h"
 #endif
 #include "video_regulator.h"
 

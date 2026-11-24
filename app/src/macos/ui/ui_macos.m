@@ -1,10 +1,11 @@
 #import "ui_macos.h"
 #import "ui_internal.h"
 #import "ui_toolbar.h"
-#import "ui_homebar.h"
 #import "ui_hud.h"
 #import "ui_status_item.h"
 #import "ui_menu.h"
+#import "ui_display_view.h"
+#import "ui_input_bridge.h"
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -14,6 +15,7 @@
 #pragma clang diagnostic ignored "-Wmacro-redefined"
 #include "controller.h"
 #include "control_msg.h"
+#include "screen.h"
 #pragma clang diagnostic pop
 
 #include "macos/auth/tls_auth_macos.h"
@@ -22,6 +24,10 @@
 
 static const char kOverlayControllerKey = 'c';
 static __weak NSWindow *s_activeMirrorWindow = nil;
+static MirrorDisplayView *s_activeDisplayView = nil;
+static MirrorInputBridge *s_activeInputBridge = nil;
+static BOOL s_nativeDisplayActive = NO;
+static struct sc_screen *s_attachedScreen = NULL;
 
 typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
     ActiveEdgeGestureNone = 0,
@@ -129,8 +135,10 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
 @property (nonatomic, assign) struct sc_controller *controller;
 @property (nonatomic, copy) NSString *deviceTitle;
 
+@property (nonatomic, strong) MirrorDisplayView *displayView;
+@property (nonatomic, strong) MirrorInputBridge *inputBridge;
+
 @property (nonatomic, strong) MirrorGuardToolbarController *toolbarController;
-@property (nonatomic, strong) MirrorGuardHomeBarView *homeBar;
 @property (nonatomic, strong) MirrorGuardStatusItemController *statusItemController;
 @property (nonatomic, assign) BOOL physicalDisplayOn;
 
@@ -171,16 +179,42 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (_gestureMonitor) {
         [NSEvent removeMonitor:_gestureMonitor];
         _gestureMonitor = nil;
     }
     [_statusItemController tearDown];
+    if (s_activeDisplayView == _displayView) {
+        s_activeDisplayView = nil;
+    }
+    if (s_activeInputBridge == _inputBridge) {
+        s_activeInputBridge = nil;
+    }
+    if (_displayView) {
+        [_displayView clearDisplay];
+        [_displayView removeFromSuperview];
+        _displayView = nil;
+    }
+    _inputBridge = nil;
     _toolbarController = nil;
-    _homeBar = nil;
     _statusItemController = nil;
     _leftEdgeIndicator = nil;
     _rightEdgeIndicator = nil;
+    s_nativeDisplayActive = NO;
+    s_attachedScreen = NULL;
+
+    // Restore any hidden SDL views
+    if (_window && _window.contentView) {
+        for (NSView *sub in _window.contentView.subviews) {
+            sub.hidden = NO;
+        }
+    }
+}
+
+- (void)handleWindowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    [_inputBridge cancelActiveTrackpadTouches];
 }
 
 - (void)setupUI {
@@ -281,6 +315,34 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
     contentView.layer.borderWidth = 1.0;
     contentView.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.15].CGColor;
 
+    // Direct AVSampleBufferDisplayLayer video rendering & windowing view
+    for (NSView *sub in contentView.subviews) {
+        if ([sub isKindOfClass:[MirrorDisplayView class]]) {
+            _displayView = (MirrorDisplayView *)sub;
+            _inputBridge = _displayView.inputBridge;
+            break;
+        }
+    }
+
+    if (!_displayView) {
+        _displayView = [[MirrorDisplayView alloc] initWithFrame:contentView.bounds];
+        _displayView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [contentView addSubview:_displayView positioned:NSWindowBelow relativeTo:nil];
+
+        _inputBridge = [[MirrorInputBridge alloc] initWithDisplayView:_displayView
+                                                         inputManager:(s_attachedScreen ? &s_attachedScreen->im : NULL)
+                                                           controller:_controller
+                                                               screen:s_attachedScreen];
+        _displayView.inputBridge = _inputBridge;
+    }
+
+    s_activeDisplayView = _displayView;
+    s_activeInputBridge = _inputBridge;
+    s_nativeDisplayActive = YES;
+
+    // Give display view first responder focus for native event forwarding
+    [_window makeFirstResponder:_displayView];
+
     _window.opaque = NO;
     _window.backgroundColor = [NSColor clearColor];
     _window.hasShadow = YES;
@@ -294,6 +356,11 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
     NSView *contentView = _window.contentView;
     [contentView addSubview:_leftEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
     [contentView addSubview:_rightEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleWindowDidResignKey:)
+                                                 name:NSWindowDidResignKeyNotification
+                                               object:_window];
 
     __weak MirrorGuardOverlayController *weakSelf = self;
     _gestureMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown |
@@ -472,16 +539,34 @@ typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
         return;
     }
 
-    // SDL3 appends SDL3_cocoametalview during SDL_CreateRenderer().
-    // If SDL's view is above our overlays, re-order our edge indicators to the top.
-    NSView *last = contentView.subviews.lastObject;
-    if (last != _rightEdgeIndicator && last != _leftEdgeIndicator) {
-        if (_leftEdgeIndicator && _leftEdgeIndicator.superview == contentView) {
-            [contentView addSubview:_leftEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+    // Hide any SDL-managed views (like SDL3_cocoametalview) so they don't occlude or intercept clicks
+    for (NSView *sub in contentView.subviews) {
+        if (sub != _displayView &&
+            sub != _leftEdgeIndicator &&
+            sub != _rightEdgeIndicator &&
+            sub != _toolbarController.topTrackingView &&
+            sub != _toolbarController.toolbar) {
+            if (!sub.hidden) {
+                sub.hidden = YES;
+            }
         }
-        if (_rightEdgeIndicator && _rightEdgeIndicator.superview == contentView) {
-            [contentView addSubview:_rightEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
-        }
+    }
+
+    if (_displayView && _displayView.superview == contentView) {
+        [contentView addSubview:_displayView positioned:NSWindowBelow relativeTo:nil];
+    }
+    if (_leftEdgeIndicator && _leftEdgeIndicator.superview == contentView) {
+        [contentView addSubview:_leftEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+    }
+    if (_rightEdgeIndicator && _rightEdgeIndicator.superview == contentView) {
+        [contentView addSubview:_rightEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+    }
+
+    if (_toolbarController.topTrackingView && _toolbarController.topTrackingView.superview == contentView) {
+        [contentView addSubview:_toolbarController.topTrackingView positioned:NSWindowAbove relativeTo:nil];
+    }
+    if (_toolbarController.toolbar && _toolbarController.toolbar.superview == contentView) {
+        [contentView addSubview:_toolbarController.toolbar positioned:NSWindowAbove relativeTo:nil];
     }
 }
 
@@ -705,6 +790,7 @@ ui_macos_configure_window(SDL_Window *window,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else {
         overlay.controller = controller;
+        overlay.inputBridge.controller = controller;
         [overlay updateLayout];
     }
     s_activeMirrorWindow = win;
@@ -749,4 +835,89 @@ ui_macos_show_handover_hud(enum handover_tier tier) {
             show_handover_hud(tier, s_activeMirrorWindow);
         }
     });
+}
+
+bool
+ui_macos_is_native_display_active(void) {
+    return s_nativeDisplayActive && (s_activeDisplayView != nil);
+}
+
+void
+ui_macos_render_pixel_buffer(void *pixel_buffer, int orientation) {
+    if (!pixel_buffer) {
+        return;
+    }
+    CVPixelBufferRef pb = (CVPixelBufferRef)pixel_buffer;
+    if ([NSThread isMainThread]) {
+        @autoreleasepool {
+            if (s_activeDisplayView) {
+                int ori = (orientation != 0) ? orientation : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
+                [s_activeDisplayView enqueuePixelBuffer:pb orientation:ori];
+            }
+        }
+    } else {
+        CVPixelBufferRetain(pb);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                if (s_activeDisplayView) {
+                    int ori = (orientation != 0) ? orientation : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
+                    [s_activeDisplayView enqueuePixelBuffer:pb orientation:ori];
+                }
+                CVPixelBufferRelease(pb);
+            }
+        });
+    }
+}
+
+void
+ui_macos_render_software_frame(const void *avframe, int orientation) {
+    if (!avframe) {
+        return;
+    }
+    void (^renderBlock)(void) = ^{
+        @autoreleasepool {
+            if (s_activeDisplayView) {
+                int ori = (orientation != 0) ? orientation : (s_attachedScreen ? (int)s_attachedScreen->orientation : 0);
+                [s_activeDisplayView enqueueSoftwareFrame:avframe orientation:ori];
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        renderBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), renderBlock);
+    }
+}
+
+void
+ui_macos_update_content_rect(const SDL_FRect *rect) {
+    if (!rect) {
+        return;
+    }
+    NSRect r = NSMakeRect(rect->x, rect->y, rect->w, rect->h);
+    void (^updateBlock)(void) = ^{
+        @autoreleasepool {
+            if (s_activeDisplayView) {
+                [s_activeDisplayView updateContentRect:r];
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        updateBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), updateBlock);
+    }
+}
+
+void
+ui_macos_attach_display(struct sc_screen *screen) {
+    s_attachedScreen = screen;
+    if (s_activeInputBridge) {
+        s_activeInputBridge.inputManager = screen ? &screen->im : NULL;
+        s_activeInputBridge.screen = screen;
+    }
+    if (screen && screen->window) {
+        const char *title = SDL_GetWindowTitle(screen->window);
+        ui_macos_configure_window(screen->window, screen->controller, title);
+    }
 }

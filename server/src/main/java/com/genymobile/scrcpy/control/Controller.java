@@ -32,8 +32,11 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -116,6 +119,13 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     // Used for resetting video encoding on RESET_VIDEO message or for sending camera controls
     private SurfaceCapture surfaceCapture;
+
+    // Active in-band Mac -> Android file transfer state
+    private int activeFileTransferId = -1;
+    private OutputStream activeFileOut;
+    private File activeFilePart;
+    private File activeFileTarget;
+    private long activeFileBytesWritten;
 
     public Controller(ControlChannel controlChannel, CleanUp cleanUp, Options options) {
         this.camera = options.getVideoSource() == VideoSource.CAMERA;
@@ -329,6 +339,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         if (sender != null) {
             sender.stop();
         }
+        abortActiveFileTransfer();
     }
 
     public boolean isKeepDisplayPowerOff() {
@@ -445,6 +456,15 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                     return true;
                 case ControlMessage.TYPE_SCAN_FILE:
                     scanFile(msg.getText());
+                    return true;
+                case ControlMessage.TYPE_FILE_BEGIN:
+                    handleFileBegin(msg.getId(), msg.getSequence(), msg.getText());
+                    return true;
+                case ControlMessage.TYPE_FILE_CHUNK:
+                    handleFileChunk(msg.getId(), msg.getData());
+                    return true;
+                case ControlMessage.TYPE_FILE_END:
+                    handleFileEnd(msg.getId(), msg.getOn());
                     return true;
                 default:
                     // fall through
@@ -939,6 +959,122 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             Device.sendBroadcast(intent);
         } catch (Throwable t) {
             Ln.e("MediaStore scan failed for " + canonical, t);
+        }
+    }
+
+    private static File resolveUniqueDownloadTarget(File dir, String fileName) {
+        File candidate = new File(dir, fileName);
+        if (!candidate.exists()) {
+            return candidate;
+        }
+        int dot = fileName.lastIndexOf('.');
+        String stem = (dot > 0) ? fileName.substring(0, dot) : fileName;
+        String ext = (dot > 0) ? fileName.substring(dot) : "";
+        for (int i = 1; i < 10000; ++i) {
+            File numbered = new File(dir, stem + " (" + i + ")" + ext);
+            if (!numbered.exists()) {
+                return numbered;
+            }
+        }
+        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
+    }
+
+    private void abortActiveFileTransfer() {
+        if (activeFileOut != null) {
+            try {
+                activeFileOut.close();
+            } catch (IOException ignored) {
+                // ignore close errors on abort
+            }
+            activeFileOut = null;
+        }
+        if (activeFilePart != null && activeFilePart.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            activeFilePart.delete();
+        }
+        activeFilePart = null;
+        activeFileTarget = null;
+        activeFileTransferId = -1;
+        activeFileBytesWritten = 0;
+    }
+
+    private void handleFileBegin(int transferId, long totalSize, String fileName) {
+        abortActiveFileTransfer();
+        if (!ControlPolicy.isValidFileName(fileName)) {
+            Ln.w("Rejected invalid file transfer name: " + fileName);
+            return;
+        }
+        File downloadDir = new File("/sdcard/Download");
+        if (!downloadDir.exists() && !downloadDir.mkdirs()) {
+            Ln.e("Could not create /sdcard/Download directory");
+            return;
+        }
+        File target = resolveUniqueDownloadTarget(downloadDir, fileName);
+        File part = new File(downloadDir, "." + target.getName() + ".sidekick.part");
+        try {
+            activeFileOut = new BufferedOutputStream(new FileOutputStream(part), 65536);
+            activeFilePart = part;
+            activeFileTarget = target;
+            activeFileTransferId = transferId;
+            activeFileBytesWritten = 0;
+            Ln.i("Receiving file " + target.getName() + " (" + totalSize + " bytes)...");
+        } catch (IOException e) {
+            Ln.e("Failed to open file for transfer: " + part.getAbsolutePath(), e);
+            abortActiveFileTransfer();
+        }
+    }
+
+    private void handleFileChunk(int transferId, byte[] data) {
+        if (activeFileOut == null || transferId != activeFileTransferId || data == null) {
+            return;
+        }
+        try {
+            activeFileOut.write(data);
+            activeFileBytesWritten += data.length;
+        } catch (IOException e) {
+            Ln.e("Failed writing file transfer chunk", e);
+            abortActiveFileTransfer();
+        }
+    }
+
+    private void handleFileEnd(int transferId, boolean cancel) {
+        if (transferId != activeFileTransferId || activeFileOut == null) {
+            return;
+        }
+        if (cancel) {
+            Ln.i("Cancelled file transfer #" + transferId);
+            abortActiveFileTransfer();
+            return;
+        }
+        File part = activeFilePart;
+        File target = activeFileTarget;
+        long bytes = activeFileBytesWritten;
+        try {
+            activeFileOut.flush();
+            activeFileOut.close();
+            activeFileOut = null;
+            if (part != null && target != null) {
+                if (!part.renameTo(target)) {
+                    Ln.e("Failed to finalize transferred file to " + target.getAbsolutePath());
+                    //noinspection ResultOfMethodCallIgnored
+                    part.delete();
+                } else {
+                    Ln.i("Saved transferred file: " + target.getAbsolutePath() + " (" + bytes + " bytes)");
+                    scanFile(target.getAbsolutePath());
+                }
+            }
+        } catch (IOException e) {
+            Ln.e("Failed to finalize file transfer", e);
+            if (part != null && part.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                part.delete();
+            }
+        } finally {
+            activeFileOut = null;
+            activeFilePart = null;
+            activeFileTarget = null;
+            activeFileTransferId = -1;
+            activeFileBytesWritten = 0;
         }
     }
 }

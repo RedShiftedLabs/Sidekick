@@ -72,6 +72,12 @@ public class ControlMessageReader {
                 return parseResizeDisplay();
             case ControlMessage.TYPE_SCAN_FILE:
                 return parseScanFile();
+            case ControlMessage.TYPE_FILE_BEGIN:
+                return parseFileBegin();
+            case ControlMessage.TYPE_FILE_CHUNK:
+                return parseFileChunk();
+            case ControlMessage.TYPE_FILE_END:
+                return parseFileEnd();
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }
@@ -204,6 +210,28 @@ public class ControlMessageReader {
             throw new ControlProtocolException("Invalid scan file path");
         }
         return ControlMessage.createScanFile(path);
+    }
+
+    private ControlMessage parseFileBegin() throws IOException {
+        int transferId = dis.readInt();
+        long totalSize = dis.readLong();
+        String fileName = parseString(1, ControlPolicy.FILE_NAME_MAX_BYTES);
+        if (totalSize < 0 || !ControlPolicy.isValidFileName(fileName)) {
+            throw new ControlProtocolException("Invalid file transfer metadata");
+        }
+        return ControlMessage.createFileBegin(transferId, totalSize, fileName);
+    }
+
+    private ControlMessage parseFileChunk() throws IOException {
+        int transferId = dis.readInt();
+        byte[] data = parseByteArray(4, ControlPolicy.FILE_CHUNK_MAX_BYTES);
+        return ControlMessage.createFileChunk(transferId, data);
+    }
+
+    private ControlMessage parseFileEnd() throws IOException {
+        int transferId = dis.readInt();
+        boolean cancel = dis.readBoolean();
+        return ControlMessage.createFileEnd(transferId, cancel);
     }
 
     private Position parsePosition() throws IOException {

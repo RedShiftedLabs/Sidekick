@@ -1,14 +1,17 @@
 #import <AppKit/AppKit.h>
+#import <CoreVideo/CoreVideo.h>
 #include <assert.h>
 #include <string.h>
 
 #import "macos/ui/ui_macos.h"
 #import "macos/ui/ui_toolbar.h"
-#import "macos/ui/ui_homebar.h"
 #import "macos/ui/ui_hud.h"
 #import "macos/ui/ui_internal.h"
 #import "macos/ui/ui_menu.h"
 #import "macos/ui/ui_status_item.h"
+#import "macos/ui/ui_display_view.h"
+#import "macos/ui/ui_input_bridge.h"
+#import "macos/ui/ui_trackpad_gestures.h"
 
 #include "controller.h"
 #include "control_msg.h"
@@ -26,17 +29,11 @@
 - (void)mouseExited:(NSEvent *)event;
 @end
 
-@interface MirrorGuardHomeBarView (Testing)
-- (void)handleClick:(NSClickGestureRecognizer *)recognizer;
-- (void)handlePan:(NSPanGestureRecognizer *)recognizer;
-@end
-
 @interface MirrorGuardOverlayController : NSObject
 @property (nonatomic, weak) NSWindow *window;
 @property (nonatomic, assign) struct sc_controller *controller;
 @property (nonatomic, copy) NSString *deviceTitle;
 @property (nonatomic, strong) MirrorGuardToolbarController *toolbarController;
-@property (nonatomic, strong) MirrorGuardHomeBarView *homeBar;
 - (instancetype)initWithWindow:(NSWindow *)window
                     controller:(struct sc_controller *)controller
                          title:(NSString *)title;
@@ -139,25 +136,227 @@ test_toolbar_controller_lifecycle(void) {
     }
 }
 
+@interface MockTrackpadEvent : NSObject
+@property (nonatomic, assign) NSPoint locationInWindow;
+@property (nonatomic, assign) BOOL hasPreciseScrollingDeltas;
+@property (nonatomic, assign) CGFloat scrollingDeltaX;
+@property (nonatomic, assign) CGFloat scrollingDeltaY;
+@property (nonatomic, assign) NSEventPhase phase;
+@property (nonatomic, assign) NSEventPhase momentumPhase;
+@property (nonatomic, assign) NSEventModifierFlags modifierFlags;
+@property (nonatomic, assign) CGFloat magnification;
+@property (nonatomic, assign) float rotation;
+@end
+
+@implementation MockTrackpadEvent
+@end
+
+@interface MockTrackpadSink : NSObject <MirrorScrcpyInputSink>
+@property (nonatomic, assign) CGSize deviceSize;
+@property (nonatomic, assign) int touchCount;
+@property (nonatomic, assign) MirrorTouchAction lastTouchAction;
+@property (nonatomic, assign) uint64_t lastTouchPointerId;
+@property (nonatomic, assign) CGPoint lastTouchPoint;
+@property (nonatomic, assign) float lastTouchPressure;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *touchLog;
+@property (nonatomic, assign) int scrollCount;
+@property (nonatomic, assign) float lastHScroll;
+@property (nonatomic, assign) float lastVScroll;
+@property (nonatomic, assign) int keycodeCount;
+@property (nonatomic, assign) int32_t lastKeycode;
+@end
+
+@implementation MockTrackpadSink
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _deviceSize = CGSizeMake(1080, 2400);
+        _touchLog = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)sendTouchWithAction:(MirrorTouchAction)action
+                  pointerId:(uint64_t)pointerId
+                      point:(CGPoint)point
+                   pressure:(float)pressure {
+    _touchCount++;
+    _lastTouchAction = action;
+    _lastTouchPointerId = pointerId;
+    _lastTouchPoint = point;
+    _lastTouchPressure = pressure;
+    [_touchLog addObject:@{
+        @"action": @(action),
+        @"pointerId": @(pointerId),
+        @"x": @(point.x),
+        @"y": @(point.y),
+        @"pressure": @(pressure),
+    }];
+}
+- (void)sendScrollAtPoint:(CGPoint)point hScroll:(float)hScroll vScroll:(float)vScroll {
+    (void)point;
+    _scrollCount++;
+    _lastHScroll = hScroll;
+    _lastVScroll = vScroll;
+}
+- (void)sendKeycode:(int32_t)keycode {
+    _keycodeCount++;
+    _lastKeycode = keycode;
+}
+@end
+
 static void
-test_homebar_interaction(void) {
+test_trackpad_gesture_controller(void) {
     @autoreleasepool {
-        NSRect barFrame = NSMakeRect(0, 0, 140, 24);
-        MirrorGuardHomeBarView *homeBar = [[MirrorGuardHomeBarView alloc] initWithFrame:barFrame];
-        assert(homeBar != nil);
+        NSRect viewRect = NSMakeRect(0, 0, 400, 800);
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:viewRect
+                                                       styleMask:NSWindowStyleMaskBorderless
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        NSView *view = [[NSView alloc] initWithFrame:viewRect];
+        [window.contentView addSubview:view];
 
-        __block BOOL homeTapped = NO;
-        __block BOOL appSwitched = NO;
+        MockTrackpadSink *sink = [[MockTrackpadSink alloc] init];
+        MirrorTrackpadGestureController *ctrl =
+            [[MirrorTrackpadGestureController alloc] initWithSink:sink];
+        assert(ctrl != nil);
 
-        homeBar.onHomeTapped = ^{ homeTapped = YES; };
-        homeBar.onAppSwitchSwiped = ^{ appSwitched = YES; };
+        // 1. Invisible edge-snapping (10 pt margin)
+        CGPoint bottomEdge = [ctrl snappedDevicePointFromViewPoint:NSMakePoint(200, 5)
+                                                      inViewBounds:viewRect];
+        assert(fabs(bottomEdge.y - 2399.0) < 0.01);
+        CGPoint leftEdge = [ctrl snappedDevicePointFromViewPoint:NSMakePoint(8, 400)
+                                                    inViewBounds:viewRect];
+        assert(fabs(leftEdge.x - 0.0) < 0.01);
+        CGPoint rightEdge = [ctrl snappedDevicePointFromViewPoint:NSMakePoint(395, 400)
+                                                     inViewBounds:viewRect];
+        assert(fabs(rightEdge.x - 1079.0) < 0.01);
+        CGPoint topEdge = [ctrl snappedDevicePointFromViewPoint:NSMakePoint(200, 795)
+                                                   inViewBounds:viewRect];
+        assert(fabs(topEdge.y - 0.0) < 0.01);
 
-        // Test tap simulation
-        [homeBar handleClick:[[NSClickGestureRecognizer alloc] init]];
-        assert(homeTapped);
-        assert(!appSwitched);
+        // 2. Precision 2-finger scroll -> synthetic touch drag
+        MockTrackpadEvent *began = [[MockTrackpadEvent alloc] init];
+        began.locationInWindow = NSMakePoint(200, 400);
+        began.hasPreciseScrollingDeltas = YES;
+        began.phase = NSEventPhaseBegan;
+        [ctrl handleScrollWheel:(NSEvent *)began inView:view];
+        assert(ctrl.isScrollTouchActive);
+        assert(sink.touchCount == 1);
+        assert(sink.lastTouchAction == MirrorTouchActionDown);
+        assert(sink.lastTouchPointerId == 0x1001ULL);
 
-        assert(homeBar.gestureRecognizers.count >= 2);
+        MockTrackpadEvent *changed = [[MockTrackpadEvent alloc] init];
+        changed.locationInWindow = NSMakePoint(200, 400);
+        changed.hasPreciseScrollingDeltas = YES;
+        changed.phase = NSEventPhaseChanged;
+        changed.scrollingDeltaX = 10.0;
+        changed.scrollingDeltaY = -20.0;
+        [ctrl handleScrollWheel:(NSEvent *)changed inView:view];
+        assert(sink.touchCount == 2);
+        assert(sink.lastTouchAction == MirrorTouchActionMove);
+        assert(sink.lastTouchPoint.y < 1200.0);
+
+        MockTrackpadEvent *ended = [[MockTrackpadEvent alloc] init];
+        ended.locationInWindow = NSMakePoint(200, 400);
+        ended.hasPreciseScrollingDeltas = YES;
+        ended.phase = NSEventPhaseEnded;
+        [ctrl handleScrollWheel:(NSEvent *)ended inView:view];
+        assert(!ctrl.isScrollTouchActive);
+        assert(sink.touchCount == 3);
+        assert(sink.lastTouchAction == MirrorTouchActionUp);
+        assert(sink.lastTouchPressure == 0.0f);
+
+        // Momentum coasting must be ignored
+        MockTrackpadEvent *momentum = [[MockTrackpadEvent alloc] init];
+        momentum.locationInWindow = NSMakePoint(200, 400);
+        momentum.hasPreciseScrollingDeltas = YES;
+        momentum.phase = NSEventPhaseNone;
+        momentum.momentumPhase = NSEventPhaseChanged;
+        momentum.scrollingDeltaY = -15.0;
+        [ctrl handleScrollWheel:(NSEvent *)momentum inView:view];
+        assert(sink.touchCount == 3);
+
+        // 3. Physical mouse wheel fallback
+        MockTrackpadEvent *wheel = [[MockTrackpadEvent alloc] init];
+        wheel.locationInWindow = NSMakePoint(200, 400);
+        wheel.hasPreciseScrollingDeltas = NO;
+        wheel.scrollingDeltaX = 0.0;
+        wheel.scrollingDeltaY = 3.0;
+        [ctrl handleScrollWheel:(NSEvent *)wheel inView:view];
+        assert(sink.scrollCount == 1);
+        assert(fabs(sink.lastVScroll - 3.0f) < 0.01f);
+
+        // 4. Cmd + 2-finger swipe navigation
+        MockTrackpadEvent *cmdBegan = [[MockTrackpadEvent alloc] init];
+        cmdBegan.hasPreciseScrollingDeltas = YES;
+        cmdBegan.modifierFlags = NSEventModifierFlagCommand;
+        cmdBegan.phase = NSEventPhaseBegan;
+        [ctrl handleScrollWheel:(NSEvent *)cmdBegan inView:view];
+
+        MockTrackpadEvent *cmdUp = [[MockTrackpadEvent alloc] init];
+        cmdUp.hasPreciseScrollingDeltas = YES;
+        cmdUp.modifierFlags = NSEventModifierFlagCommand;
+        cmdUp.phase = NSEventPhaseChanged;
+        cmdUp.scrollingDeltaY = -50.0;
+        [ctrl handleScrollWheel:(NSEvent *)cmdUp inView:view];
+        assert(sink.keycodeCount == 1);
+        assert(sink.lastKeycode == 3); // KEYCODE_HOME
+
+        MockTrackpadEvent *cmdEnd = [[MockTrackpadEvent alloc] init];
+        cmdEnd.hasPreciseScrollingDeltas = YES;
+        cmdEnd.modifierFlags = NSEventModifierFlagCommand;
+        cmdEnd.phase = NSEventPhaseEnded;
+        [ctrl handleScrollWheel:(NSEvent *)cmdEnd inView:view];
+
+        [ctrl handleScrollWheel:(NSEvent *)cmdBegan inView:view];
+        MockTrackpadEvent *cmdDown = [[MockTrackpadEvent alloc] init];
+        cmdDown.hasPreciseScrollingDeltas = YES;
+        cmdDown.modifierFlags = NSEventModifierFlagCommand;
+        cmdDown.phase = NSEventPhaseChanged;
+        cmdDown.scrollingDeltaY = 50.0;
+        [ctrl handleScrollWheel:(NSEvent *)cmdDown inView:view];
+        assert(sink.keycodeCount == 2);
+        assert(sink.lastKeycode == 187); // KEYCODE_APP_SWITCH
+        [ctrl handleScrollWheel:(NSEvent *)cmdEnd inView:view];
+
+        [ctrl handleScrollWheel:(NSEvent *)cmdBegan inView:view];
+        MockTrackpadEvent *cmdLeft = [[MockTrackpadEvent alloc] init];
+        cmdLeft.hasPreciseScrollingDeltas = YES;
+        cmdLeft.modifierFlags = NSEventModifierFlagCommand;
+        cmdLeft.phase = NSEventPhaseChanged;
+        cmdLeft.scrollingDeltaX = -50.0;
+        [ctrl handleScrollWheel:(NSEvent *)cmdLeft inView:view];
+        assert(sink.keycodeCount == 3);
+        assert(sink.lastKeycode == 4); // KEYCODE_BACK
+        [ctrl handleScrollWheel:(NSEvent *)cmdEnd inView:view];
+
+        // 5. Dual-finger pinch & rotate multitouch
+        [sink.touchLog removeAllObjects];
+        MockTrackpadEvent *pinchBegan = [[MockTrackpadEvent alloc] init];
+        pinchBegan.locationInWindow = NSMakePoint(200, 400);
+        pinchBegan.phase = NSEventPhaseBegan;
+        [ctrl handleMagnify:(NSEvent *)pinchBegan inView:view];
+        assert(ctrl.isMultiTouchActive);
+        assert(sink.touchLog.count == 2);
+
+        MockTrackpadEvent *pinchChange = [[MockTrackpadEvent alloc] init];
+        pinchChange.locationInWindow = NSMakePoint(200, 400);
+        pinchChange.phase = NSEventPhaseChanged;
+        pinchChange.magnification = 0.5;
+        [ctrl handleMagnify:(NSEvent *)pinchChange inView:view];
+        assert(sink.touchLog.count == 4);
+
+        MockTrackpadEvent *rotChange = [[MockTrackpadEvent alloc] init];
+        rotChange.locationInWindow = NSMakePoint(200, 400);
+        rotChange.phase = NSEventPhaseChanged;
+        rotChange.rotation = 45.0f;
+        [ctrl handleRotate:(NSEvent *)rotChange inView:view];
+        assert(sink.touchLog.count == 6);
+
+        // 6. cancelActiveTouches cleans up active multitouch
+        [ctrl cancelActiveTouches];
+        assert(!ctrl.isMultiTouchActive);
+        assert(sink.lastTouchAction == MirrorTouchActionCancel);
     }
 }
 
@@ -320,6 +519,229 @@ test_hud_function_call(void) {
     }
 }
 
+@interface MockInputBridgeCollector : MirrorInputBridge
+@property (nonatomic, assign) int lastReceivedEventType;
+@property (nonatomic, assign) float lastMouseX;
+@property (nonatomic, assign) float lastMouseY;
+@property (nonatomic, assign) float lastRelX;
+@property (nonatomic, assign) float lastRelY;
+@property (nonatomic, assign) SDL_Keycode lastKeycode;
+@property (nonatomic, assign) SDL_Scancode lastScancode;
+@property (nonatomic, assign) uint16_t lastMod;
+@property (nonatomic, copy) NSString *lastTextInput;
+@end
+
+@implementation MockInputBridgeCollector
+- (void)dispatchSdlEvent:(const SDL_Event *)event {
+    _lastReceivedEventType = event->type;
+    if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        _lastMouseX = event->button.x;
+        _lastMouseY = event->button.y;
+    } else if (event->type == SDL_EVENT_MOUSE_MOTION) {
+        _lastMouseX = event->motion.x;
+        _lastMouseY = event->motion.y;
+        _lastRelX = event->motion.xrel;
+        _lastRelY = event->motion.yrel;
+    } else if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+        _lastKeycode = event->key.key;
+        _lastScancode = event->key.scancode;
+        _lastMod = event->key.mod;
+    } else if (event->type == SDL_EVENT_TEXT_INPUT) {
+        _lastTextInput = [NSString stringWithUTF8String:event->text.text];
+    }
+}
+@end
+
+static void
+test_display_view_and_avsamplebuffer_layer(void) {
+    @autoreleasepool {
+        NSRect viewRect = NSMakeRect(0, 0, 400, 800);
+        MirrorDisplayView *displayView = [[MirrorDisplayView alloc] initWithFrame:viewRect];
+        assert(displayView != nil);
+        assert(displayView.sampleBufferLayer != nil);
+        assert(displayView.sampleBufferLayer.superlayer == displayView.layer);
+        assert([displayView.sampleBufferLayer.videoGravity isEqualToString:AVLayerVideoGravityResizeAspect]);
+
+        // Layout update
+        [displayView layout];
+        assert(NSEqualRects(displayView.sampleBufferLayer.frame, viewRect));
+
+        // Content rect update
+        NSRect contentRect = NSMakeRect(10, 20, 380, 760);
+        [displayView updateContentRect:contentRect];
+        assert(NSEqualRects(displayView.contentRect, contentRect));
+        assert(NSEqualRects(displayView.sampleBufferLayer.frame, contentRect));
+
+        // Create test CVPixelBuffer and enqueue into AVSampleBufferDisplayLayer
+        NSDictionary *attrs = @{
+            (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        CVPixelBufferRef pixelBuffer = NULL;
+        CVReturn ret = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            1080,
+            2400,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            (__bridge CFDictionaryRef)attrs,
+            &pixelBuffer
+        );
+        assert(ret == kCVReturnSuccess && pixelBuffer != NULL);
+
+        [displayView enqueuePixelBuffer:pixelBuffer orientation:0];
+        [displayView enqueuePixelBuffer:pixelBuffer orientation:1]; // 90 CW
+        [displayView enqueuePixelBuffer:pixelBuffer orientation:2]; // 180
+        [displayView enqueuePixelBuffer:pixelBuffer orientation:3]; // 270 CW
+
+        CFRelease(pixelBuffer);
+
+        [displayView clearDisplay];
+    }
+}
+
+static void
+test_input_bridge_event_forwarding(void) {
+    @autoreleasepool {
+        NSRect viewRect = NSMakeRect(0, 0, 400, 800);
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:viewRect
+                                                       styleMask:NSWindowStyleMaskBorderless
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        MirrorDisplayView *displayView = [[MirrorDisplayView alloc] initWithFrame:viewRect];
+        [window.contentView addSubview:displayView];
+
+        MockInputBridgeCollector *bridge =
+            [[MockInputBridgeCollector alloc] initWithDisplayView:displayView
+                                                     inputManager:NULL
+                                                       controller:NULL
+                                                           screen:NULL];
+        displayView.inputBridge = bridge;
+
+        // Test Mouse Down: Cocoa point (50, 100) -> scrcpy point (50, 800 - 100 = 700)
+        NSEvent *mouseDownEvt = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                   location:NSMakePoint(50, 100)
+                                              modifierFlags:0
+                                                  timestamp:1.0
+                                               windowNumber:window.windowNumber
+                                                    context:nil
+                                                eventNumber:1
+                                                 clickCount:1
+                                                   pressure:1.0];
+
+        // Test acceptsFirstMouse and First Responder acquisition
+        assert([displayView acceptsFirstMouse:nil] == YES);
+        [displayView mouseDown:mouseDownEvt];
+        assert(window.firstResponder == displayView);
+
+        [bridge processMouseDown:mouseDownEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        assert(fabs(bridge.lastMouseX - 50.0) < 0.01);
+        assert(fabs(bridge.lastMouseY - 700.0) < 0.01);
+
+        // Test Mouse Motion: Cocoa point (150, 300) -> scrcpy point (150, 800 - 300 = 500)
+        // With deltaX = 10.0, deltaY = 20.0 -> yrel should be +20.0 (not inverted)
+        NSEvent *mouseMoveEvt = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                                   location:NSMakePoint(150, 300)
+                                              modifierFlags:0
+                                                  timestamp:1.05
+                                               windowNumber:window.windowNumber
+                                                    context:nil
+                                                eventNumber:2
+                                                 clickCount:0
+                                                   pressure:0.0];
+        [bridge processMouseMoved:mouseMoveEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_MOUSE_MOTION);
+        assert(fabs(bridge.lastMouseX - 150.0) < 0.01);
+        assert(fabs(bridge.lastMouseY - 500.0) < 0.01);
+
+        // Test Key Down: 'A' (macOS keycode 0)
+        NSEvent *keyEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                           location:NSZeroPoint
+                                      modifierFlags:NSEventModifierFlagCommand
+                                          timestamp:1.1
+                                       windowNumber:window.windowNumber
+                                            context:nil
+                                         characters:@"a"
+                        charactersIgnoringModifiers:@"a"
+                                          isARepeat:NO
+                                            keyCode:0];
+        [bridge processKeyDown:keyEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_KEY_DOWN);
+        assert(bridge.lastKeycode == SDLK_A);
+        assert(bridge.lastScancode == SDL_SCANCODE_A);
+        assert(bridge.lastMod & SDL_KMOD_GUI);
+        assert(SDL_GetModState() & SDL_KMOD_GUI);
+
+        // Test Punctuation Key: '.' (macOS keycode 47)
+        NSEvent *periodKeyEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                 location:NSZeroPoint
+                                            modifierFlags:0
+                                                timestamp:1.15
+                                             windowNumber:window.windowNumber
+                                                  context:nil
+                                               characters:@"."
+                              charactersIgnoringModifiers:@"."
+                                                isARepeat:NO
+                                                  keyCode:47];
+        [bridge processKeyDown:periodKeyEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_KEY_DOWN);
+        assert(bridge.lastKeycode == SDLK_PERIOD);
+        assert(bridge.lastScancode == SDL_SCANCODE_PERIOD);
+
+        // Test Punctuation Key: '/' (macOS keycode 44)
+        NSEvent *slashKeyEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                location:NSZeroPoint
+                                           modifierFlags:0
+                                               timestamp:1.16
+                                            windowNumber:window.windowNumber
+                                                 context:nil
+                                              characters:@"/"
+                             charactersIgnoringModifiers:@"/"
+                                               isARepeat:NO
+                                                 keyCode:44];
+        [bridge processKeyDown:slashKeyEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_KEY_DOWN);
+        assert(bridge.lastKeycode == SDLK_SLASH);
+        assert(bridge.lastScancode == SDL_SCANCODE_SLASH);
+
+        // Test Function Key: F1 (macOS keycode 122)
+        NSEvent *f1KeyEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:1.17
+                                         windowNumber:window.windowNumber
+                                              context:nil
+                                           characters:@""
+                          charactersIgnoringModifiers:@""
+                                            isARepeat:NO
+                                              keyCode:122];
+        [bridge processKeyDown:f1KeyEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_KEY_DOWN);
+        assert(bridge.lastKeycode == SDLK_F1);
+        assert(bridge.lastScancode == SDL_SCANCODE_F1);
+
+        // Test Shortcut Key: 'H' (macOS keycode 4) for Home action
+        NSEvent *homeKeyEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                               location:NSZeroPoint
+                                          modifierFlags:NSEventModifierFlagCommand
+                                              timestamp:1.2
+                                           windowNumber:window.windowNumber
+                                                context:nil
+                                             characters:@"h"
+                            charactersIgnoringModifiers:@"h"
+                                              isARepeat:NO
+                                                keyCode:4];
+        [bridge processKeyDown:homeKeyEvt];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_KEY_DOWN);
+        assert(bridge.lastKeycode == SDLK_H);
+        assert(bridge.lastScancode == SDL_SCANCODE_H);
+
+        // Test Text Input
+        [bridge processTextInput:@"Sidekick Native Input"];
+        assert(bridge.lastReceivedEventType == SDL_EVENT_TEXT_INPUT);
+        assert([bridge.lastTextInput isEqualToString:@"Sidekick Native Input"]);
+    }
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -327,11 +749,13 @@ int main(int argc, char *argv[]) {
     [NSApplication sharedApplication];
 
     test_toolbar_controller_lifecycle();
-    test_homebar_interaction();
+    test_trackpad_gesture_controller();
     test_control_msg_injections();
     test_window_overlay_and_fullscreen();
     test_menubar_status_item();
     test_hud_function_call();
+    test_display_view_and_avsamplebuffer_layer();
+    test_input_bridge_event_forwarding();
 
     return 0;
 }

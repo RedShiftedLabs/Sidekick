@@ -28,6 +28,8 @@ public final class ControlPolicy {
     public static final int CLIPBOARD_TEXT_MAX_BYTES = MESSAGE_MAX_SIZE - 14; // type + sequence + paste flag + length
     public static final int START_APP_MAX_BYTES = 255; // 1-byte length prefix
     public static final int SCAN_FILE_PATH_MAX_BYTES = 256;
+    public static final int FILE_NAME_MAX_BYTES = 255;
+    public static final int FILE_CHUNK_MAX_BYTES = 65536;
     public static final int UHID_NAME_MAX_BYTES = 127; // kernel: name[128] including the trailing NUL
     public static final int UHID_REPORT_DESC_MAX_BYTES = 4096; // kernel: HID_MAX_DESCRIPTOR_SIZE
     public static final int UHID_INPUT_MAX_BYTES = 64; // the client sends at most 15 (SC_HID_MAX_SIZE)
@@ -126,6 +128,9 @@ public final class ControlPolicy {
                 return (groups & GROUP_UHID) != 0;
             case ControlMessage.TYPE_START_APP:
             case ControlMessage.TYPE_SCAN_FILE:
+            case ControlMessage.TYPE_FILE_BEGIN:
+            case ControlMessage.TYPE_FILE_CHUNK:
+            case ControlMessage.TYPE_FILE_END:
                 return (groups & GROUP_APP) != 0;
             default:
                 // includes CAMERA_* on a display session, and any type added in the future
@@ -212,5 +217,22 @@ public final class ControlPolicy {
 
     public static boolean isValidDisplaySize(int width, int height) {
         return width > 0 && height > 0 && width <= DISPLAY_MAX_DIMENSION && height <= DISPLAY_MAX_DIMENSION;
+    }
+
+    /** Validate a basename for in-band file transfer (no path separators, traversal, or control chars). */
+    public static boolean isValidFileName(String name) {
+        if (name == null || name.isEmpty() || name.length() > FILE_NAME_MAX_BYTES) {
+            return false;
+        }
+        if (".".equals(name) || "..".equals(name)) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); ++i) {
+            char c = name.charAt(i);
+            if (c == '/' || c == '\\' || c == '\0' || Character.isISOControl(c)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

@@ -1,0 +1,427 @@
+#import "ui_display_view.h"
+#import "ui_input_bridge.h"
+#import <QuartzCore/QuartzCore.h>
+
+#include <libavutil/frame.h>
+#include <libavutil/pixfmt.h>
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmacro-redefined"
+#include "util/log.h"
+#pragma clang diagnostic pop
+
+@interface MirrorDisplayView () {
+    NSTrackingArea *_trackingArea;
+}
+@end
+
+@implementation MirrorDisplayView
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor blackColor].CGColor;
+        self.layer.masksToBounds = YES;
+
+        _sampleBufferLayer = [[AVSampleBufferDisplayLayer alloc] init];
+        _sampleBufferLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        _sampleBufferLayer.backgroundColor = [NSColor blackColor].CGColor;
+        _sampleBufferLayer.frame = self.bounds;
+        [self.layer addSublayer:_sampleBufferLayer];
+
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    if (_sampleBufferLayer) {
+        [_sampleBufferLayer flushAndRemoveImage];
+        [_sampleBufferLayer removeFromSuperlayer];
+        _sampleBufferLayer = nil;
+    }
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+    }
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                 options:(NSTrackingMouseMoved |
+                                                          NSTrackingActiveAlways |
+                                                          NSTrackingInVisibleRect)
+                                                   owner:self
+                                                userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)layout {
+    [super layout];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (NSIsEmptyRect(_contentRect)) {
+        _sampleBufferLayer.frame = self.bounds;
+    } else {
+        _sampleBufferLayer.frame = _contentRect;
+    }
+    [CATransaction commit];
+}
+
+- (void)updateContentRect:(NSRect)rect {
+    _contentRect = rect;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _sampleBufferLayer.frame = rect;
+    [CATransaction commit];
+}
+
+- (void)enqueuePixelBuffer:(CVPixelBufferRef)pixelBuffer orientation:(int)orientation {
+    if (!pixelBuffer || !_sampleBufferLayer) {
+        return;
+    }
+
+    CMSampleTimingInfo timing = {
+        .duration = kCMTimeInvalid,
+        .presentationTimeStamp = kCMTimeInvalid,
+        .decodeTimeStamp = kCMTimeInvalid,
+    };
+
+    CMVideoFormatDescriptionRef formatDesc = NULL;
+    OSStatus status = CMVideoFormatDescriptionCreateForImageBuffer(
+        kCFAllocatorDefault,
+        pixelBuffer,
+        &formatDesc
+    );
+    if (status != noErr || !formatDesc) {
+        return;
+    }
+
+    CMSampleBufferRef sampleBuffer = NULL;
+    status = CMSampleBufferCreateForImageBuffer(
+        kCFAllocatorDefault,
+        pixelBuffer,
+        true,
+        NULL,
+        NULL,
+        formatDesc,
+        &timing,
+        &sampleBuffer
+    );
+    CFRelease(formatDesc);
+
+    if (status != noErr || !sampleBuffer) {
+        return;
+    }
+
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, YES);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    }
+
+    if (_sampleBufferLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [_sampleBufferLayer flushAndRemoveImage];
+    }
+
+    CGFloat angle = 0.0;
+    switch (orientation) {
+        case 1: // SC_ORIENTATION_90 (90 deg CW)
+            angle = -M_PI / 2.0;
+            break;
+        case 2: // SC_ORIENTATION_180
+            angle = M_PI;
+            break;
+        case 3: // SC_ORIENTATION_270 (270 deg CW = 90 deg CCW)
+            angle = M_PI / 2.0;
+            break;
+        default:
+            angle = 0.0;
+            break;
+    }
+    if (angle != 0.0) {
+        _sampleBufferLayer.transform = CATransform3DMakeRotation(angle, 0.0, 0.0, 1.0);
+    } else {
+        _sampleBufferLayer.transform = CATransform3DIdentity;
+    }
+
+    [_sampleBufferLayer enqueueSampleBuffer:sampleBuffer];
+    CFRelease(sampleBuffer);
+}
+
+- (void)enqueueSoftwareFrame:(const void *)avframe orientation:(int)orientation {
+    if (!avframe) {
+        return;
+    }
+
+    const AVFrame *frame = (const AVFrame *)avframe;
+    int width = frame->width;
+    int height = frame->height;
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    NSDictionary *pixelAttributes = @{
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+
+    CVPixelBufferRef pixelBuffer = NULL;
+    CVReturn cvRet = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        (__bridge CFDictionaryRef)pixelAttributes,
+        &pixelBuffer
+    );
+
+    if (cvRet == kCVReturnSuccess && pixelBuffer) {
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, 0);
+
+        void *yDest = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+        size_t yDestStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+
+        void *uvDest = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+        size_t uvDestStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+
+        if (frame->format == AV_PIX_FMT_NV12) {
+            const uint8_t *ySrc = frame->data[0];
+            int ySrcStride = frame->linesize[0];
+            const uint8_t *uvSrc = frame->data[1];
+            int uvSrcStride = frame->linesize[1];
+
+            for (int r = 0; r < height; ++r) {
+                memcpy((uint8_t *)yDest + r * yDestStride, ySrc + r * ySrcStride, width);
+            }
+            int uvHeight = (height + 1) / 2;
+            for (int r = 0; r < uvHeight; ++r) {
+                memcpy((uint8_t *)uvDest + r * uvDestStride, uvSrc + r * uvSrcStride, width);
+            }
+        } else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+            const uint8_t *ySrc = frame->data[0];
+            int ySrcStride = frame->linesize[0];
+            const uint8_t *uSrc = frame->data[1];
+            int uSrcStride = frame->linesize[1];
+            const uint8_t *vSrc = frame->data[2];
+            int vSrcStride = frame->linesize[2];
+
+            for (int r = 0; r < height; ++r) {
+                memcpy((uint8_t *)yDest + r * yDestStride, ySrc + r * ySrcStride, width);
+            }
+            int uvHeight = (height + 1) / 2;
+            int uvWidth = (width + 1) / 2;
+            for (int r = 0; r < uvHeight; ++r) {
+                const uint8_t *uRow = uSrc + r * uSrcStride;
+                const uint8_t *vRow = vSrc + r * vSrcStride;
+                uint8_t *dstRow = (uint8_t *)uvDest + r * uvDestStride;
+                for (int c = 0; c < uvWidth; ++c) {
+                    dstRow[2 * c] = uRow[c];
+                    dstRow[2 * c + 1] = vRow[c];
+                }
+            }
+        }
+
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+
+        [self enqueuePixelBuffer:pixelBuffer orientation:orientation];
+        CVPixelBufferRelease(pixelBuffer);
+    }
+}
+
+- (void)clearDisplay {
+    if (_sampleBufferLayer) {
+        [_sampleBufferLayer flushAndRemoveImage];
+    }
+    self.layer.contents = nil;
+}
+
+#pragma mark - First Responder & Event Handling
+
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+- (BOOL)canBecomeKeyView {
+    return YES;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    if (_inputBridge) {
+        [_inputBridge processMouseDown:event];
+    }
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processMouseUp:event];
+    }
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processMouseMoved:event];
+    }
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processMouseDragged:event];
+    }
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processRightMouseDown:event];
+    }
+}
+
+- (void)rightMouseUp:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processRightMouseUp:event];
+    }
+}
+
+- (void)rightMouseDragged:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processRightMouseDragged:event];
+    }
+}
+
+- (void)otherMouseDown:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processOtherMouseDown:event];
+    }
+}
+
+- (void)otherMouseUp:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processOtherMouseUp:event];
+    }
+}
+
+- (void)otherMouseDragged:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processOtherMouseDragged:event];
+    }
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processScrollWheel:event];
+    }
+}
+
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processMagnify:event];
+    }
+}
+
+- (void)rotateWithEvent:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processRotate:event];
+    }
+}
+
+- (void)keyDown:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processKeyDown:event];
+    }
+}
+
+- (void)keyUp:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processKeyUp:event];
+    }
+}
+
+- (void)flagsChanged:(NSEvent *)event {
+    if (_inputBridge) {
+        [_inputBridge processFlagsChanged:event];
+    }
+}
+
+#pragma mark - Drag and Drop
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pboard = [sender draggingPasteboard];
+    if ([[pboard types] containsObject:NSPasteboardTypeFileURL]) {
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (_inputBridge) {
+        return [_inputBridge processDragOperation:sender];
+    }
+    return NO;
+}
+
+#pragma mark - NSTextInputClient
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    if (_inputBridge) {
+        NSString *text = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : string;
+        [_inputBridge processTextInput:text];
+    }
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    (void)string;
+    (void)selectedRange;
+    (void)replacementRange;
+}
+
+- (void)unmarkText {}
+
+- (NSRange)selectedRange {
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (NSRange)markedRange {
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (BOOL)hasMarkedText {
+    return NO;
+}
+
+- (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
+    (void)range;
+    (void)actualRange;
+    return nil;
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
+    return @[];
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
+    (void)range;
+    (void)actualRange;
+    return NSZeroRect;
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    (void)point;
+    return 0;
+}
+
+@end

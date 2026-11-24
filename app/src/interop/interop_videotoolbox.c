@@ -9,6 +9,9 @@
 #include <libavutil/pixdesc.h>
 
 #include "util/log.h"
+#ifdef __APPLE__
+# include "macos/ui/ui_macos.h"
+#endif
 
 /** Downcast interop to sc_interop_videotoolbox */
 #define DOWNCAST(INTEROP) \
@@ -97,6 +100,18 @@ sc_interop_videotoolbox_import(struct sc_interop *interop,
                      || interop->frame_size.width != size.width
                      || interop->frame_size.height != size.height;
 
+#ifdef __APPLE__
+    if (ui_macos_is_native_display_active()) {
+        ui_macos_render_pixel_buffer(pixel_buffer, 0);
+        interop->frame_size = size;
+        if (size_changed) {
+            LOGI("Direct VideoToolbox Display (AVSampleBufferDisplayLayer): %" PRIu16 "x%" PRIu16,
+                 size.width, size.height);
+        }
+        return true;
+    }
+#endif
+
     SDL_Colorspace colorspace =
         sc_interop_to_sdl_color_space(frame->colorspace, frame->color_range);
     SDL_Texture *texture =
@@ -124,10 +139,18 @@ sc_interop_videotoolbox_import(struct sc_interop *interop,
 // requested)
 struct sc_interop_videotoolbox *
 sc_interop_videotoolbox_new(SDL_Renderer *renderer) {
-    const char *renderer_name = SDL_GetRendererName(renderer);
-    if (!renderer_name || strcmp(renderer_name, "metal")) {
-        LOGI("VideoToolbox not available: the renderer is not Metal");
-        return NULL;
+#ifdef __APPLE__
+    bool native_display = ui_macos_is_native_display_active();
+#else
+    bool native_display = false;
+#endif
+
+    if (!native_display) {
+        const char *renderer_name = renderer ? SDL_GetRendererName(renderer) : NULL;
+        if (!renderer_name || strcmp(renderer_name, "metal")) {
+            LOGI("VideoToolbox not available: the renderer is not Metal");
+            return NULL;
+        }
     }
 
     struct sc_interop_videotoolbox *vt = malloc(sizeof(*vt));

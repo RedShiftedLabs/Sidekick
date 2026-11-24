@@ -19,6 +19,8 @@
 #define SC_CONTROL_MSG_CLIPBOARD_TEXT_MAX_LENGTH (SC_CONTROL_MSG_MAX_SIZE - 14)
 
 #define SC_CONTROL_MSG_SCAN_FILE_PATH_MAX_LENGTH 256
+#define SC_CONTROL_MSG_FILE_NAME_MAX_LENGTH 255
+#define SC_CONTROL_MSG_FILE_CHUNK_MAX_SIZE 65536
 
 #define SC_POINTER_ID_MOUSE UINT64_C(-1)
 #define SC_POINTER_ID_GENERIC_FINGER UINT64_C(-2)
@@ -51,6 +53,9 @@ enum sc_control_msg_type {
     SC_CONTROL_MSG_TYPE_RESIZE_DISPLAY,
     SC_CONTROL_MSG_TYPE_SCAN_FILE,
     SC_CONTROL_MSG_TYPE_DISMISS_KEYGUARD,
+    SC_CONTROL_MSG_TYPE_FILE_BEGIN,
+    SC_CONTROL_MSG_TYPE_FILE_CHUNK,
+    SC_CONTROL_MSG_TYPE_FILE_END,
 };
 
 enum sc_copy_key {
@@ -129,6 +134,20 @@ struct sc_control_msg {
         struct {
             char *path; // owned, to be freed by free()
         } scan_file;
+        struct {
+            uint32_t transfer_id;
+            uint64_t total_size;
+            char *name; // owned, to be freed by free()
+        } file_begin;
+        struct {
+            uint32_t transfer_id;
+            uint32_t size;
+            uint8_t *data; // owned, to be freed by free()
+        } file_chunk;
+        struct {
+            uint32_t transfer_id;
+            bool cancel;
+        } file_end;
     };
 };
 

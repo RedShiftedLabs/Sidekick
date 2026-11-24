@@ -1005,10 +1005,14 @@ sc_input_manager_process_mouse_wheel(struct sc_input_manager *im,
   }
 
   // mouse_x and mouse_y are expressed in pixels relative to the window
-  float mouse_x;
-  float mouse_y;
+  float mouse_x = 0;
+  float mouse_y = 0;
   uint32_t buttons = SDL_GetMouseState(&mouse_x, &mouse_y);
   (void)buttons; // Actual buttons are tracked manually to ignore shortcuts
+  if (mouse_x == 0 && mouse_y == 0 && (event->mouse_x != 0 || event->mouse_y != 0)) {
+    mouse_x = event->mouse_x;
+    mouse_y = event->mouse_y;
+  }
 
   float hscroll = event->x;
   float vscroll = event->y;

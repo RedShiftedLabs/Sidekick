@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 
 struct sc_controller;
+struct sc_screen;
 
 enum handover_tier {
     HANDOVER_TIER_NONE = 0,
@@ -34,6 +35,21 @@ ui_macos_apply_app_icon(void);
 
 void
 ui_macos_show_handover_hud(enum handover_tier tier);
+
+bool
+ui_macos_is_native_display_active(void);
+
+void
+ui_macos_render_pixel_buffer(void *pixel_buffer, int orientation);
+
+void
+ui_macos_render_software_frame(const void *avframe, int orientation);
+
+void
+ui_macos_update_content_rect(const SDL_FRect *rect);
+
+void
+ui_macos_attach_display(struct sc_screen *screen);
 
 #define sc_ui_macos_configure_window ui_macos_configure_window
 #define sc_ui_macos_update_window ui_macos_update_window

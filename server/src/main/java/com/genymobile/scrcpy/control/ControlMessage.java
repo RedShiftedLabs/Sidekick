@@ -31,6 +31,9 @@ public final class ControlMessage {
     public static final int TYPE_RESIZE_DISPLAY = 21;
     public static final int TYPE_SCAN_FILE = 22;
     public static final int TYPE_DISMISS_KEYGUARD = 23;
+    public static final int TYPE_FILE_BEGIN = 24;
+    public static final int TYPE_FILE_CHUNK = 25;
+    public static final int TYPE_FILE_END = 26;
 
     public static final long SEQUENCE_INVALID = 0;
 
@@ -193,6 +196,31 @@ public final class ControlMessage {
         ControlMessage msg = new ControlMessage();
         msg.type = TYPE_SCAN_FILE;
         msg.text = path;
+        return msg;
+    }
+
+    public static ControlMessage createFileBegin(int transferId, long totalSize, String fileName) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_FILE_BEGIN;
+        msg.id = transferId;
+        msg.sequence = totalSize;
+        msg.text = fileName;
+        return msg;
+    }
+
+    public static ControlMessage createFileChunk(int transferId, byte[] data) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_FILE_CHUNK;
+        msg.id = transferId;
+        msg.data = data;
+        return msg;
+    }
+
+    public static ControlMessage createFileEnd(int transferId, boolean cancel) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_FILE_END;
+        msg.id = transferId;
+        msg.on = cancel;
         return msg;
     }
 

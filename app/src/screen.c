@@ -27,6 +27,7 @@ configure_macos_window(struct sc_screen *screen) {
     }
     const char *title = SDL_GetWindowTitle(screen->window);
     ui_macos_configure_window(screen->window, screen->controller, title);
+    ui_macos_attach_display(screen);
 }
 #else
 static inline void
@@ -285,6 +286,13 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
         sc_screen_update_content_rect(screen);
     }
 
+#ifdef __APPLE__
+    if (ui_macos_is_native_display_active() && !screen->is_icon_active) {
+        ui_macos_update_content_rect(&screen->rect);
+        return;
+    }
+#endif
+
     SDL_Renderer *renderer = screen->renderer;
     struct sc_screen_bg_color bg = screen->bg;
     SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 0);
@@ -420,7 +428,9 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
     }
 }
 
-#define CONTINUOUS_RESIZING_WORKAROUND
+#ifndef __APPLE__
+# define CONTINUOUS_RESIZING_WORKAROUND
+#endif
 
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
 // On Windows and MacOS, resizing blocks the event loop, so resizing events are
@@ -868,6 +878,9 @@ sc_screen_join(struct sc_screen *screen) {
 
 void
 sc_screen_destroy(struct sc_screen *screen) {
+#ifdef __APPLE__
+    ui_macos_attach_display(NULL);
+#endif
 #ifndef NDEBUG
     assert(!screen->open);
 #endif
@@ -1011,6 +1024,21 @@ sc_screen_apply_frame(struct sc_screen *screen, bool can_resize) {
         set_content_size(screen, new_content_size, can_resize);
         sc_screen_update_content_rect(screen);
     }
+
+#ifdef __APPLE__
+    if (ui_macos_is_native_display_active()) {
+        if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+            bool ok = sc_texture_update(&screen->tex, frame);
+            if (!ok) {
+                return false;
+            }
+        } else {
+            ui_macos_render_software_frame(frame, (int)screen->orientation);
+        }
+        sc_screen_render(screen, false);
+        return true;
+    }
+#endif
 
     bool ok = sc_texture_update(&screen->tex, frame);
     if (!ok) {

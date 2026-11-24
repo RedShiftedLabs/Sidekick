@@ -13,3 +13,16 @@ inject_single_keycode(struct sc_controller *controller, int keycode);
 
 void
 set_display_power(struct sc_controller *controller, bool on);
+
+void
+expand_notification_panel(struct sc_controller *controller);
+
+void
+cancel_touch(struct sc_controller *controller);
+
+void
+switch_to_last_app(struct sc_controller *controller);
+
+void
+open_app_search(struct sc_controller *controller);
+

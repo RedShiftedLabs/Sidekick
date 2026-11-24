@@ -1,5 +1,4 @@
-#ifndef SC_UI_MACOS_H
-#define SC_UI_MACOS_H
+#pragma once
 
 #include "common.h"
 #include <SDL3/SDL.h>
@@ -27,4 +26,3 @@ sc_ui_macos_apply_app_icon(void);
 void
 sc_ui_macos_show_handover_hud(enum sc_handover_tier tier);
 
-#endif

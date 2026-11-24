@@ -1,6 +1,9 @@
 #pragma once
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmacro-redefined"
 #include "common.h"
+#pragma clang diagnostic pop
 #include <SDL3/SDL.h>
 
 struct sc_controller;

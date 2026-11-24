@@ -23,6 +23,107 @@
 static const char kOverlayControllerKey = 'c';
 static __weak NSWindow *s_activeMirrorWindow = nil;
 
+typedef NS_ENUM(NSInteger, ActiveEdgeGesture) {
+    ActiveEdgeGestureNone = 0,
+    ActiveEdgeGestureLeft,
+    ActiveEdgeGestureRight,
+    ActiveEdgeGestureTop,
+};
+
+@interface MirrorGuardEdgeIndicatorView : NSVisualEffectView
+@property (nonatomic, assign) BOOL isLeftEdge;
+@property (nonatomic, strong) NSImageView *chevronView;
+
+- (instancetype)initWithEdge:(BOOL)isLeftEdge;
+- (void)updateWithY:(CGFloat)centerY progress:(CGFloat)progress;
+- (void)pulse;
+- (void)dismissAnimated;
+@end
+
+@implementation MirrorGuardEdgeIndicatorView
+
+- (instancetype)initWithEdge:(BOOL)isLeftEdge {
+    self = [super initWithFrame:NSZeroRect];
+    if (self) {
+        _isLeftEdge = isLeftEdge;
+        self.wantsLayer = YES;
+        self.material = NSVisualEffectMaterialHUDWindow;
+        self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        self.state = NSVisualEffectStateActive;
+        self.layer.masksToBounds = YES;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.layer.cornerRadius = 14.0;
+        self.layer.borderWidth = 0.75;
+        self.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.15].CGColor;
+        self.layer.shadowColor = [NSColor whiteColor].CGColor;
+        self.layer.shadowOffset = CGSizeZero;
+        self.layer.shadowRadius = 8.0;
+        self.layer.shadowOpacity = 0.0;
+        self.alphaValue = 0.0;
+
+        _chevronView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
+        NSString *symbol = @"chevron.backward";
+        if (@available(macOS 11.0, *)) {
+            _chevronView.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+        }
+        _chevronView.contentTintColor = [NSColor colorWithWhite:0.95 alpha:1.0];
+        _chevronView.imageScaling = NSImageScaleProportionallyDown;
+        [self addSubview:_chevronView];
+    }
+    return self;
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+
+- (void)updateWithY:(CGFloat)centerY progress:(CGFloat)progress {
+    if (!self.superview) {
+        return;
+    }
+    CGFloat clampedProgress = MIN(1.0, MAX(0.0, progress));
+    CGFloat indicatorHeight = 56.0;
+    CGFloat maxExtension = 24.0;
+    CGFloat width = 6.0 + clampedProgress * (maxExtension - 6.0);
+
+    NSRect parentBounds = self.superview.bounds;
+    CGFloat x = _isLeftEdge ? 0.0 : (parentBounds.size.width - width);
+    CGFloat y = centerY - (indicatorHeight / 2.0);
+
+    self.frame = NSMakeRect(x, y, width, indicatorHeight);
+    self.layer.cornerRadius = width / 2.0;
+    self.layer.shadowOpacity = 0.45 * clampedProgress;
+
+    _chevronView.frame = NSMakeRect((width - 16.0) / 2.0, (indicatorHeight - 16.0) / 2.0, 16.0, 16.0);
+    _chevronView.alphaValue = clampedProgress;
+    self.alphaValue = clampedProgress;
+}
+
+- (void)pulse {
+    CAKeyframeAnimation *pulse = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    pulse.values = @[@1.0, @1.22, @1.0];
+    pulse.duration = 0.22;
+    pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [self.layer addAnimation:pulse forKey:@"pulse"];
+}
+
+- (void)dismissAnimated {
+    __weak MirrorGuardEdgeIndicatorView *weakSelf = self;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.18;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        weakSelf.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        MirrorGuardEdgeIndicatorView *strongSelf = weakSelf;
+        if (strongSelf) {
+            strongSelf.frame = NSZeroRect;
+        }
+    }];
+}
+
+@end
+
 @interface MirrorGuardOverlayController : NSObject
 @property (nonatomic, weak) NSWindow *window;
 @property (nonatomic, assign) struct sc_controller *controller;
@@ -32,6 +133,15 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
 @property (nonatomic, strong) MirrorGuardHomeBarView *homeBar;
 @property (nonatomic, strong) MirrorGuardStatusItemController *statusItemController;
 @property (nonatomic, assign) BOOL physicalDisplayOn;
+
+@property (nonatomic, strong) MirrorGuardEdgeIndicatorView *leftEdgeIndicator;
+@property (nonatomic, strong) MirrorGuardEdgeIndicatorView *rightEdgeIndicator;
+@property (nonatomic, strong) id gestureMonitor;
+
+@property (nonatomic, assign) ActiveEdgeGesture activeEdgeGesture;
+@property (nonatomic, assign) NSPoint gestureStartPoint;
+@property (nonatomic, assign) BOOL gestureTriggered;
+@property (nonatomic, assign) BOOL gestureTouchCancelled;
 
 - (instancetype)initWithWindow:(NSWindow *)window
                     controller:(struct sc_controller *)controller
@@ -55,16 +165,22 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
             _deviceTitle = get_default_device_name();
         }
         [self setupUI];
+        [self setupGestures];
     }
     return self;
 }
 
 - (void)dealloc {
-    [_toolbarController invalidateTimer];
+    if (_gestureMonitor) {
+        [NSEvent removeMonitor:_gestureMonitor];
+        _gestureMonitor = nil;
+    }
     [_statusItemController tearDown];
     _toolbarController = nil;
     _homeBar = nil;
     _statusItemController = nil;
+    _leftEdgeIndicator = nil;
+    _rightEdgeIndicator = nil;
 }
 
 - (void)setupUI {
@@ -78,11 +194,60 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
 
     _statusItemController = [[MirrorGuardStatusItemController alloc] initWithWindow:_window
                                                                         deviceTitle:_deviceTitle];
+    _statusItemController.physicalDisplayOn = _physicalDisplayOn;
     __weak MirrorGuardOverlayController *weakSelf = self;
     _statusItemController.onPowerClicked = ^{
         MirrorGuardOverlayController *strongSelf = weakSelf;
         if (strongSelf) {
-            [strongSelf onPowerClicked:nil];
+            [strongSelf onDisplayPowerToggle:nil];
+        }
+    };
+    _statusItemController.onUnlockClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onUnlockClicked:nil];
+        }
+    };
+    _statusItemController.onVolumeDownClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onVolumeDownClicked:nil];
+        }
+    };
+    _statusItemController.onVolumeUpClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onVolumeUpClicked:nil];
+        }
+    };
+    _statusItemController.onScreenshotClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onScreenshotClicked:nil];
+        }
+    };
+    _statusItemController.onBackClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onBackClicked:nil];
+        }
+    };
+    _statusItemController.onHomeClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onHomeClicked:nil];
+        }
+    };
+    _statusItemController.onAppSwitchClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onAppSwitchClicked:nil];
+        }
+    };
+    _statusItemController.onExpandNotificationsClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf onExpandNotificationsClicked:nil];
         }
     };
     _statusItemController.onCloseClicked = ^{
@@ -91,102 +256,233 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
             [strongSelf onCloseClicked:nil];
         }
     };
+    _statusItemController.onMinimizeClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf miniaturize:nil];
+        }
+    };
+    _statusItemController.onToggleFullScreenClicked = ^{
+        MirrorGuardOverlayController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf toggleFullScreen:nil];
+        }
+    };
     [_statusItemController setupStatusItem];
 
     apply_app_icon();
 
+    // Edge-to-edge video with smoothly clipped continuous rounded corners (radius 24pt)
     NSView *contentView = _window.contentView;
     contentView.wantsLayer = YES;
     contentView.layer.masksToBounds = YES;
-    contentView.layer.cornerRadius = 44.0;
+    contentView.layer.cornerRadius = 24.0;
     contentView.layer.cornerCurve = kCACornerCurveContinuous;
-    contentView.layer.borderWidth = 1.5;
-    contentView.layer.borderColor = [NSColor colorWithWhite:0.25 alpha:0.9].CGColor;
+    contentView.layer.borderWidth = 1.0;
+    contentView.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.15].CGColor;
 
     _window.opaque = NO;
     _window.backgroundColor = [NSColor clearColor];
     _window.hasShadow = YES;
+    [_window invalidateShadow];
+}
 
-    // Build Floating Top Hover Toolbar
-    _toolbarController = [[MirrorGuardToolbarController alloc] initWithWindow:_window
-                                                                  deviceTitle:_deviceTitle];
-    _toolbarController.onClose = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onCloseClicked:nil];
-        }
-    };
-    _toolbarController.onMinimize = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onMinClicked:nil];
-        }
-    };
-    _toolbarController.onZoom = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onZoomClicked:nil];
-        }
-    };
-    _toolbarController.onDisplayPowerToggle = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onDisplayPowerToggle:nil];
-        }
-    };
-    _toolbarController.onUnlock = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onUnlockClicked:nil];
-        }
-    };
-    _toolbarController.onBack = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onBackClicked:nil];
-        }
-    };
-    _toolbarController.onHome = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onHomeClicked:nil];
-        }
-    };
-    _toolbarController.onAppSwitch = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onAppSwitchClicked:nil];
-        }
-    };
+- (void)setupGestures {
+    _leftEdgeIndicator = [[MirrorGuardEdgeIndicatorView alloc] initWithEdge:YES];
+    _rightEdgeIndicator = [[MirrorGuardEdgeIndicatorView alloc] initWithEdge:NO];
 
-    // Bottom Home Indicator Bar (140x5 pt capsule inside 140x20 hit area)
-    NSRect contentBounds = contentView.bounds;
-    CGFloat homeBarWidth = 140.0;
-    CGFloat homeBarHeight = 20.0;
-    NSRect homeBarFrame = NSMakeRect((contentBounds.size.width - homeBarWidth) / 2.0,
-                                     6.0,
-                                     homeBarWidth,
-                                     homeBarHeight);
-    _homeBar = [[MirrorGuardHomeBarView alloc] initWithFrame:homeBarFrame];
-    _homeBar.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin;
+    NSView *contentView = _window.contentView;
+    [contentView addSubview:_leftEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+    [contentView addSubview:_rightEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
 
-    _homeBar.onHomeTapped = ^{
+    __weak MirrorGuardOverlayController *weakSelf = self;
+    _gestureMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown |
+                                                                    NSEventMaskLeftMouseDragged |
+                                                                    NSEventMaskLeftMouseUp)
+                                                            handler:^NSEvent *(NSEvent *event) {
         MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onHomeClicked:nil];
+        if (!strongSelf || event.window != strongSelf.window) {
+            return event;
         }
-    };
-    _homeBar.onAppSwitchSwiped = ^{
-        MirrorGuardOverlayController *strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf onAppSwitchClicked:nil];
-        }
-    };
+        return [strongSelf processGestureEvent:event];
+    }];
+}
 
-    // Add subviews on top of the SDL video view
-    [contentView addSubview:_toolbarController.topTrackingView positioned:NSWindowAbove relativeTo:nil];
-    [contentView addSubview:_toolbarController.toolbar positioned:NSWindowAbove relativeTo:_toolbarController.topTrackingView];
-    [contentView addSubview:_homeBar positioned:NSWindowAbove relativeTo:nil];
+- (NSEvent *)processGestureEvent:(NSEvent *)event {
+    NSView *contentView = _window.contentView;
+    if (!contentView) {
+        return event;
+    }
+
+    NSPoint loc = [contentView convertPoint:event.locationInWindow fromView:nil];
+    NSRect bounds = contentView.bounds;
+
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown: {
+            CGFloat edgeMargin = 22.0;
+            if (loc.x <= edgeMargin) {
+                _activeEdgeGesture = ActiveEdgeGestureLeft;
+                _gestureStartPoint = loc;
+                _gestureTriggered = NO;
+                _gestureTouchCancelled = NO;
+            } else if (loc.x >= bounds.size.width - edgeMargin) {
+                _activeEdgeGesture = ActiveEdgeGestureRight;
+                _gestureStartPoint = loc;
+                _gestureTriggered = NO;
+                _gestureTouchCancelled = NO;
+            } else if (loc.y >= bounds.size.height - edgeMargin) {
+                _activeEdgeGesture = ActiveEdgeGestureTop;
+                _gestureStartPoint = loc;
+                _gestureTriggered = NO;
+                _gestureTouchCancelled = NO;
+            } else {
+                _activeEdgeGesture = ActiveEdgeGestureNone;
+            }
+            return event;
+        }
+
+        case NSEventTypeLeftMouseDragged: {
+            if (_activeEdgeGesture == ActiveEdgeGestureLeft) {
+                CGFloat dx = loc.x - _gestureStartPoint.x;
+                CGFloat dy = loc.y - _gestureStartPoint.y;
+
+                // Abort edge gesture if vertical movement dominates so scrolling works near edge
+                if (!_gestureTouchCancelled && fabs(dy) > fabs(dx) && fabs(dy) > 6.0) {
+                    _activeEdgeGesture = ActiveEdgeGestureNone;
+                    [_leftEdgeIndicator dismissAnimated];
+                    return event;
+                }
+
+                if (dx > 4.0 && fabs(dx) >= fabs(dy)) {
+                    if (!_gestureTouchCancelled && dx > 8.0) {
+                        _gestureTouchCancelled = YES;
+                        cancel_touch(self.controller);
+                    }
+                    CGFloat progress = MIN(1.0, dx / 40.0);
+                    [_leftEdgeIndicator updateWithY:_gestureStartPoint.y progress:progress];
+                    if (dx >= 40.0 && !_gestureTriggered) {
+                        _gestureTriggered = YES;
+                        [[NSHapticFeedbackManager defaultPerformer]
+                            performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
+                        [_leftEdgeIndicator pulse];
+                    } else if (dx < 30.0 && _gestureTriggered) {
+                        _gestureTriggered = NO;
+                    }
+                    return nil;
+                }
+            } else if (_activeEdgeGesture == ActiveEdgeGestureRight) {
+                CGFloat dx = _gestureStartPoint.x - loc.x;
+                CGFloat dy = loc.y - _gestureStartPoint.y;
+
+                if (!_gestureTouchCancelled && fabs(dy) > fabs(dx) && fabs(dy) > 6.0) {
+                    _activeEdgeGesture = ActiveEdgeGestureNone;
+                    [_rightEdgeIndicator dismissAnimated];
+                    return event;
+                }
+
+                if (dx > 4.0 && fabs(dx) >= fabs(dy)) {
+                    if (!_gestureTouchCancelled && dx > 8.0) {
+                        _gestureTouchCancelled = YES;
+                        cancel_touch(self.controller);
+                    }
+                    CGFloat progress = MIN(1.0, dx / 40.0);
+                    [_rightEdgeIndicator updateWithY:_gestureStartPoint.y progress:progress];
+                    if (dx >= 40.0 && !_gestureTriggered) {
+                        _gestureTriggered = YES;
+                        [[NSHapticFeedbackManager defaultPerformer]
+                            performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
+                        [_rightEdgeIndicator pulse];
+                    } else if (dx < 30.0 && _gestureTriggered) {
+                        _gestureTriggered = NO;
+                    }
+                    return nil;
+                }
+            } else if (_activeEdgeGesture == ActiveEdgeGestureTop) {
+                CGFloat dx = loc.x - _gestureStartPoint.x;
+                CGFloat dy = _gestureStartPoint.y - loc.y; // Downward drag
+
+                if (!_gestureTouchCancelled && fabs(dx) > fabs(dy) && fabs(dx) > 6.0) {
+                    _activeEdgeGesture = ActiveEdgeGestureNone;
+                    return event;
+                }
+
+                if (dy > 4.0 && fabs(dy) >= fabs(dx)) {
+                    if (!_gestureTouchCancelled && dy > 8.0) {
+                        _gestureTouchCancelled = YES;
+                        cancel_touch(self.controller);
+                    }
+                    if (dy >= 40.0 && !_gestureTriggered) {
+                        _gestureTriggered = YES;
+                        [[NSHapticFeedbackManager defaultPerformer]
+                            performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
+                    } else if (dy < 30.0 && _gestureTriggered) {
+                        _gestureTriggered = NO;
+                    }
+                    return nil;
+                }
+            }
+            return event;
+        }
+
+        case NSEventTypeLeftMouseUp: {
+            if (_activeEdgeGesture != ActiveEdgeGestureNone) {
+                ActiveEdgeGesture finishedGesture = _activeEdgeGesture;
+                BOOL wasTriggered = _gestureTriggered;
+                BOOL touchWasCancelled = _gestureTouchCancelled;
+
+                _activeEdgeGesture = ActiveEdgeGestureNone;
+                _gestureTriggered = NO;
+                _gestureTouchCancelled = NO;
+
+                [_leftEdgeIndicator dismissAnimated];
+                [_rightEdgeIndicator dismissAnimated];
+
+                if (wasTriggered) {
+                    [[NSHapticFeedbackManager defaultPerformer]
+                        performFeedbackPattern:NSHapticFeedbackPatternGeneric
+                               performanceTime:NSHapticFeedbackPerformanceTimeNow];
+                    if (finishedGesture == ActiveEdgeGestureLeft || finishedGesture == ActiveEdgeGestureRight) {
+                        inject_single_keycode(self.controller, AKEYCODE_BACK);
+                    } else if (finishedGesture == ActiveEdgeGestureTop) {
+                        expand_notification_panel(self.controller);
+                    }
+                    return nil;
+                } else if (touchWasCancelled) {
+                    return nil;
+                }
+            }
+            return event;
+        }
+
+        default:
+            return event;
+    }
+}
+
+- (BOOL)isFullScreen {
+    return (_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+- (void)ensureOverlaysOnTop {
+    NSView *contentView = _window.contentView;
+    if (!contentView || contentView.subviews.count <= 1) {
+        return;
+    }
+
+    // SDL3 appends SDL3_cocoametalview during SDL_CreateRenderer().
+    // If SDL's view is above our overlays, re-order our edge indicators to the top.
+    NSView *last = contentView.subviews.lastObject;
+    if (last != _rightEdgeIndicator && last != _leftEdgeIndicator) {
+        if (_leftEdgeIndicator && _leftEdgeIndicator.superview == contentView) {
+            [contentView addSubview:_leftEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+        }
+        if (_rightEdgeIndicator && _rightEdgeIndicator.superview == contentView) {
+            [contentView addSubview:_rightEdgeIndicator positioned:NSWindowAbove relativeTo:nil];
+        }
+    }
 }
 
 - (void)updateLayout {
@@ -195,16 +491,50 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
     }
 
     NSView *contentView = _window.contentView;
-    NSRect bounds = contentView.bounds;
 
-    [_toolbarController updateLayoutWithBounds:bounds];
+    BOOL isFullScreen = [self isFullScreen];
+    if (isFullScreen) {
+        contentView.layer.cornerRadius = 0.0;
+        contentView.layer.borderWidth = 0.0;
+    } else {
+        contentView.layer.cornerRadius = 24.0;
+        contentView.layer.cornerCurve = kCACornerCurveContinuous;
+        contentView.layer.borderWidth = 1.0;
+        contentView.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.15].CGColor;
+    }
 
-    CGFloat homeBarWidth = 140.0;
-    CGFloat homeBarHeight = 20.0;
-    _homeBar.frame = NSMakeRect((bounds.size.width - homeBarWidth) / 2.0,
-                                6.0,
-                                homeBarWidth,
-                                homeBarHeight);
+    // Keep traffic lights hidden
+    for (int i = 0; i < 3; ++i) {
+        NSButton *btn = [_window standardWindowButton:(NSWindowButton)i];
+        if (btn) {
+            btn.hidden = YES;
+        }
+    }
+
+    [self ensureOverlaysOnTop];
+
+    [_window invalidateShadow];
+}
+
+#pragma mark - Window Management & Standard Shortcuts
+
+- (void)performClose:(id)sender {
+    [self onCloseClicked:sender];
+}
+
+- (void)miniaturize:(id)sender {
+    (void)sender;
+    [_window miniaturize:nil];
+}
+
+- (void)toggleFullScreen:(id)sender {
+    (void)sender;
+    [_window toggleFullScreen:nil];
+}
+
+- (void)zoom:(id)sender {
+    (void)sender;
+    [_window zoom:nil];
 }
 
 #pragma mark - Actions
@@ -217,13 +547,11 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
 }
 
 - (void)onMinClicked:(id)sender {
-    (void)sender;
-    [_window miniaturize:nil];
+    [self miniaturize:sender];
 }
 
 - (void)onZoomClicked:(id)sender {
-    (void)sender;
-    [_window zoom:nil];
+    [self zoom:sender];
 }
 
 - (void)onAppSwitchClicked:(id)sender {
@@ -246,10 +574,43 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
     inject_single_keycode(self.controller, AKEYCODE_POWER);
 }
 
+- (void)onVolumeDownClicked:(id)sender {
+    (void)sender;
+    inject_single_keycode(self.controller, AKEYCODE_VOLUME_DOWN);
+}
+
+- (void)onVolumeUpClicked:(id)sender {
+    (void)sender;
+    inject_single_keycode(self.controller, AKEYCODE_VOLUME_UP);
+}
+
+- (void)onScreenshotClicked:(id)sender {
+    (void)sender;
+    inject_single_keycode(self.controller, AKEYCODE_SYSRQ);
+
+    // Visual screenshot flash feedback
+    NSView *contentView = _window.contentView;
+    if (contentView) {
+        NSView *flashView = [[NSView alloc] initWithFrame:contentView.bounds];
+        flashView.wantsLayer = YES;
+        flashView.layer.backgroundColor = [NSColor whiteColor].CGColor;
+        flashView.alphaValue = 0.65;
+        [contentView addSubview:flashView positioned:NSWindowAbove relativeTo:nil];
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.22;
+            flashView.animator.alphaValue = 0.0;
+        } completionHandler:^{
+            [flashView removeFromSuperview];
+        }];
+    }
+}
+
 - (void)onDisplayPowerOff:(id)sender {
     (void)sender;
     _physicalDisplayOn = NO;
     set_display_power(self.controller, false);
+    _statusItemController.physicalDisplayOn = NO;
+    [_statusItemController refreshMenu];
     LOGI("Physical phone display turned OFF (Cmd+O)");
 }
 
@@ -257,6 +618,8 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
     (void)sender;
     _physicalDisplayOn = YES;
     set_display_power(self.controller, true);
+    _statusItemController.physicalDisplayOn = YES;
+    [_statusItemController refreshMenu];
     LOGI("Physical phone display turned ON (Cmd+Shift+O)");
 }
 
@@ -264,7 +627,16 @@ static __weak NSWindow *s_activeMirrorWindow = nil;
     (void)sender;
     _physicalDisplayOn = !_physicalDisplayOn;
     set_display_power(self.controller, _physicalDisplayOn);
+    _statusItemController.physicalDisplayOn = _physicalDisplayOn;
+    [_statusItemController refreshMenu];
     LOGI("Physical phone display toggled %s", _physicalDisplayOn ? "ON" : "OFF");
+}
+
+- (void)onExpandNotificationsClicked:(id)sender {
+    (void)sender;
+    if (self.controller) {
+        expand_notification_panel(self.controller);
+    }
 }
 
 - (void)onUnlockClicked:(id)sender {
@@ -293,6 +665,7 @@ ui_macos_configure_window(SDL_Window *window,
 
     NSWindow *win = (__bridge NSWindow *)nswindow_ptr;
 
+    // Frameless Floating Glass Window:
     // Remove gray titlebar chrome
     unsigned long mask = win.styleMask;
     unsigned long full_size_mask = 1UL << 15; // NSWindowStyleMaskFullSizeContentView
@@ -301,8 +674,11 @@ ui_macos_configure_window(SDL_Window *window,
     }
     win.titlebarAppearsTransparent = YES;
     win.titleVisibility = NSWindowTitleHidden;
+    if (@available(macOS 11.0, *)) {
+        win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
 
-    // Hide default standard window buttons since the floating toolbar provides them
+    // Pure Minimalist: No on-screen window traffic light buttons (window management via Cmd+W, Cmd+M, Cmd+Ctrl+F)
     for (int i = 0; i < 3; ++i) {
         NSButton *btn = [win standardWindowButton:(NSWindowButton)i];
         if (btn) {
@@ -365,5 +741,12 @@ ui_macos_apply_app_icon(void) {
 
 void
 ui_macos_show_handover_hud(enum handover_tier tier) {
-    show_handover_hud(tier, s_activeMirrorWindow);
+    if (tier == HANDOVER_TIER_NONE) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            show_handover_hud(tier, s_activeMirrorWindow);
+        }
+    });
 }

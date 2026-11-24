@@ -66,3 +66,58 @@ set_display_power(struct sc_controller *controller, bool on) {
     };
     sc_controller_push_msg(controller, &msg);
 }
+
+void
+expand_notification_panel(struct sc_controller *controller) {
+    if (!controller) {
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL,
+    };
+    sc_controller_push_msg(controller, &msg);
+}
+
+void
+cancel_touch(struct sc_controller *controller) {
+    if (!controller) {
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT,
+        .inject_touch_event = {
+            .action = AMOTION_EVENT_ACTION_CANCEL,
+            .action_button = 0,
+            .buttons = 0,
+            .pointer_id = 0,
+            .position = {
+                .point = { .x = 0, .y = 0 },
+                .screen_size = { .width = 0, .height = 0 },
+            },
+            .pressure = 0.0f,
+        },
+    };
+    sc_controller_push_msg(controller, &msg);
+}
+
+void
+switch_to_last_app(struct sc_controller *controller) {
+    if (!controller) {
+        return;
+    }
+    inject_single_keycode(controller, AKEYCODE_APP_SWITCH);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(110 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        inject_single_keycode(controller, AKEYCODE_APP_SWITCH);
+    });
+}
+
+void
+open_app_search(struct sc_controller *controller) {
+    if (!controller) {
+        return;
+    }
+    // 284 = AKEYCODE_ALL_APPS (Android 9+)
+    inject_single_keycode(controller, 284);
+}
+

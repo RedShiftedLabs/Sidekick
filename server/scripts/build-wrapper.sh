@@ -16,6 +16,12 @@ PROJECT_ROOT="$1"
 OUTPUT="$2"
 BUILDTYPE="$3"
 
+if [[ -z "${JAVA_HOME:-}" ]] || [[ ! -d "${JAVA_HOME:-}" ]]; then
+    if /usr/libexec/java_home &>/dev/null; then
+        export JAVA_HOME="$(/usr/libexec/java_home)"
+    fi
+fi
+
 # gradlew is in the parent of the server directory
 GRADLE=${GRADLE:-$PROJECT_ROOT/../gradlew}
 

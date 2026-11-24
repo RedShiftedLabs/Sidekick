@@ -332,6 +332,27 @@ if get_option('buildtype') == 'debug'
             'src/util/str.c',
             'src/util/strbuf.c',
         ]],
+        ['test_ui_macos', [
+            'tests/test_ui_macos.m',
+            'src/util/log.c',
+            'src/util/tick.c',
+            'src/util/str.c',
+            'src/util/strbuf.c',
+            'src/control_msg.c',
+            'src/macos/ui/ui_homebar.m',
+            'src/macos/ui/ui_hud.m',
+            'src/macos/ui/ui_internal.m',
+            'src/macos/ui/ui_macos.m',
+            'src/macos/ui/ui_menu.m',
+            'src/macos/ui/ui_status_item.m',
+            'src/macos/ui/ui_toolbar.m',
+            'src/macos/auth/tls_auth_macos.m',
+            'src/macos/net/p2p_macos.m',
+            'src/macos/net/webrtc_bridge.m',
+            'src/util/p2p_crypto.c',
+            'src/util/tls.c',
+            'src/util/net.c',
+        ]],
     ]
 
     foreach t : tests

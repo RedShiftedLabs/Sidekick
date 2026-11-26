@@ -121,9 +121,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.genymobile.scrcpy.companion.R
-import com.genymobile.scrcpy.companion.auth.GoogleUserProfile
-import com.genymobile.scrcpy.companion.cloud.CloudSyncSnapshot
-import com.genymobile.scrcpy.companion.cloud.CloudSyncStatus
 import com.genymobile.scrcpy.companion.data.AdminConfig
 import com.genymobile.scrcpy.companion.data.AdminProtocol
 import com.genymobile.scrcpy.companion.data.AuditEntry
@@ -131,6 +128,8 @@ import com.genymobile.scrcpy.companion.data.AuditFilter
 import com.genymobile.scrcpy.companion.data.CompanionSnapshot
 import com.genymobile.scrcpy.companion.data.ConnectionState
 import com.genymobile.scrcpy.companion.data.PairedClient
+import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbLiveState
+import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbStatusSnapshot
 import com.genymobile.scrcpy.companion.ui.theme.RelayThemeTokens
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -168,15 +167,18 @@ fun CompanionApp(
     onSetP2pEnabled: (Boolean) -> Unit = {},
     onStopP2pGroup: () -> Unit = {},
     onRequestP2pPermissions: () -> Unit = {},
-    googleUser: GoogleUserProfile? = null,
-    cloudSnapshot: CloudSyncSnapshot = CloudSyncSnapshot(),
-    onSignInGoogle: () -> Unit = {},
-    onSignInWithEmail: (String) -> Unit = {},
-    onSignOutGoogle: () -> Unit = {},
     onReviveDaemonShell: (Int) -> Unit = {},
     localAdbPort: Int = 5555,
     isLocalAdbPaired: Boolean = false,
     isShizukuAvailable: Boolean = false,
+    adbStatus: LocalAdbStatusSnapshot = LocalAdbStatusSnapshot(
+        liveState = if (isLocalAdbPaired) LocalAdbLiveState.WIFI_DEBUG_OFF else LocalAdbLiveState.UNPAIRED,
+        isPaired = isLocalAdbPaired,
+    ),
+    onPairWireless: (String, Int?) -> Unit = { _, _ -> },
+    onStartNotificationPairing: () -> Unit = {},
+    onResetAdbPairing: () -> Unit = {},
+    onToggleAutoDisableWifiAdb: (Boolean) -> Unit = {},
 ) {
     var selectedDest by rememberSaveable { mutableStateOf(Destination.STATUS) }
     var auditFilter by rememberSaveable { mutableStateOf(AuditFilter.ALL) }
@@ -383,15 +385,15 @@ fun CompanionApp(
                                     onSetP2pEnabled = onSetP2pEnabled,
                                     onStopP2pGroup = onStopP2pGroup,
                                     onRequestP2pPermissions = onRequestP2pPermissions,
-                                    googleUser = googleUser,
-                                    cloudSnapshot = cloudSnapshot,
-                                    onSignInGoogle = onSignInGoogle,
-                                    onSignInWithEmail = onSignInWithEmail,
-                                    onSignOutGoogle = onSignOutGoogle,
                                     onReviveDaemonShell = onReviveDaemonShell,
                                     localAdbPort = localAdbPort,
                                     isLocalAdbPaired = isLocalAdbPaired,
                                     isShizukuAvailable = isShizukuAvailable,
+                                    adbStatus = adbStatus,
+                                    onPairWireless = onPairWireless,
+                                    onStartNotificationPairing = onStartNotificationPairing,
+                                    onResetAdbPairing = onResetAdbPairing,
+                                    onToggleAutoDisableWifiAdb = onToggleAutoDisableWifiAdb,
                                 )
                                 Destination.CLIENTS -> ClientsDestination(
                                     snapshot = snapshot,
@@ -546,18 +548,19 @@ private fun StatusDestination(
     onSetP2pEnabled: (Boolean) -> Unit,
     onStopP2pGroup: () -> Unit,
     onRequestP2pPermissions: () -> Unit,
-    googleUser: GoogleUserProfile?,
-    cloudSnapshot: CloudSyncSnapshot,
-    onSignInGoogle: () -> Unit,
-    onSignInWithEmail: (String) -> Unit = {},
-    onSignOutGoogle: () -> Unit,
     onReviveDaemonShell: (Int) -> Unit = {},
     localAdbPort: Int = 5555,
     isLocalAdbPaired: Boolean = false,
     isShizukuAvailable: Boolean = false,
+    adbStatus: LocalAdbStatusSnapshot = LocalAdbStatusSnapshot(
+        liveState = if (isLocalAdbPaired) LocalAdbLiveState.WIFI_DEBUG_OFF else LocalAdbLiveState.UNPAIRED,
+        isPaired = isLocalAdbPaired,
+    ),
+    onPairWireless: (String, Int?) -> Unit = { _, _ -> },
+    onStartNotificationPairing: () -> Unit = {},
+    onResetAdbPairing: () -> Unit = {},
+    onToggleAutoDisableWifiAdb: (Boolean) -> Unit = {},
 ) {
-    var showGoogleEmailDialog by rememberSaveable { mutableStateOf(false) }
-    var googleEmailInitial by rememberSaveable { mutableStateOf("") }
     var showPairDialog by rememberSaveable { mutableStateOf(false) }
     var committedAdbPort by rememberSaveable(localAdbPort) { mutableStateOf(localAdbPort) }
 
@@ -852,209 +855,19 @@ private fun StatusDestination(
         }
     }
 
-    val googleCloudSection: @Composable () -> Unit = {
-        val isSignedIn = googleUser != null && !googleUser.email.contains("mirrorguard.local")
-
-        Column(modifier = Modifier.fillMaxWidth()) {
-            SectionHeading("Cloud sync")
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = MaterialTheme.shapes.large,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (reducedMotion) Modifier
-                        else Modifier.animateContentSize(animationSpec = RelayMotionSpecs.contentSizeSpring),
-                    ),
-            ) {
-                AnimatedContent(
-                    targetState = isSignedIn,
-                    transitionSpec = {
-                        if (reducedMotion) {
-                            fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                        } else {
-                            fadeIn(tween(200)) togetherWith fadeOut(tween(140))
-                        }
-                    },
-                    label = "cloud_auth_state",
-                ) { signedIn ->
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                    ) {
-                        if (signedIn && googleUser != null) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.secondaryContainer),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = googleUser.displayName.take(1).uppercase(),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = googleUser.displayName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = googleUser.email,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-
-                            Spacer(Modifier.height(10.dp))
-
-                            val (statusColor, syncText) = when (cloudSnapshot.status) {
-                                CloudSyncStatus.SYNCED -> semanticColors.success to
-                                    "Cloud synced • ${cloudSnapshot.syncedDevicesCount} peer ${if (cloudSnapshot.syncedDevicesCount == 1) "device" else "devices"}"
-                                CloudSyncStatus.CONNECTING -> semanticColors.warning to
-                                    "Connecting to cloud sync…"
-                                CloudSyncStatus.OFFLINE -> MaterialTheme.colorScheme.outline to
-                                    "Cloud offline • Local mTLS active"
-                                CloudSyncStatus.ERROR -> MaterialTheme.colorScheme.error to
-                                    (cloudSnapshot.errorMessage ?: "Sync error")
-                                CloudSyncStatus.DISABLED -> MaterialTheme.colorScheme.outline to
-                                    "Cloud sync inactive"
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                LivePulseDot(
-                                    color = statusColor,
-                                    animate = cloudSnapshot.status == CloudSyncStatus.CONNECTING && !reducedMotion,
-                                    dotSize = 8.dp,
-                                )
-                                Text(
-                                    text = syncText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-
-                            AnimatedVisibility(
-                                visible = cloudSnapshot.peerDevices.isNotEmpty(),
-                                enter = RelayMotionSpecs.expandEnter(reducedMotion),
-                                exit = RelayMotionSpecs.shrinkExit(reducedMotion),
-                            ) {
-                                Text(
-                                    text = "Paired peers: " + cloudSnapshot.peerDevices.joinToString { it.deviceName },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 6.dp),
-                                )
-                            }
-
-                            Spacer(Modifier.height(10.dp))
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            Spacer(Modifier.height(4.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        googleEmailInitial = googleUser.email
-                                        showGoogleEmailDialog = true
-                                    },
-                                    enabled = !actionBusy,
-                                ) {
-                                    Text("Switch account")
-                                }
-                                TextButton(
-                                    onClick = onSignOutGoogle,
-                                    enabled = !actionBusy,
-                                ) {
-                                    Text("Sign out")
-                                }
-                            }
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_cloud),
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                }
-                                Text(
-                                    text = "Connect a Google account to sync public keys and discover Relay on your Mac over the network.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            Spacer(Modifier.height(12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                FilledTonalButton(
-                                    onClick = onSignInGoogle,
-                                    enabled = !actionBusy,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(
-                                        text = "Choose account",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        googleEmailInitial = ""
-                                        showGoogleEmailDialog = true
-                                    },
-                                    enabled = !actionBusy,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(
-                                        text = "Enter email",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     val daemonRecoverySection: @Composable () -> Unit = {
         val shizukuText = if (isShizukuAvailable) "Shizuku active" else "Shizuku idle"
-        val adbText = if (isLocalAdbPaired) "ADB paired ($committedAdbPort)" else "ADB ready ($committedAdbPort)"
+        val adbText = when (adbStatus.liveState) {
+            LocalAdbLiveState.TLS_ACTIVE -> "Wireless ADB active (${adbStatus.activeTlsPort})"
+            LocalAdbLiveState.TCP_5555 -> "Legacy ADB active ($committedAdbPort)"
+            LocalAdbLiveState.WIFI_DEBUG_OFF -> if (adbStatus.hasWriteSecureSettings) {
+                "Paired • Auto-toggle ready"
+            } else {
+                "Paired • Wireless debugging off"
+            }
+            LocalAdbLiveState.UNPAIRED -> "Not paired yet"
+        }
+        val showPairPrimary = adbStatus.liveState == LocalAdbLiveState.UNPAIRED && !isShizukuAvailable
 
         Column(modifier = Modifier.fillMaxWidth()) {
             SectionHeading("Daemon recovery")
@@ -1106,12 +919,18 @@ private fun StatusDestination(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         FilledTonalButton(
-                            onClick = { onReviveDaemonShell(committedAdbPort) },
+                            onClick = {
+                                if (showPairPrimary) {
+                                    showPairDialog = true
+                                } else {
+                                    onReviveDaemonShell(committedAdbPort)
+                                }
+                            },
                             enabled = !actionBusy,
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
-                                text = "Revive daemon",
+                                text = if (showPairPrimary) "Pair Wireless Debugging" else "Revive daemon",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1120,7 +939,7 @@ private fun StatusDestination(
                             onClick = { showPairDialog = true },
                             enabled = !actionBusy,
                         ) {
-                            Text("Port $committedAdbPort")
+                            Text(if (adbStatus.isPaired) "Wireless" else "Options")
                         }
                     }
                 }
@@ -1336,7 +1155,6 @@ private fun StatusDestination(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                googleCloudSection()
                 telemetrySection()
             }
         }
@@ -1349,7 +1167,6 @@ private fun StatusDestination(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             primaryBanner()
-            googleCloudSection()
             daemonRecoverySection()
             p2pSection()
             telemetrySection()
@@ -1358,159 +1175,184 @@ private fun StatusDestination(
     }
 
     if (showPairDialog) {
-        LocalAdbPortDialog(
+        WirelessPairingDialog(
             initialPort = committedAdbPort,
+            adbStatus = adbStatus,
             onDismiss = { showPairDialog = false },
-            onConfirm = { validPort ->
+            onStartNotificationPairing = {
+                showPairDialog = false
+                onStartNotificationPairing()
+            },
+            onPairCode = { code, manualPort ->
+                showPairDialog = false
+                onPairWireless(code, manualPort)
+            },
+            onConnectLegacyPort = { validPort ->
                 committedAdbPort = validPort
                 showPairDialog = false
                 onReviveDaemonShell(validPort)
             },
-        )
-    }
-
-    if (showGoogleEmailDialog) {
-        GoogleEmailDialog(
-            initialEmail = googleEmailInitial,
-            onDismiss = { showGoogleEmailDialog = false },
-            onConfirm = { validEmail ->
-                showGoogleEmailDialog = false
-                onSignInWithEmail(validEmail)
+            onToggleAutoDisableWifiAdb = onToggleAutoDisableWifiAdb,
+            onResetAdbPairing = {
+                showPairDialog = false
+                onResetAdbPairing()
             },
         )
     }
 }
 
 @Composable
-private fun LocalAdbPortDialog(
+private fun WirelessPairingDialog(
     initialPort: Int,
+    adbStatus: LocalAdbStatusSnapshot,
     onDismiss: () -> Unit,
-    onConfirm: (Int) -> Unit,
+    onStartNotificationPairing: () -> Unit,
+    onPairCode: (String, Int?) -> Unit,
+    onConnectLegacyPort: (Int) -> Unit,
+    onToggleAutoDisableWifiAdb: (Boolean) -> Unit,
+    onResetAdbPairing: () -> Unit,
 ) {
-    var portText by rememberSaveable { mutableStateOf(initialPort.toString()) }
-    var submitted by rememberSaveable { mutableStateOf(false) }
-    val portFocusRequester = remember { FocusRequester() }
+    var pairingCode by rememberSaveable { mutableStateOf("") }
+    var manualPairPort by rememberSaveable { mutableStateOf("") }
+    var legacyPortText by rememberSaveable { mutableStateOf(initialPort.toString()) }
+    var codeSubmitted by rememberSaveable { mutableStateOf(false) }
+    val codeFocusRequester = remember { FocusRequester() }
 
-    val parsedPort = CompanionUiHelpers.parseValidPort(portText)
-    val portError = submitted && parsedPort == null
-
-    fun submit() {
-        submitted = true
-        val valid = CompanionUiHelpers.parseValidPort(portText)
-        if (valid == null) {
-            portFocusRequester.requestFocus()
-        } else {
-            onConfirm(valid)
-        }
-    }
+    val cleanCode = pairingCode.trim()
+    val codeError = codeSubmitted && !cleanCode.matches(Regex("^\\d{6}$"))
+    val parsedManualPort = manualPairPort.trim().takeIf { it.isNotEmpty() }?.let { CompanionUiHelpers.parseValidPort(it) }
 
     AlertDialog(
         modifier = Modifier.imePadding(),
         onDismissRequest = onDismiss,
-        title = { Text("Local ADB port") },
+        title = { Text("Wireless debugging") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Enter the local adbd port (default 5555, or from Developer Options -> Wireless Debugging):",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Pair once with Android Wireless debugging so Sidekick can revive the daemon after reboots without a Mac.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                FilledTonalButton(
+                    onClick = onStartNotificationPairing,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Pair via notification (Recommended)")
+                }
+
+                HorizontalDivider()
+
                 OutlinedTextField(
-                    value = portText,
-                    onValueChange = { portText = it },
-                    label = { Text("Port") },
+                    value = pairingCode,
+                    onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) pairingCode = it },
+                    label = { Text("6-digit pairing code") },
                     supportingText = {
-                        Text(if (portError) "Enter a port from 1 to 65535" else "Loopback TCP port (1–65535)")
+                        Text(
+                            if (codeError) {
+                                "Enter all 6 digits from 'Pair device with pairing code'"
+                            } else {
+                                "Pairing port is auto-discovered on 127.0.0.1"
+                            },
+                        )
                     },
-                    isError = portError,
+                    isError = codeError,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,
                         imeAction = ImeAction.Done,
                     ),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(portFocusRequester),
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = { submit() }) {
-                Text("Connect & revive")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
-}
-
-@Composable
-private fun GoogleEmailDialog(
-    initialEmail: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) {
-    var emailText by rememberSaveable { mutableStateOf(initialEmail) }
-    var submitted by rememberSaveable { mutableStateOf(false) }
-    val emailFocusRequester = remember { FocusRequester() }
-
-    val trimmed = emailText.trim()
-    val emailError = submitted && !CompanionUiHelpers.isValidEmail(trimmed)
-
-    fun submit() {
-        submitted = true
-        if (!CompanionUiHelpers.isValidEmail(emailText)) {
-            emailFocusRequester.requestFocus()
-        } else {
-            onConfirm(emailText.trim())
-        }
-    }
-
-    AlertDialog(
-        modifier = Modifier.imePadding(),
-        onDismissRequest = onDismiss,
-        title = { Text("Connect Google account") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Enter your Google Account email address to synchronize Relay with your Mac:",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                OutlinedTextField(
-                    value = emailText,
-                    onValueChange = { emailText = it },
-                    label = { Text("Google email") },
-                    placeholder = { Text("name@gmail.com") },
-                    supportingText = {
-                        if (emailError) {
-                            Text("Enter a valid email address (for example, name@gmail.com)")
-                        }
-                    },
-                    isError = emailError,
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Email,
-                        imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            codeSubmitted = true
+                            if (cleanCode.matches(Regex("^\\d{6}$"))) {
+                                onPairCode(cleanCode, parsedManualPort)
+                            } else {
+                                codeFocusRequester.requestFocus()
+                            }
+                        },
                     ),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(emailFocusRequester),
+                        .focusRequester(codeFocusRequester),
                 )
+
+                OutlinedTextField(
+                    value = manualPairPort,
+                    onValueChange = { manualPairPort = it },
+                    label = { Text("Pairing port (optional)") },
+                    supportingText = { Text("Leave blank for automatic mDNS discovery") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (adbStatus.hasWriteSecureSettings) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-disable after revival",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = "Turns Wireless debugging off once daemon is online",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = adbStatus.autoDisableWifiAdb,
+                            onCheckedChange = onToggleAutoDisableWifiAdb,
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = legacyPortText,
+                    onValueChange = { legacyPortText = it },
+                    label = { Text("Legacy tcpip port (optional)") },
+                    supportingText = { Text("Default 5555 if enabled via USB") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    TextButton(onClick = onResetAdbPairing) {
+                        Text("Rotate ADB keys")
+                    }
+                    TextButton(
+                        onClick = {
+                            CompanionUiHelpers.parseValidPort(legacyPortText)?.let(onConnectLegacyPort)
+                        },
+                    ) {
+                        Text("Revive via port")
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(onClick = { submit() }) {
-                Text("Connect")
+            Button(
+                onClick = {
+                    codeSubmitted = true
+                    if (cleanCode.matches(Regex("^\\d{6}$"))) {
+                        onPairCode(cleanCode, parsedManualPort)
+                    } else {
+                        codeFocusRequester.requestFocus()
+                    }
+                },
+            ) {
+                Text("Pair now")
             }
         },
         dismissButton = {

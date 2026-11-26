@@ -19,7 +19,6 @@
 #include "util/str.h"
 #include "util/tls.h"
 #include "macos/auth/tls_auth_macos.h"
-#include "macos/net/webrtc_bridge.h"
 #include "util/handover_proxy.h"
 
 #include <openssl/crypto.h>
@@ -1031,8 +1030,6 @@ run_server_tls(struct sc_server *server) {
     const struct sc_server_params *params = &server->params;
     char *safe_pin = NULL;
     char *peer_device_id = NULL;
-    char *cloud_backend = NULL;
-    char *cloud_user_id = NULL;
     struct sc_tls_config cfg;
     sc_tls_config_load(NULL, &cfg);
 
@@ -1171,9 +1168,6 @@ run_server_tls(struct sc_server *server) {
         goto error_connection_failed;
     }
 
-    cloud_backend = cfg.cloud_backend ? strdup(cfg.cloud_backend) : NULL;
-    cloud_user_id = cfg.cloud_user_id ? strdup(cfg.cloud_user_id) : NULL;
-
     struct sc_tls_ctx *tls_ctx = sc_tls_ctx_create(
         cert_path, key_path, has_pass ? passphrase : NULL, server_pin);
     OPENSSL_cleanse(passphrase, sizeof(passphrase));
@@ -1182,8 +1176,6 @@ run_server_tls(struct sc_server *server) {
     sc_tls_config_destroy(&cfg);
 
     if (!tls_ctx) {
-        free(cloud_backend);
-        free(cloud_user_id);
         free(host);
         free(mdns_name);
         free(ble_key_path);
@@ -1194,9 +1186,6 @@ run_server_tls(struct sc_server *server) {
     uint32_t addr = 0;
     bool resolved_via_mdns = false;
     bool p2p_active = false;
-    bool webrtc_active = false;
-    (void) webrtc_active;
-    struct sc_webrtc_bridge *webrtc_bridge = NULL;
     struct handover_proxy *proxy = NULL;
     struct sc_p2p_session p2p_session;
     memset(&p2p_session, 0, sizeof(p2p_session));
@@ -1399,39 +1388,13 @@ run_server_tls(struct sc_server *server) {
                     }
                 }
                 if (!p2p_active) {
-                    LOGI("[Tier 3] Bonjour and BLE P2P unavailable; engaging WebRTC DataChannel over STUN...");
-                    struct sc_webrtc_config wcfg = {
-                        .stun_server = SC_WEBRTC_DEFAULT_STUN,
-                        .cloud_backend = cloud_backend ? cloud_backend : "",
-                        .user_id = cloud_user_id ? cloud_user_id : "",
-                        .peer_device_id = peer_device_id ? peer_device_id : "android_peer",
-                        .ble_key_path = ble_key_path ? ble_key_path : "",
-                        .ble_counter_path = ble_counter_path ? ble_counter_path : "",
-                        .timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS,
-                    };
-                    webrtc_bridge = sc_webrtc_bridge_create(&wcfg);
-                    uint16_t webrtc_port = 0;
-                    if (webrtc_bridge && sc_webrtc_bridge_start(webrtc_bridge, &webrtc_port)) {
-                        webrtc_active = true;
-                        addr = 0x7F000001;
-                        port = webrtc_port;
-                        resolved_via_mdns = true;
-                        free(host);
-                        host = strdup("127.0.0.1 (Tier 3 WebRTC DataChannel)");
-                        LOGI("[Tier 3] WebRTC DataChannel bridge active at 127.0.0.1:%" PRIu16, port);
-                    } else {
-                        if (webrtc_bridge) {
-                            sc_webrtc_bridge_destroy(webrtc_bridge);
-                            webrtc_bridge = NULL;
-                        }
-                        LOGE("Could not discover anonymous TLS daemon via Bonjour, BLE P2P, or WebRTC DataChannel "
-                             "(ensure daemon is armed)");
-                        sc_tls_ctx_destroy(tls_ctx);
-                        free(mdns_name);
-                        free(ble_key_path);
-                        free(ble_counter_path);
-                        goto error_connection_failed;
-                    }
+                    LOGE("Could not discover anonymous TLS daemon via Bonjour or BLE P2P "
+                         "(ensure daemon is armed)");
+                    sc_tls_ctx_destroy(tls_ctx);
+                    free(mdns_name);
+                    free(ble_key_path);
+                    free(ble_counter_path);
+                    goto error_connection_failed;
                 }
             }
         }
@@ -1476,8 +1439,6 @@ run_server_tls(struct sc_server *server) {
         .port = port,
         .configured_addr = addr,
         .peer_device_id = peer_device_id,
-        .cloud_backend = cloud_backend,
-        .cloud_user_id = cloud_user_id,
         .ble_key_path = ble_key_path,
         .ble_counter_path = ble_counter_path,
         .video = params->video,
@@ -1491,7 +1452,7 @@ run_server_tls(struct sc_server *server) {
 
     enum handover_tier initial_tier = HANDOVER_TIER_NONE;
     if (!handover_proxy_start(proxy, &video_socket, &audio_socket, &control_socket, &initial_tier)) {
-        LOGE("Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot, Tier 3 WebRTC)");
+        LOGE("Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot)");
         handover_proxy_destroy(proxy);
         proxy = NULL;
         goto fail_sockets;
@@ -1559,11 +1520,6 @@ run_server_tls(struct sc_server *server) {
     if (p2p_active) {
         sc_p2p_macos_teardown(&p2p_session);
     }
-    if (webrtc_bridge) {
-        sc_webrtc_bridge_destroy(webrtc_bridge);
-    }
-    free(cloud_backend);
-    free(cloud_user_id);
     free(ble_key_path);
     free(ble_counter_path);
     free(safe_pin);
@@ -1576,13 +1532,6 @@ fail_sockets:
         handover_proxy_destroy(proxy);
         proxy = NULL;
     }
-    if (webrtc_bridge) {
-        sc_webrtc_bridge_destroy(webrtc_bridge);
-    }
-    free(cloud_backend);
-    cloud_backend = NULL;
-    free(cloud_user_id);
-    cloud_user_id = NULL;
     if (p2p_active) {
         sc_p2p_macos_teardown(&p2p_session);
         uint8_t ble_key[SC_P2P_KEY_LEN];
@@ -1612,10 +1561,6 @@ fail_sockets:
     peer_device_id = NULL;
 
 error_connection_failed:
-    free(cloud_backend);
-    cloud_backend = NULL;
-    free(cloud_user_id);
-    cloud_user_id = NULL;
     free(safe_pin);
     safe_pin = NULL;
     free(peer_device_id);

@@ -59,22 +59,13 @@ test_socketpair_bidirectional(void) {
 
 static void
 test_tier_priority_promotion(void) {
-    // Priority order: Tier 1 > Tier 2 > Tier 3
+    // Priority order: Tier 1 > Tier 2
     assert(HANDOVER_TIER_1_USB < HANDOVER_TIER_2_HOTSPOT);
-    assert(HANDOVER_TIER_2_HOTSPOT < HANDOVER_TIER_3_WEBRTC);
 
-    enum handover_tier current = HANDOVER_TIER_3_WEBRTC;
-
-    // Auto-promote: Tier 3 -> Tier 2 if Hotspot is detected
-    bool tier2_detected = true;
-    bool tier1_detected = false;
-    if (current == HANDOVER_TIER_3_WEBRTC && tier2_detected && !tier1_detected) {
-        current = HANDOVER_TIER_2_HOTSPOT;
-    }
-    assert(current == HANDOVER_TIER_2_HOTSPOT);
+    enum handover_tier current = HANDOVER_TIER_2_HOTSPOT;
 
     // Auto-promote: Tier 2 -> Tier 1 if USB is detected
-    tier1_detected = true;
+    bool tier1_detected = true;
     if (tier1_detected) {
         current = HANDOVER_TIER_1_USB;
     }
@@ -88,24 +79,16 @@ test_tier_demotion_and_disconnect(void) {
     // Simulate USB unplugged (Tier 1 lost) -> Demote to Tier 2 (Hotspot available)
     bool usb_available = false;
     bool hotspot_available = true;
-    bool webrtc_available = true;
 
     if (!usb_available && hotspot_available) {
         current = HANDOVER_TIER_2_HOTSPOT;
     }
     assert(current == HANDOVER_TIER_2_HOTSPOT);
 
-    // Simulate Hotspot dropped (Tier 2 lost) -> Demote to Tier 3 (WebRTC)
+    // Disconnect condition: neither USB nor Hotspot available
     hotspot_available = false;
-    if (!hotspot_available && webrtc_available) {
-        current = HANDOVER_TIER_3_WEBRTC;
-    }
-    assert(current == HANDOVER_TIER_3_WEBRTC);
-
-    // Disconnect condition: i not in {1, 2, 3}
-    webrtc_available = false;
     bool disconnected = false;
-    if (!usb_available && !hotspot_available && !webrtc_available) {
+    if (!usb_available && !hotspot_available) {
         current = HANDOVER_TIER_NONE;
         disconnected = true;
     }
@@ -183,10 +166,9 @@ test_handover_proxy_socket_decoupling(void) {
 
 static void
 test_hud_tier_notifications(void) {
-    // Calling HUD functions for all 3 tiers must not crash or leak
+    // Calling HUD functions for both local tiers must not crash or leak
     ui_macos_show_handover_hud(HANDOVER_TIER_1_USB);
     ui_macos_show_handover_hud(HANDOVER_TIER_2_HOTSPOT);
-    ui_macos_show_handover_hud(HANDOVER_TIER_3_WEBRTC);
 }
 
 struct signal_helper {

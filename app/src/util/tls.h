@@ -28,8 +28,6 @@ struct sc_tls_config {
     char *keychain_service;
     char *keychain_account;
     char *ble_key_path;
-    char *cloud_backend;
-    char *cloud_user_id;
 };
 
 /**

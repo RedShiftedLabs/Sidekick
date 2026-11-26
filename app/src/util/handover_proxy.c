@@ -14,7 +14,6 @@
 #include "util/thread.h"
 #include "util/tick.h"
 #include "util/tls.h"
-#include "macos/net/webrtc_bridge.h"
 
 #define HANDOVER_PROBE_TIMEOUT_MS 300
 #define HANDOVER_CONNECT_TIMEOUT_MS 2500
@@ -37,10 +36,6 @@ struct handover_proxy {
     sc_socket upstream_video;
     sc_socket upstream_audio;
     sc_socket upstream_control;
-
-    // WebRTC bridge instance for Tier 3
-    struct sc_webrtc_bridge *webrtc_bridge;
-    uint16_t webrtc_port;
 
     // State & synchronization
     atomic_int current_tier; // enum handover_tier
@@ -284,28 +279,6 @@ connect_tier_mTLS(struct handover_proxy *hp,
             return false;
         }
         port = hp->params.port;
-    } else if (tier == HANDOVER_TIER_3_WEBRTC) {
-        if (!hp->webrtc_bridge) {
-            struct sc_webrtc_config wcfg = {
-                .stun_server = SC_WEBRTC_DEFAULT_STUN,
-                .cloud_backend = hp->params.cloud_backend ? hp->params.cloud_backend : "",
-                .user_id = hp->params.cloud_user_id ? hp->params.cloud_user_id : "",
-                .peer_device_id = hp->params.peer_device_id ? hp->params.peer_device_id : "android_peer",
-                .ble_key_path = hp->params.ble_key_path ? hp->params.ble_key_path : "",
-                .ble_counter_path = hp->params.ble_counter_path ? hp->params.ble_counter_path : "",
-                .timeout_ms = SC_WEBRTC_DEFAULT_TIMEOUT_MS,
-            };
-            hp->webrtc_bridge = sc_webrtc_bridge_create(&wcfg);
-            if (!hp->webrtc_bridge || !sc_webrtc_bridge_start(hp->webrtc_bridge, &hp->webrtc_port)) {
-                if (hp->webrtc_bridge) {
-                    sc_webrtc_bridge_destroy(hp->webrtc_bridge);
-                    hp->webrtc_bridge = NULL;
-                }
-                return false;
-            }
-        }
-        addr = 0x7F000001;
-        port = hp->webrtc_port;
     } else {
         return false;
     }
@@ -446,13 +419,6 @@ handover_proxy_trigger_handover(struct handover_proxy *hp,
     if (old_a != SC_SOCKET_NONE) { net_interrupt(old_a); net_close(old_a); }
     if (old_c != SC_SOCKET_NONE) { net_interrupt(old_c); net_close(old_c); }
 
-    // If leaving Tier 3, tear down WebRTC bridge to conserve power
-    if (target_tier != HANDOVER_TIER_3_WEBRTC && hp->webrtc_bridge) {
-        sc_webrtc_bridge_destroy(hp->webrtc_bridge);
-        hp->webrtc_bridge = NULL;
-        hp->webrtc_port = 0;
-    }
-
     // Show native macOS HUD pill
     ui_macos_show_handover_hud(target_tier);
     LOGI("[Handover Proxy] Handover complete! Switched from Tier %d -> Tier %d",
@@ -493,17 +459,6 @@ run_watcher(void *data) {
             }
         }
 
-        // Priority 2: If on Tier 3, check Tier 2 promote
-        if (cur == HANDOVER_TIER_3_WEBRTC) {
-            uint32_t gw_ip = 0;
-            if (probe_tier_2(hp, &gw_ip)) {
-                LOGI("[Handover Watcher] Tier 2 (Hotspot) detected; promoting from Tier 3 -> Tier 2");
-                if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_2_HOTSPOT)) {
-                    continue;
-                }
-            }
-        }
-
         // Demote on dead upstream
         if (upstream_dead) {
             LOGW("[Handover Watcher] Active upstream link on Tier %d failed; attempting demotion...", (int) cur);
@@ -524,13 +479,6 @@ run_watcher(void *data) {
                 }
             }
 
-            if (!recovered && cur != HANDOVER_TIER_3_WEBRTC) {
-                LOGI("[Handover Watcher] Demoting to Tier 3 (WebRTC DataChannel)...");
-                if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_3_WEBRTC)) {
-                    recovered = true;
-                }
-            }
-
             if (!recovered) {
                 int retries = 5;
                 while (retries-- > 0 && !atomic_load(&hp->stopped) && !recovered) {
@@ -548,15 +496,11 @@ run_watcher(void *data) {
                         recovered = true;
                         break;
                     }
-                    if (handover_proxy_trigger_handover(hp, HANDOVER_TIER_3_WEBRTC)) {
-                        recovered = true;
-                        break;
-                    }
                 }
             }
 
             if (!recovered) {
-                LOGE("[Handover Watcher] All tiers unavailable (i ∉ {1, 2, 3}); triggering disconnection");
+                LOGE("[Handover Watcher] All tiers unavailable (i ∉ {1, 2}); triggering disconnection");
                 sc_mutex_lock(&hp->mutex);
                 if (hp->local_server_video != SC_SOCKET_NONE) {
                     net_interrupt(hp->local_server_video);
@@ -594,8 +538,6 @@ handover_proxy_create(const struct handover_params *params) {
 
     hp->params = *params;
     hp->params.peer_device_id = params->peer_device_id ? strdup(params->peer_device_id) : NULL;
-    hp->params.cloud_backend = params->cloud_backend ? strdup(params->cloud_backend) : NULL;
-    hp->params.cloud_user_id = params->cloud_user_id ? strdup(params->cloud_user_id) : NULL;
     hp->params.ble_key_path = params->ble_key_path ? strdup(params->ble_key_path) : NULL;
     hp->params.ble_counter_path = params->ble_counter_path ? strdup(params->ble_counter_path) : NULL;
 
@@ -617,8 +559,6 @@ handover_proxy_create(const struct handover_params *params) {
 
     if (!sc_mutex_init(&hp->mutex)) {
         free((void *) hp->params.peer_device_id);
-        free((void *) hp->params.cloud_backend);
-        free((void *) hp->params.cloud_user_id);
         free((void *) hp->params.ble_key_path);
         free((void *) hp->params.ble_counter_path);
         free(hp);
@@ -628,8 +568,6 @@ handover_proxy_create(const struct handover_params *params) {
     if (!sc_cond_init(&hp->cond_upstream_ready)) {
         sc_mutex_destroy(&hp->mutex);
         free((void *) hp->params.peer_device_id);
-        free((void *) hp->params.cloud_backend);
-        free((void *) hp->params.cloud_user_id);
         free((void *) hp->params.ble_key_path);
         free((void *) hp->params.ble_counter_path);
         free(hp);
@@ -640,8 +578,6 @@ handover_proxy_create(const struct handover_params *params) {
         sc_cond_destroy(&hp->cond_upstream_ready);
         sc_mutex_destroy(&hp->mutex);
         free((void *) hp->params.peer_device_id);
-        free((void *) hp->params.cloud_backend);
-        free((void *) hp->params.cloud_user_id);
         free((void *) hp->params.ble_key_path);
         free((void *) hp->params.ble_counter_path);
         free(hp);
@@ -701,15 +637,7 @@ handover_proxy_start(struct handover_proxy *hp,
     }
 
     if (established_tier == HANDOVER_TIER_NONE) {
-        LOGI("[Handover Proxy] Attempting initial connection on Tier 3 (WebRTC DataChannel)...");
-        if (connect_tier_mTLS(hp, HANDOVER_TIER_3_WEBRTC, &v, &a, &c)) {
-            established_tier = HANDOVER_TIER_3_WEBRTC;
-            LOGI("[Handover Proxy] Connected initial streams on Tier 3 (WebRTC DataChannel)");
-        }
-    }
-
-    if (established_tier == HANDOVER_TIER_NONE) {
-        LOGE("[Handover Proxy] Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot, Tier 3 WebRTC)");
+        LOGE("[Handover Proxy] Could not connect on any tier (Tier 1 USB, Tier 2 Hotspot)");
         return false;
     }
 
@@ -862,14 +790,7 @@ handover_proxy_destroy(struct handover_proxy *hp) {
         hp->upstream_control = SC_SOCKET_NONE;
     }
 
-    if (hp->webrtc_bridge) {
-        sc_webrtc_bridge_destroy(hp->webrtc_bridge);
-        hp->webrtc_bridge = NULL;
-    }
-
     free((void *) hp->params.peer_device_id);
-    free((void *) hp->params.cloud_backend);
-    free((void *) hp->params.cloud_user_id);
     free((void *) hp->params.ble_key_path);
     free((void *) hp->params.ble_counter_path);
 

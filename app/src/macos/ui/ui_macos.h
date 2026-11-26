@@ -17,14 +17,12 @@ enum handover_tier {
     HANDOVER_TIER_NONE = 0,
     HANDOVER_TIER_1_USB = 1,
     HANDOVER_TIER_2_HOTSPOT = 2,
-    HANDOVER_TIER_3_WEBRTC = 3,
 };
 
 typedef enum handover_tier sc_handover_tier;
 #define SC_HANDOVER_TIER_NONE HANDOVER_TIER_NONE
 #define SC_HANDOVER_TIER_1_USB HANDOVER_TIER_1_USB
 #define SC_HANDOVER_TIER_2_HOTSPOT HANDOVER_TIER_2_HOTSPOT
-#define SC_HANDOVER_TIER_3_WEBRTC HANDOVER_TIER_3_WEBRTC
 
 void
 ui_macos_configure_window(SDL_Window *window,

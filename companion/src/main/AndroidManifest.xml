@@ -110,5 +110,10 @@
             </intent-filter>
         </receiver>
 
+        <!-- Internal non-exported receiver for 6-digit Wireless Debugging pairing code RemoteInput -->
+        <receiver
+            android:name=".engine.localadb.WirelessPairingReceiver"
+            android:exported="false" />
+
     </application>
 </manifest>

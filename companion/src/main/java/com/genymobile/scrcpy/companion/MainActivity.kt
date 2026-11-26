@@ -24,9 +24,10 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import android.provider.Settings
-import com.genymobile.scrcpy.companion.auth.GoogleAuthManager
-import com.genymobile.scrcpy.companion.cloud.CloudSyncManager
+import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbLiveState
 import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbManager
+import com.genymobile.scrcpy.companion.engine.localadb.LocalAdbStatusSnapshot
+import com.genymobile.scrcpy.companion.engine.localadb.WirelessPairingNotifier
 import com.genymobile.scrcpy.companion.engine.shizuku.ShizukuManager
 import com.genymobile.scrcpy.companion.data.AdminClient
 import com.genymobile.scrcpy.companion.data.AdminConfig
@@ -75,86 +76,72 @@ class MainActivity : ComponentActivity() {
                 val uiScope = rememberCoroutineScope()
                 var actionBusy by remember { mutableStateOf(false) }
 
-                val authManager = remember { GoogleAuthManager(this@MainActivity) }
-                val cloudSyncManager = remember { CloudSyncManager(this@MainActivity) }
                 val localAdbManager = remember { LocalAdbManager(this@MainActivity) }
                 val shizukuManager = remember { ShizukuManager(this@MainActivity) }
-                val googleUser by authManager.currentUser.collectAsState()
-                val cloudSnapshot by cloudSyncManager.state.collectAsState()
-
-                val accountPickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.StartActivityForResult()
-                ) { result ->
-                    if (result.resultCode == RESULT_OK) {
-                        val accountName = result.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)
-                        if (!accountName.isNullOrBlank()) {
-                            val user = authManager.signInWithEmail(accountName)
-                            uiScope.launch {
-                                snackbarHostState.showSnackbar("Connected Google Account: ${user.email}")
-                            }
-                        }
-                    }
+                var adbStatus by remember {
+                    mutableStateOf(
+                        LocalAdbStatusSnapshot(
+                            liveState = if (localAdbManager.isPaired()) {
+                                LocalAdbLiveState.WIFI_DEBUG_OFF
+                            } else {
+                                LocalAdbLiveState.UNPAIRED
+                            },
+                            isPaired = localAdbManager.isPaired(),
+                            hasWriteSecureSettings = localAdbManager.hasWriteSecureSettings(),
+                            autoDisableWifiAdb = localAdbManager.isAutoDisableWifiAdb(),
+                        ),
+                    )
                 }
 
-                LaunchedEffect(googleUser) {
-                    val user = googleUser
-                    if (user != null) {
-                        val cfg = withContext(Dispatchers.IO) { configStore.load() }
-                        if (cfg.isConfigured) {
-                            cloudSyncManager.updateAdminClient(AdminClient(cfg))
-                        }
-                        cloudSyncManager.startSync(user)
-                    } else {
-                        cloudSyncManager.stopSync()
-                    }
+                LaunchedEffect(snapshot.connectionState, actionBusy) {
+                    adbStatus = localAdbManager.probeLiveState(localAdbManager.getSavedPort())
                 }
 
                 CompanionApp(
                     snapshot = snapshot,
                     snackbarHostState = snackbarHostState,
                     actionBusy = actionBusy,
-                    googleUser = googleUser,
-                    cloudSnapshot = cloudSnapshot,
-                    onSignInGoogle = {
-                        try {
-                            val intent = android.accounts.AccountManager.newChooseAccountIntent(
-                                null,
-                                null,
-                                arrayOf("com.google"),
-                                null,
-                                null,
-                                null,
-                                null
-                            )
-                            accountPickerLauncher.launch(intent)
-                        } catch (e: Exception) {
-                            uiScope.launch {
-                                actionBusy = true
-                                val result = authManager.signIn()
-                                result.onSuccess {
-                                    snackbarHostState.showSnackbar("Signed in as ${it.displayName}")
-                                }.onFailure {
-                                    snackbarHostState.showSnackbar("Select account or enter Google email")
-                                }
-                                actionBusy = false
-                            }
-                        }
-                    },
-                    onSignInWithEmail = { email ->
-                        val user = authManager.signInWithEmail(email)
-                        uiScope.launch {
-                            snackbarHostState.showSnackbar("Connected Google Account: ${user.email}")
-                        }
-                    },
-                    onSignOutGoogle = {
-                        authManager.signOut()
-                        uiScope.launch {
-                            snackbarHostState.showSnackbar("Signed out of Google")
-                        }
-                    },
                     localAdbPort = localAdbManager.getSavedPort(),
-                    isLocalAdbPaired = localAdbManager.isPaired(),
+                    isLocalAdbPaired = adbStatus.isPaired,
                     isShizukuAvailable = shizukuManager.isRunning() && shizukuManager.hasPermission(),
+                    adbStatus = adbStatus,
+                    onPairWireless = { code, manualPort ->
+                        uiScope.launch {
+                            actionBusy = true
+                            localAdbManager.pairWirelessDebugging(code, manualPort)
+                                .onSuccess { msg ->
+                                    snackbarHostState.showSnackbar(msg)
+                                    adbStatus = localAdbManager.probeLiveState(localAdbManager.getSavedPort())
+                                }.onFailure { err ->
+                                    snackbarHostState.showSnackbar(err.message ?: "Wireless pairing failed")
+                                }
+                            actionBusy = false
+                        }
+                    },
+                    onStartNotificationPairing = {
+                        WirelessPairingNotifier.showPairingNotification(this@MainActivity)
+                        runCatching {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    },
+                    onResetAdbPairing = {
+                        uiScope.launch {
+                            actionBusy = true
+                            localAdbManager.resetPairing()
+                            adbStatus = localAdbManager.probeLiveState(localAdbManager.getSavedPort())
+                            snackbarHostState.showSnackbar("ADB keys rotated. Pair Wireless debugging again when ready.")
+                            actionBusy = false
+                        }
+                    },
+                    onToggleAutoDisableWifiAdb = { enabled ->
+                        localAdbManager.setAutoDisableWifiAdb(enabled)
+                        uiScope.launch {
+                            adbStatus = localAdbManager.probeLiveState(localAdbManager.getSavedPort())
+                        }
+                    },
                     onReviveDaemonShell = { port ->
                         uiScope.launch {
                             actionBusy = true
@@ -167,8 +154,9 @@ class MainActivity : ComponentActivity() {
                                 snackbarHostState.showSnackbar("Daemon resurrected: $msg")
                                 refreshNow(snackbarHostState)
                             }.onFailure { err ->
-                                snackbarHostState.showSnackbar("Resurrection failed: ${err.message}")
+                                snackbarHostState.showSnackbar(err.message ?: "Could not reach local ADB")
                             }
+                            adbStatus = localAdbManager.probeLiveState(port)
                             actionBusy = false
                         }
                     },

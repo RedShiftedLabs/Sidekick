@@ -15,8 +15,6 @@ struct handover_params {
     uint16_t port;
     uint32_t configured_addr;
     const char *peer_device_id;
-    const char *cloud_backend;
-    const char *cloud_user_id;
     const char *ble_key_path;
     const char *ble_counter_path;
     bool video;

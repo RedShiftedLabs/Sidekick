@@ -501,9 +501,6 @@ test_menubar_status_item(void) {
         [statusItem updateTier:HANDOVER_TIER_2_HOTSPOT];
         assert(statusItem.currentTier == HANDOVER_TIER_2_HOTSPOT);
 
-        [statusItem updateTier:HANDOVER_TIER_3_WEBRTC];
-        assert(statusItem.currentTier == HANDOVER_TIER_3_WEBRTC);
-
         [statusItem updateTier:HANDOVER_TIER_1_USB];
         assert(statusItem.currentTier == HANDOVER_TIER_1_USB);
 
@@ -535,7 +532,6 @@ test_hud_function_call(void) {
     @autoreleasepool {
         ui_macos_show_handover_hud(HANDOVER_TIER_1_USB);
         ui_macos_show_handover_hud(HANDOVER_TIER_2_HOTSPOT);
-        ui_macos_show_handover_hud(HANDOVER_TIER_3_WEBRTC);
         ui_macos_show_handover_hud(HANDOVER_TIER_NONE);
     }
 }

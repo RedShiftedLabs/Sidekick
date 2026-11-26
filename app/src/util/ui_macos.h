@@ -9,7 +9,6 @@ enum sc_handover_tier {
     SC_HANDOVER_TIER_NONE = 0,
     SC_HANDOVER_TIER_1_USB = 1,
     SC_HANDOVER_TIER_2_HOTSPOT = 2,
-    SC_HANDOVER_TIER_3_WEBRTC = 3,
 };
 
 void

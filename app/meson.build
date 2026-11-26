@@ -76,7 +76,6 @@ src = [
     'src/macos/auth/tls_auth_macos.m',
     'src/macos/net/mdns_macos.c',
     'src/macos/net/p2p_macos.m',
-    'src/macos/net/webrtc_bridge.m',
     'src/macos/ui/ui_trackpad_gestures.m',
     'src/macos/ui/ui_phone_files.m',
     'src/macos/ui/ui_hud.m',
@@ -304,12 +303,6 @@ if get_option('buildtype') == 'debug'
         ['test_vector', [
             'tests/test_vector.c',
         ]],
-        ['test_webrtc', [
-            'tests/test_webrtc.c',
-            'src/macos/net/webrtc_bridge.m',
-            'src/util/log.c',
-            'src/util/tick.c',
-        ]],
         ['test_handover', [
             'tests/test_handover.c',
             'src/util/handover_proxy.c',
@@ -330,7 +323,6 @@ if get_option('buildtype') == 'debug'
             'src/macos/ui/ui_toolbar.m',
             'src/macos/ui/ui_display_view.m',
             'src/macos/ui/ui_input_bridge.m',
-            'src/macos/net/webrtc_bridge.m',
             'src/macos/net/p2p_macos.m',
             'src/util/p2p_crypto.c',
             'src/macos/auth/tls_auth_macos.m',
@@ -357,7 +349,6 @@ if get_option('buildtype') == 'debug'
             'src/macos/ui/ui_input_bridge.m',
             'src/macos/auth/tls_auth_macos.m',
             'src/macos/net/p2p_macos.m',
-            'src/macos/net/webrtc_bridge.m',
             'src/util/p2p_crypto.c',
             'src/util/tls.c',
             'src/util/net.c',

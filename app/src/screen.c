@@ -21,6 +21,9 @@
 
 #ifdef __APPLE__
 static void
+sc_screen_render_pending_frame(struct sc_screen *screen);
+
+static void
 configure_macos_window(struct sc_screen *screen) {
     if (!screen->window) {
         return;
@@ -28,6 +31,7 @@ configure_macos_window(struct sc_screen *screen) {
     const char *title = SDL_GetWindowTitle(screen->window);
     ui_macos_configure_window(screen->window, screen->controller, title);
     ui_macos_attach_display(screen, sc_input_manager_handle_event);
+    ui_macos_set_frame_render_handler(sc_screen_render_pending_frame);
 }
 #else
 static inline void
@@ -528,13 +532,24 @@ sc_screen_frame_sink_push(struct sc_frame_sink *sink, const AVFrame *frame) {
         sc_fps_counter_add_skipped_frame(&screen->fps_counter);
         // The SC_EVENT_NEW_FRAME triggered for the previous frame will consume
         // this new frame instead
-    } else {
+    }
+
+    if (!atomic_exchange_explicit(&screen->new_frame_event_pending, true,
+                                  memory_order_acq_rel)) {
         // Post the event on the UI thread
-        bool ok = sc_push_event(SC_EVENT_NEW_FRAME);
-        if (!ok) {
+        bool push_ok = sc_push_event(SC_EVENT_NEW_FRAME);
+        if (!push_ok) {
+            atomic_store_explicit(&screen->new_frame_event_pending, false,
+                                  memory_order_release);
             return SC_SINK_KO;
         }
     }
+
+#ifdef __APPLE__
+    // Schedule rendering on the main queue (which runs in NSEventTrackingRunLoopMode)
+    // so video continues rendering smoothly while NSMenu / Menu Bar dropdowns are open.
+    ui_macos_schedule_frame_render();
+#endif
 
     return SC_SINK_OK;
 }
@@ -692,6 +707,8 @@ sc_screen_init(struct sc_screen *screen,
 
     screen->icon_tex = NULL;
     screen->is_icon_active = false;
+    atomic_init(&screen->rendered_frames, 0);
+    atomic_init(&screen->new_frame_event_pending, false);
     SDL_Surface *icon = sc_icon_load(SC_ICON_FILENAME_SCRCPY);
     if (icon) {
 #ifndef __APPLE__
@@ -998,6 +1015,7 @@ sc_screen_apply_frame(struct sc_screen *screen, bool can_resize) {
     assert(screen->window_shown);
 
     sc_fps_counter_add_rendered_frame(&screen->fps_counter);
+    atomic_fetch_add_explicit(&screen->rendered_frames, 1, memory_order_relaxed);
 
     AVFrame *frame = screen->frame;
     struct sc_size new_frame_size = {frame->width, frame->height};
@@ -1053,30 +1071,52 @@ static bool
 sc_screen_update_frame(struct sc_screen *screen) {
     assert(screen->video);
 
+    if (!screen->window_shown || screen->disconnected) {
+        return true;
+    }
+
+    sc_mutex_lock(&screen->mutex);
+    if (!sc_frame_buffer_has_frame(&screen->fb)) {
+        sc_mutex_unlock(&screen->mutex);
+        return true;
+    }
+
     if (screen->paused) {
         if (!screen->resume_frame) {
             screen->resume_frame = av_frame_alloc();
             if (!screen->resume_frame) {
+                sc_mutex_unlock(&screen->mutex);
                 LOG_OOM();
                 return false;
             }
         } else {
             av_frame_unref(screen->resume_frame);
         }
-        sc_mutex_lock(&screen->mutex);
         sc_frame_buffer_consume(&screen->fb, screen->resume_frame);
         sc_mutex_unlock(&screen->mutex);
         return true;
     }
 
     av_frame_unref(screen->frame);
-    sc_mutex_lock(&screen->mutex);
     sc_frame_buffer_consume(&screen->fb, screen->frame);
     // read with lock held
     bool can_resize = !screen->prevent_auto_resize;
     sc_mutex_unlock(&screen->mutex);
     return sc_screen_apply_frame(screen, can_resize);
 }
+
+#ifdef __APPLE__
+static void
+sc_screen_render_pending_frame(struct sc_screen *screen) {
+    if (!screen || !screen->video || !screen->window_shown || screen->disconnected) {
+        return;
+    }
+    bool ok = sc_screen_update_frame(screen);
+    if (!ok) {
+        LOGE("Frame update failed\n");
+    }
+}
+#endif
 
 void
 sc_screen_set_paused(struct sc_screen *screen, bool paused) {
@@ -1248,6 +1288,8 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             return;
         }
         case SC_EVENT_NEW_FRAME: {
+            atomic_store_explicit(&screen->new_frame_event_pending, false,
+                                  memory_order_release);
             bool ok = sc_screen_update_frame(screen);
             if (!ok) {
                 LOGE("Frame update failed\n");

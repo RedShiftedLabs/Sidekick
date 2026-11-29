@@ -1,6 +1,8 @@
 #include "file_pusher.h"
 
 #include <assert.h>
+#include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,8 @@
 #define DEFAULT_PUSH_TARGET "/sdcard/Download/"
 #define FILE_TRANSFER_QUEUE_HIGH_WATER 16
 #define FILE_TRANSFER_HUD_STEP_BYTES (256 * 1024)
+#define FILE_PUSHER_MAX_DIR_FILES 64
+#define FILE_PUSHER_MAX_DIR_DEPTH 3
 
 static const char *
 extract_basename(const char *path) {
@@ -310,6 +314,49 @@ push_file_inband(struct sc_file_pusher *fp, const char *path) {
     return ok;
 }
 
+static bool
+push_dir_inband_bounded(struct sc_file_pusher *fp, const char *dir_path,
+                        int depth, int *sent_count) {
+    if (depth > FILE_PUSHER_MAX_DIR_DEPTH || *sent_count >= FILE_PUSHER_MAX_DIR_FILES) {
+        return true;
+    }
+    DIR *d = opendir(dir_path);
+    if (!d) {
+        return false;
+    }
+    bool all_ok = true;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (*sent_count >= FILE_PUSHER_MAX_DIR_FILES) {
+            break;
+        }
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char child[PATH_MAX];
+        int n = snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t) n >= sizeof(child)) {
+            continue;
+        }
+        struct stat st;
+        if (stat(child, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!push_dir_inband_bounded(fp, child, depth + 1, sent_count)) {
+                all_ok = false;
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            (*sent_count)++;
+            if (!push_file_inband(fp, child)) {
+                all_ok = false;
+            }
+        }
+    }
+    closedir(d);
+    return all_ok;
+}
+
 static int
 run_file_pusher(void *data) {
     struct sc_file_pusher *fp = data;
@@ -355,7 +402,13 @@ run_file_pusher(void *data) {
                 }
             }
         } else {
-            if (is_tls) {
+            struct stat st;
+            bool is_dir = (stat(req.file, &st) == 0 && S_ISDIR(st.st_mode));
+            if (is_dir) {
+                LOGI("Pushing folder %s in-band (bounded)...", req.file);
+                int sent_count = 0;
+                push_dir_inband_bounded(fp, req.file, 0, &sent_count);
+            } else if (is_tls) {
                 LOGI("Pushing %s in-band over mTLS...", req.file);
                 push_file_inband(fp, req.file);
             } else {

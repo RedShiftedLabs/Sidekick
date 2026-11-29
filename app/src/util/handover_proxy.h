@@ -56,6 +56,9 @@ handover_proxy_start(struct handover_proxy *hp,
 enum handover_tier
 handover_proxy_get_current_tier(struct handover_proxy *hp);
 
+double
+handover_proxy_get_rtt_ms(struct handover_proxy *hp);
+
 /**
  * Explicitly trigger a handover to target_tier (thread-safe).
  */

@@ -1,5 +1,7 @@
 #import "ui_display_view.h"
 #import "ui_input_bridge.h"
+#import "ui_spring.h"
+#import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <libavutil/frame.h>
@@ -12,9 +14,11 @@
 
 @interface MirrorDisplayView () {
     NSTrackingArea *_trackingArea;
-    NSView *_dropOverlayView;
+    NSVisualEffectView *_dropOverlayView;
     NSTextField *_dropOverlayLabel;
     int _currentOrientation;
+    CVPixelBufferRef _latestPixelBuffer;
+    CIContext *_ciContext;
 }
 @end
 
@@ -47,6 +51,10 @@
         [_sampleBufferLayer flushAndRemoveImage];
         [_sampleBufferLayer removeFromSuperlayer];
         _sampleBufferLayer = nil;
+    }
+    if (_latestPixelBuffer) {
+        CVPixelBufferRelease(_latestPixelBuffer);
+        _latestPixelBuffer = NULL;
     }
 }
 
@@ -180,6 +188,12 @@
     }
     [self applySampleBufferLayerLayout];
 
+    if (_latestPixelBuffer) {
+        CVPixelBufferRelease(_latestPixelBuffer);
+        _latestPixelBuffer = NULL;
+    }
+    _latestPixelBuffer = CVPixelBufferRetain(pixelBuffer);
+
     [_sampleBufferLayer enqueueSampleBuffer:sampleBuffer];
     CFRelease(sampleBuffer);
 }
@@ -271,7 +285,102 @@
     if (_sampleBufferLayer) {
         [_sampleBufferLayer flushAndRemoveImage];
     }
+    if (_latestPixelBuffer) {
+        CVPixelBufferRelease(_latestPixelBuffer);
+        _latestPixelBuffer = NULL;
+    }
     self.layer.contents = nil;
+}
+
+- (BOOL)captureScreenshotToPath:(NSString * _Nullable)optionalPath
+                   outSavedPath:(NSString * _Nullable * _Nullable)outSavedPath {
+    NSData *pngData = nil;
+    NSImage *clipboardImage = nil;
+
+    if (_latestPixelBuffer) {
+        if (!_ciContext) {
+            _ciContext = [CIContext contextWithOptions:nil];
+        }
+        CIImage *ciImage = [CIImage imageWithCVPixelBuffer:_latestPixelBuffer];
+        if (ciImage && (_currentOrientation & 7) != 0) {
+            static const CGImagePropertyOrientation kExifMap[8] = {
+                kCGImagePropertyOrientationUp,
+                kCGImagePropertyOrientationRight,
+                kCGImagePropertyOrientationDown,
+                kCGImagePropertyOrientationLeft,
+                kCGImagePropertyOrientationUpMirrored,
+                kCGImagePropertyOrientationRightMirrored,
+                kCGImagePropertyOrientationDownMirrored,
+                kCGImagePropertyOrientationLeftMirrored,
+            };
+            ciImage = [ciImage imageByApplyingOrientation:kExifMap[_currentOrientation & 7]];
+        }
+        if (ciImage) {
+            CGImageRef cgImg = [_ciContext createCGImage:ciImage fromRect:ciImage.extent];
+            if (cgImg) {
+                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                clipboardImage = [[NSImage alloc] initWithCGImage:cgImg size:NSMakeSize(CGImageGetWidth(cgImg), CGImageGetHeight(cgImg))];
+                CGImageRelease(cgImg);
+            }
+        }
+    }
+
+    if (!pngData) {
+        NSBitmapImageRep *rep = [self bitmapImageRepForCachingDisplayInRect:self.bounds];
+        if (rep) {
+            [self cacheDisplayInRect:self.bounds toBitmapImageRep:rep];
+            pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            clipboardImage = [[NSImage alloc] initWithData:pngData];
+        }
+    }
+
+    if (!pngData) {
+        return NO;
+    }
+
+    NSString *targetPath = optionalPath;
+    if (targetPath.length == 0) {
+        NSArray<NSString *> *pics = NSSearchPathForDirectoriesInDomains(NSPicturesDirectory, NSUserDomainMask, YES);
+        NSString *baseDir = pics.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Pictures"];
+        NSString *sidekickDir = [baseDir stringByAppendingPathComponent:@"Sidekick"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:sidekickDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"yyyy-MM-dd_HH-mm-ss";
+        NSString *filename = [NSString stringWithFormat:@"Sidekick_%@.png", [fmt stringFromDate:[NSDate date]]];
+        targetPath = [sidekickDir stringByAppendingPathComponent:filename];
+    } else {
+        NSString *parentDir = [targetPath stringByDeletingLastPathComponent];
+        if (parentDir.length > 0) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:parentDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+        }
+    }
+
+    NSError *writeErr = nil;
+    if (![pngData writeToFile:targetPath options:NSDataWritingAtomic error:&writeErr]) {
+        LOGE("Failed to write screenshot to %s: %s",
+             targetPath.UTF8String,
+             writeErr.localizedDescription.UTF8String ?: "unknown error");
+        return NO;
+    }
+
+    if (clipboardImage) {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb writeObjects:@[clipboardImage]];
+    }
+
+    if (outSavedPath) {
+        *outSavedPath = targetPath;
+    }
+    LOGI("Saved Retina screenshot to %s (and copied to Clipboard)", targetPath.UTF8String);
+    return YES;
 }
 
 #pragma mark - First Responder & Event Handling
@@ -291,6 +400,10 @@
 
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
+    if ((event.modifierFlags & NSEventModifierFlagOption) != 0) {
+        [self.window performWindowDragWithEvent:event];
+        return;
+    }
     if (_inputBridge) {
         [_inputBridge processMouseDown:event];
     }
@@ -396,24 +509,66 @@
 
 #pragma mark - Drag and Drop
 
-- (void)setDropHighlightVisible:(BOOL)visible {
+- (NSString *)badgeTitleForDraggingInfo:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pboard = [sender draggingPasteboard];
+    NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]] options:nil];
+    if (urls.count == 0) {
+        return @"Drop to send to Phone";
+    }
+    BOOL hasApk = NO;
+    BOOL hasDir = NO;
+    for (NSURL *url in urls) {
+        if (!url.isFileURL) {
+            continue;
+        }
+        if ([[url.pathExtension lowercaseString] isEqualToString:@"apk"]) {
+            hasApk = YES;
+        }
+        NSNumber *isDir = nil;
+        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        if (isDir.boolValue) {
+            hasDir = YES;
+        }
+    }
+    if (hasApk) {
+        return (urls.count > 1)
+                   ? [NSString stringWithFormat:@"Install %lu APKs on Phone", (unsigned long)urls.count]
+                   : @"Install APK on Phone";
+    }
+    if (hasDir) {
+        return @"Push Folder to Downloads";
+    }
+    if (urls.count > 1) {
+        return [NSString stringWithFormat:@"Send %lu Files to Phone", (unsigned long)urls.count];
+    }
+    NSString *name = urls.firstObject.lastPathComponent ?: @"File";
+    return [NSString stringWithFormat:@"Send %@ to Phone", name];
+}
+
+- (void)setDropHighlightVisible:(BOOL)visible badgeText:(NSString *)badgeText {
     if (visible && !_dropOverlayView) {
-        _dropOverlayView = [[NSView alloc] initWithFrame:self.bounds];
+        _dropOverlayView = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
+        _dropOverlayView.material = sc_prefers_reduced_transparency()
+                                        ? NSVisualEffectMaterialWindowBackground
+                                        : NSVisualEffectMaterialHUDWindow;
+        _dropOverlayView.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _dropOverlayView.state = NSVisualEffectStateActive;
         _dropOverlayView.wantsLayer = YES;
-        _dropOverlayView.layer.backgroundColor = [NSColor colorWithRed:0.05 green:0.45 blue:1.0 alpha:0.18].CGColor;
         _dropOverlayView.layer.borderColor = [NSColor colorWithRed:0.35 green:0.68 blue:1.0 alpha:0.9].CGColor;
-        _dropOverlayView.layer.borderWidth = 3.0;
+        _dropOverlayView.layer.borderWidth = 2.5;
         _dropOverlayView.layer.cornerRadius = 24.0;
         _dropOverlayView.layer.cornerCurve = kCACornerCurveContinuous;
-        _dropOverlayView.alphaValue = 0.0;
+        _dropOverlayView.layer.opacity = 0.0f;
 
         _dropOverlayLabel = [NSTextField labelWithString:@"Drop to send to Phone"];
-        _dropOverlayLabel.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+        _dropOverlayLabel.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
         _dropOverlayLabel.textColor = [NSColor whiteColor];
         _dropOverlayLabel.alignment = NSTextAlignmentCenter;
+        _dropOverlayLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         _dropOverlayLabel.wantsLayer = YES;
         _dropOverlayLabel.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.78].CGColor;
         _dropOverlayLabel.layer.cornerRadius = 12.0;
+        _dropOverlayLabel.layer.cornerCurve = kCACornerCurveContinuous;
         _dropOverlayLabel.layer.masksToBounds = YES;
         [_dropOverlayView addSubview:_dropOverlayLabel];
 
@@ -423,16 +578,24 @@
     if (!_dropOverlayView) {
         return;
     }
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.14;
-        self->_dropOverlayView.animator.alphaValue = visible ? 1.0 : 0.0;
-    }];
+    if (badgeText.length > 0) {
+        _dropOverlayLabel.stringValue = badgeText;
+    }
+    _dropOverlayView.hidden = NO;
+    sc_spring_animate_layer(_dropOverlayView.layer, @"opacity", @(visible ? 1.0 : 0.0), ScSpringPresetDefault, ^(BOOL finished) {
+        (void)finished;
+        if (!visible && self->_dropOverlayView.layer.opacity < 0.01f) {
+            self->_dropOverlayView.hidden = YES;
+        }
+    });
+    sc_spring_animate_layer(_dropOverlayLabel.layer, @"transform.scale", @(visible ? 1.0 : 0.92), ScSpringPresetDefault, nil);
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     NSPasteboard *pboard = [sender draggingPasteboard];
     if ([[pboard types] containsObject:NSPasteboardTypeFileURL]) {
-        [self setDropHighlightVisible:YES];
+        NSString *badge = [self badgeTitleForDraggingInfo:sender];
+        [self setDropHighlightVisible:YES badgeText:badge];
         return NSDragOperationCopy;
     }
     return NSDragOperationNone;
@@ -440,16 +603,16 @@
 
 - (void)draggingExited:(id<NSDraggingInfo>)sender {
     (void)sender;
-    [self setDropHighlightVisible:NO];
+    [self setDropHighlightVisible:NO badgeText:nil];
 }
 
 - (void)draggingEnded:(id<NSDraggingInfo>)sender {
     (void)sender;
-    [self setDropHighlightVisible:NO];
+    [self setDropHighlightVisible:NO badgeText:nil];
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    [self setDropHighlightVisible:NO];
+    [self setDropHighlightVisible:NO badgeText:nil];
     if (_inputBridge) {
         return [_inputBridge processDragOperation:sender];
     }

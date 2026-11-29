@@ -1,5 +1,8 @@
 package com.genymobile.scrcpy.net;
 
+import com.genymobile.scrcpy.control.ControlPolicy;
+import com.genymobile.scrcpy.device.DesktopConnection;
+
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -316,6 +319,181 @@ public class TlsGateTest {
       Assert.assertTrue("Expected IP to be rate-limited immediately after 5 failures", rejected);
       Assert.assertTrue("Expected fast drop when rate-limited (took " + elapsed + "ms)", elapsed < 1000);
       Assert.assertNull(gate.poll(100));
+    }
+  }
+
+  private SSLSocket[] openClientTriplet(int port, File clientP12) throws Exception {
+    SSLSocket v = connectClient(port, clientP12);
+    v.startHandshake();
+    v.getOutputStream().write(TlsGate.ROLE_VIDEO);
+    v.getOutputStream().flush();
+
+    SSLSocket a = connectClient(port, clientP12);
+    a.startHandshake();
+    a.getOutputStream().write(TlsGate.ROLE_AUDIO);
+    a.getOutputStream().flush();
+
+    SSLSocket c = connectClient(port, clientP12);
+    c.startHandshake();
+    c.getOutputStream().write(TlsGate.ROLE_CONTROL);
+    c.getOutputStream().flush();
+
+    return new SSLSocket[] {v, a, c};
+  }
+
+  private void closeSockets(SSLSocket[] sockets) {
+    if (sockets == null) {
+      return;
+    }
+    for (SSLSocket s : sockets) {
+      try {
+        s.close();
+      } catch (IOException ignored) {
+      }
+    }
+  }
+
+  @Test
+  public void testActiveSessionFingerprintAllowsSameClientHandoverAndRejectsOthers() throws Exception {
+    File serverP12 = generatePkcs12("server-ho");
+    File clientAP12 = generatePkcs12("client-a");
+    File clientBP12 = generatePkcs12("client-b");
+
+    String fpA = getSpkiHex(clientAP12, "client-a");
+    String fpB = getSpkiHex(clientBP12, "client-b");
+    File clientsFile = new File(tmp.getRoot(), "clients-ho.txt");
+    writeFile(clientsFile, fpA + " mac-a\n" + fpB + " mac-b\n");
+    File armedFile = new File(tmp.getRoot(), "armed-ho");
+    writeFile(armedFile, "1\n");
+
+    try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
+      int port = gate.getLocalPort();
+      ControlPolicy policy = ControlPolicy.allowAll(false);
+
+      // 1. Assemble initial session for Client A
+      SSLSocket[] initialSockets = openClientTriplet(port, clientAP12);
+      try (DesktopConnection initialConn = DesktopConnection.openTls(gate, true, true, true, true, policy, NOOP_LOG)) {
+        Assert.assertNotNull(initialConn);
+        Assert.assertEquals(fpA, initialConn.getPeerFingerprint());
+        Assert.assertEquals(0, initialSockets[0].getInputStream().read());
+
+        // 2. Enable handover for Client A only (mirrors Server.runTlsDaemonLoop)
+        gate.setActiveSessionFingerprint(fpA);
+        gate.setAccepting(true);
+
+        // 3. Another paired client (Client B) must be rejected while Client A's session is active
+        try (SSLSocket other = connectClient(port, clientBP12)) {
+          try {
+            other.startHandshake();
+            other.getOutputStream().write(TlsGate.ROLE_VIDEO);
+            other.getOutputStream().flush();
+            Assert.assertEquals(-1, other.getInputStream().read());
+          } catch (IOException expected) {
+            // rejected by activeSessionFingerprint
+          }
+        }
+        Assert.assertNull(gate.poll(150));
+
+        // 4. Client A must be able to assemble a handover replacement connection
+        SSLSocket[] handoverSockets = openClientTriplet(port, clientAP12);
+        try (DesktopConnection handoverConn = DesktopConnection.openTls(
+                gate, true, true, true, true, policy, NOOP_LOG, fpA)) {
+          Assert.assertNotNull(handoverConn);
+          Assert.assertEquals(fpA, handoverConn.getPeerFingerprint());
+          Assert.assertEquals(0, handoverSockets[0].getInputStream().read());
+        } finally {
+          closeSockets(handoverSockets);
+        }
+
+        // 5. Disarming must still reject Client A even with activeSessionFingerprint set
+        gate.setActiveSessionFingerprint(fpA);
+        gate.setAccepting(true);
+        writeFile(armedFile, "0\n");
+        try (SSLSocket disarmed = connectClient(port, clientAP12)) {
+          try {
+            disarmed.startHandshake();
+            Assert.fail("Expected disarmed daemon to reject handover");
+          } catch (IOException expected) {
+            // expected
+          }
+        }
+      } finally {
+        closeSockets(initialSockets);
+      }
+    }
+  }
+
+  @Test
+  public void testBeginEndSessionDrainsStaleSocketsAndPreservesPausedStateOnInterrupt() throws Exception {
+    File serverP12 = generatePkcs12("server-ho2");
+    File clientAP12 = generatePkcs12("client-a2");
+    File clientBP12 = generatePkcs12("client-b2");
+
+    String fpA = getSpkiHex(clientAP12, "client-a2");
+    String fpB = getSpkiHex(clientBP12, "client-b2");
+    File clientsFile = new File(tmp.getRoot(), "clients-ho2.txt");
+    writeFile(clientsFile, fpA + " mac-a\n" + fpB + " mac-b\n");
+    File armedFile = new File(tmp.getRoot(), "armed-ho2");
+    writeFile(armedFile, "1\n");
+
+    try (TlsGate gate = new TlsGate("127.0.0.1", 0, serverP12, PASS, clientsFile, armedFile, NOOP_LOG)) {
+      int port = gate.getLocalPort();
+      ControlPolicy policy = ControlPolicy.allowAll(false);
+
+      // 1. Extra stale socket queued right before beginSession(fpA) must be drained
+      try (SSLSocket stale = connectClient(port, clientAP12);
+           SSLSocket other = connectClient(port, clientBP12)) {
+        stale.startHandshake();
+        stale.getOutputStream().write(TlsGate.ROLE_VIDEO);
+        stale.getOutputStream().flush();
+        other.startHandshake();
+        other.getOutputStream().write(TlsGate.ROLE_AUDIO);
+        other.getOutputStream().flush();
+        Thread.sleep(100);
+
+        gate.beginSession(fpA);
+        Assert.assertNull("beginSession() must drain stale queued sockets", gate.poll(100));
+        Assert.assertTrue(gate.isAccepting());
+      }
+
+      // 2. Partial handover socket followed by interrupted openTls() must NOT re-enable accepting!
+      try (SSLSocket partial = connectClient(port, clientAP12)) {
+        partial.startHandshake();
+        partial.getOutputStream().write(TlsGate.ROLE_VIDEO);
+        partial.getOutputStream().flush();
+
+        final Throwable[] threadErr = new Throwable[1];
+        Thread listener = new Thread(() -> {
+          try {
+            DesktopConnection.openTls(gate, true, true, true, true, policy, NOOP_LOG, fpA);
+          } catch (InterruptedException expected) {
+            Thread.currentThread().interrupt();
+          } catch (Throwable t) {
+            threadErr[0] = t;
+          }
+        });
+        listener.start();
+        Thread.sleep(150);
+
+        gate.setAccepting(false);
+        listener.interrupt();
+        listener.join(3000);
+        Assert.assertFalse(listener.isAlive());
+        Assert.assertNull(threadErr[0]);
+        Assert.assertFalse("Interrupted openTls() must keep gate paused via clearAssembly()", gate.isAccepting());
+      }
+
+      // 3. endSession(true) re-arms gate for any authorized client (Client B)
+      gate.endSession(true);
+      Assert.assertTrue(gate.isAccepting());
+      SSLSocket[] socketsB = openClientTriplet(port, clientBP12);
+      try (DesktopConnection connB = DesktopConnection.openTls(gate, true, true, true, true, policy, NOOP_LOG)) {
+        Assert.assertNotNull(connB);
+        Assert.assertEquals(fpB, connB.getPeerFingerprint());
+        Assert.assertEquals(0, socketsB[0].getInputStream().read());
+      } finally {
+        closeSockets(socketsB);
+      }
     }
   }
 }

@@ -11,6 +11,8 @@
 
 #include "util/log.h"
 #include "util/str.h"
+#include "controller.h"
+#include "control_msg.h"
 
 /** Downcast packet sinks to recorder */
 #define DOWNCAST_VIDEO(SINK) \
@@ -144,6 +146,7 @@ sc_recorder_open_output_file(struct sc_recorder *recorder) {
     char *file_url = sc_str_concat("file:", recorder->filename);
     if (!file_url) {
         avformat_free_context(recorder->ctx);
+        recorder->ctx = NULL;
         return false;
     }
 
@@ -152,6 +155,7 @@ sc_recorder_open_output_file(struct sc_recorder *recorder) {
     if (ret < 0) {
         LOGE("Failed to open output file: %s", recorder->filename);
         avformat_free_context(recorder->ctx);
+        recorder->ctx = NULL;
         return false;
     }
 
@@ -166,8 +170,14 @@ sc_recorder_open_output_file(struct sc_recorder *recorder) {
 
 static void
 sc_recorder_close_output_file(struct sc_recorder *recorder) {
-    avio_close(recorder->ctx->pb);
+    if (!recorder->ctx) {
+        return;
+    }
+    if (recorder->ctx->pb) {
+        avio_closep(&recorder->ctx->pb);
+    }
     avformat_free_context(recorder->ctx);
+    recorder->ctx = NULL;
 }
 
 static inline bool
@@ -453,12 +463,7 @@ end:
 
 static bool
 sc_recorder_record(struct sc_recorder *recorder) {
-    bool ok = sc_recorder_open_output_file(recorder);
-    if (!ok) {
-        return false;
-    }
-
-    ok = sc_recorder_process_packets(recorder);
+    bool ok = sc_recorder_process_packets(recorder);
     sc_recorder_close_output_file(recorder);
     return ok;
 }
@@ -790,6 +795,7 @@ sc_recorder_init(struct sc_recorder *recorder, const char *filename,
     sc_recorder_stream_init(&recorder->audio_stream);
 
     recorder->format = format;
+    recorder->ctx = NULL;
 
     assert(cbs && cbs->on_ended);
     recorder->cbs = cbs;
@@ -828,10 +834,15 @@ error_free_filename:
 
 bool
 sc_recorder_start(struct sc_recorder *recorder) {
+    if (!sc_recorder_open_output_file(recorder)) {
+        return false;
+    }
+
     bool ok = sc_thread_create(&recorder->thread, run_recorder,
                                "scrcpy-recorder", recorder);
     if (!ok) {
         LOGE("Could not start recorder thread");
+        sc_recorder_close_output_file(recorder);
         return false;
     }
 
@@ -858,4 +869,381 @@ sc_recorder_destroy(struct sc_recorder *recorder) {
     sc_cond_destroy(&recorder->cond);
     sc_mutex_destroy(&recorder->mutex);
     free(recorder->filename);
+}
+
+#define TAP_DOWNCAST_VIDEO(SINK) \
+    container_of(SINK, struct sc_live_recorder_tap, video_sink)
+#define TAP_DOWNCAST_AUDIO(SINK) \
+    container_of(SINK, struct sc_live_recorder_tap, audio_sink)
+
+static AVCodecParameters *
+clone_codec_params(const AVCodecParameters *src) {
+    if (!src) {
+        return NULL;
+    }
+    AVCodecParameters *dst = avcodec_parameters_alloc();
+    if (!dst) {
+        return NULL;
+    }
+    if (avcodec_parameters_copy(dst, src) < 0) {
+        avcodec_parameters_free(&dst);
+        return NULL;
+    }
+    return dst;
+}
+
+static bool
+tap_video_open(struct sc_packet_sink *sink, const AVCodecParameters *params,
+               const struct sc_stream_session *session) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_VIDEO(sink);
+    sc_mutex_lock(&tap->mutex);
+    if (tap->video_params) {
+        avcodec_parameters_free(&tap->video_params);
+    }
+    tap->video_params = clone_codec_params(params);
+    tap->video_session = session;
+    bool ok = (tap->video_params != NULL);
+    sc_mutex_unlock(&tap->mutex);
+    return ok;
+}
+
+static void
+tap_video_close(struct sc_packet_sink *sink) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_VIDEO(sink);
+    sc_mutex_lock(&tap->mutex);
+    struct sc_recorder *rec = tap->active_recorder;
+    if (rec && tap->active) {
+        rec->video_packet_sink.ops->close(&rec->video_packet_sink);
+    }
+    sc_mutex_unlock(&tap->mutex);
+}
+
+static enum sc_sink_result
+tap_video_push(struct sc_packet_sink *sink, const AVPacket *packet) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_VIDEO(sink);
+    sc_mutex_lock(&tap->mutex);
+
+    if (packet->pts == AV_NOPTS_VALUE) {
+        av_packet_free(&tap->video_config_pkt);
+        tap->video_config_pkt = sc_recorder_packet_ref(packet);
+        if (tap->active && tap->active_recorder) {
+            tap->active_recorder->video_packet_sink.ops->push(
+                &tap->active_recorder->video_packet_sink, packet);
+        }
+        sc_mutex_unlock(&tap->mutex);
+        return SC_SINK_OK;
+    }
+
+    if (!tap->active || !tap->active_recorder) {
+        sc_mutex_unlock(&tap->mutex);
+        return SC_SINK_OK;
+    }
+
+    if (tap->waiting_for_keyframe) {
+        if (!(packet->flags & AV_PKT_FLAG_KEY)) {
+            sc_mutex_unlock(&tap->mutex);
+            return SC_SINK_OK;
+        }
+        tap->waiting_for_keyframe = false;
+        tap->video_pts_offset = packet->pts;
+        tap->has_video_offset = true;
+    }
+
+    AVPacket *rebased = sc_recorder_packet_ref(packet);
+    if (rebased) {
+        if (tap->has_video_offset && rebased->pts >= tap->video_pts_offset) {
+            rebased->pts -= tap->video_pts_offset;
+            if (rebased->dts != AV_NOPTS_VALUE && rebased->dts >= tap->video_pts_offset) {
+                rebased->dts -= tap->video_pts_offset;
+            } else {
+                rebased->dts = rebased->pts;
+            }
+        }
+        if (tap->active_recorder->video_packet_sink.ops->push(
+                &tap->active_recorder->video_packet_sink, rebased) == SC_SINK_OK) {
+            tap->has_media_packets = true;
+        }
+        av_packet_free(&rebased);
+    }
+    sc_mutex_unlock(&tap->mutex);
+    return SC_SINK_OK;
+}
+
+static bool
+tap_audio_open(struct sc_packet_sink *sink, const AVCodecParameters *params,
+               const struct sc_stream_session *session) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_AUDIO(sink);
+    sc_mutex_lock(&tap->mutex);
+    if (tap->audio_params) {
+        avcodec_parameters_free(&tap->audio_params);
+    }
+    tap->audio_params = clone_codec_params(params);
+    tap->audio_session = session;
+    bool ok = (tap->audio_params != NULL);
+    sc_mutex_unlock(&tap->mutex);
+    return ok;
+}
+
+static void
+tap_audio_close(struct sc_packet_sink *sink) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_AUDIO(sink);
+    sc_mutex_lock(&tap->mutex);
+    struct sc_recorder *rec = tap->active_recorder;
+    if (rec && tap->active && rec->audio) {
+        rec->audio_packet_sink.ops->close(&rec->audio_packet_sink);
+    }
+    sc_mutex_unlock(&tap->mutex);
+}
+
+static enum sc_sink_result
+tap_audio_push(struct sc_packet_sink *sink, const AVPacket *packet) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_AUDIO(sink);
+    sc_mutex_lock(&tap->mutex);
+
+    if (packet->pts == AV_NOPTS_VALUE) {
+        av_packet_free(&tap->audio_config_pkt);
+        tap->audio_config_pkt = sc_recorder_packet_ref(packet);
+        if (tap->active && tap->active_recorder && tap->active_recorder->audio) {
+            tap->active_recorder->audio_packet_sink.ops->push(
+                &tap->active_recorder->audio_packet_sink, packet);
+        }
+        sc_mutex_unlock(&tap->mutex);
+        return SC_SINK_OK;
+    }
+
+    if (!tap->active || !tap->active_recorder || !tap->active_recorder->audio) {
+        sc_mutex_unlock(&tap->mutex);
+        return SC_SINK_OK;
+    }
+
+    if (tap->waiting_for_keyframe) {
+        sc_mutex_unlock(&tap->mutex);
+        return SC_SINK_OK;
+    }
+
+    if (!tap->has_audio_offset) {
+        tap->audio_pts_offset = packet->pts;
+        tap->has_audio_offset = true;
+    }
+
+    AVPacket *rebased = sc_recorder_packet_ref(packet);
+    if (rebased) {
+        if (tap->has_audio_offset && rebased->pts >= tap->audio_pts_offset) {
+            rebased->pts -= tap->audio_pts_offset;
+            if (rebased->dts != AV_NOPTS_VALUE && rebased->dts >= tap->audio_pts_offset) {
+                rebased->dts -= tap->audio_pts_offset;
+            } else {
+                rebased->dts = rebased->pts;
+            }
+        }
+        if (tap->active_recorder->audio_packet_sink.ops->push(
+                &tap->active_recorder->audio_packet_sink, rebased) == SC_SINK_OK) {
+            tap->has_media_packets = true;
+        }
+        av_packet_free(&rebased);
+    }
+    sc_mutex_unlock(&tap->mutex);
+    return SC_SINK_OK;
+}
+
+static void
+tap_audio_disable(struct sc_packet_sink *sink) {
+    struct sc_live_recorder_tap *tap = TAP_DOWNCAST_AUDIO(sink);
+    sc_mutex_lock(&tap->mutex);
+    tap->has_audio = false;
+    if (tap->active && tap->active_recorder && tap->active_recorder->audio &&
+        tap->active_recorder->audio_packet_sink.ops->disable) {
+        tap->active_recorder->audio_packet_sink.ops->disable(
+            &tap->active_recorder->audio_packet_sink);
+    }
+    sc_mutex_unlock(&tap->mutex);
+}
+
+bool
+sc_live_recorder_tap_init(struct sc_live_recorder_tap *tap,
+                          struct sc_controller *controller,
+                          bool video, bool audio) {
+    memset(tap, 0, sizeof(*tap));
+    if (!sc_mutex_init(&tap->mutex)) {
+        return false;
+    }
+    tap->controller = controller;
+    tap->has_video = video;
+    tap->has_audio = audio;
+
+    static const struct sc_packet_sink_ops video_ops = {
+        .open = tap_video_open,
+        .close = tap_video_close,
+        .push = tap_video_push,
+    };
+    tap->video_sink.ops = &video_ops;
+
+    static const struct sc_packet_sink_ops audio_ops = {
+        .open = tap_audio_open,
+        .close = tap_audio_close,
+        .push = tap_audio_push,
+        .disable = tap_audio_disable,
+    };
+    tap->audio_sink.ops = &audio_ops;
+
+    return true;
+}
+
+void
+sc_live_recorder_tap_destroy(struct sc_live_recorder_tap *tap) {
+    sc_live_recorder_tap_stop(tap);
+    sc_mutex_lock(&tap->mutex);
+    avcodec_parameters_free(&tap->video_params);
+    avcodec_parameters_free(&tap->audio_params);
+    av_packet_free(&tap->video_config_pkt);
+    av_packet_free(&tap->audio_config_pkt);
+    free(tap->current_filename);
+    tap->current_filename = NULL;
+    sc_mutex_unlock(&tap->mutex);
+    sc_mutex_destroy(&tap->mutex);
+}
+
+bool
+sc_live_recorder_tap_start(struct sc_live_recorder_tap *tap,
+                           const char *filename,
+                           enum sc_record_format format,
+                           enum sc_orientation orientation,
+                           const struct sc_recorder_callbacks *cbs,
+                           void *cbs_userdata) {
+    if (!tap || !filename) {
+        return false;
+    }
+    sc_mutex_lock(&tap->mutex);
+    if (tap->active) {
+        sc_mutex_unlock(&tap->mutex);
+        return false;
+    }
+
+    bool use_video = tap->has_video && tap->video_params != NULL;
+    bool use_audio = tap->has_audio && tap->audio_params != NULL
+                  && (tap->audio_config_pkt != NULL
+                      || tap->audio_params->codec_id == AV_CODEC_ID_PCM_S16LE);
+    if (!use_video && !use_audio) {
+        LOGW("Live recording cannot start: no active video/audio stream");
+        sc_mutex_unlock(&tap->mutex);
+        return false;
+    }
+
+    struct sc_recorder *rec = calloc(1, sizeof(*rec));
+    if (!rec) {
+        LOG_OOM();
+        sc_mutex_unlock(&tap->mutex);
+        return false;
+    }
+
+    if (!sc_recorder_init(rec, filename, format, use_video, use_audio,
+                          orientation, cbs, cbs_userdata)) {
+        free(rec);
+        sc_mutex_unlock(&tap->mutex);
+        return false;
+    }
+
+    if (!sc_recorder_start(rec)) {
+        sc_recorder_destroy(rec);
+        free(rec);
+        sc_mutex_unlock(&tap->mutex);
+        return false;
+    }
+
+    if (use_video) {
+        if (!rec->video_packet_sink.ops->open(&rec->video_packet_sink,
+                                              tap->video_params,
+                                              tap->video_session)) {
+            sc_recorder_stop(rec);
+            sc_recorder_join(rec);
+            sc_recorder_destroy(rec);
+            free(rec);
+            sc_mutex_unlock(&tap->mutex);
+            return false;
+        }
+        if (tap->video_config_pkt) {
+            rec->video_packet_sink.ops->push(&rec->video_packet_sink,
+                                             tap->video_config_pkt);
+        }
+    }
+
+    if (use_audio) {
+        if (!rec->audio_packet_sink.ops->open(&rec->audio_packet_sink,
+                                              tap->audio_params,
+                                              tap->audio_session)) {
+            if (rec->audio_packet_sink.ops->disable) {
+                rec->audio_packet_sink.ops->disable(&rec->audio_packet_sink);
+            }
+        } else if (tap->audio_config_pkt) {
+            rec->audio_packet_sink.ops->push(&rec->audio_packet_sink,
+                                             tap->audio_config_pkt);
+        }
+    }
+
+    free(tap->current_filename);
+    tap->current_filename = strdup(filename);
+    tap->active_recorder = rec;
+    tap->active = true;
+    tap->waiting_for_keyframe = use_video;
+    tap->has_video_offset = false;
+    tap->has_audio_offset = false;
+    tap->has_media_packets = false;
+    sc_mutex_unlock(&tap->mutex);
+
+    if (use_video && tap->controller) {
+        struct sc_control_msg msg = {
+            .type = SC_CONTROL_MSG_TYPE_RESET_VIDEO,
+        };
+        sc_controller_push_msg(tap->controller, &msg);
+    }
+
+    return true;
+}
+
+void
+sc_live_recorder_tap_stop(struct sc_live_recorder_tap *tap) {
+    if (!tap) {
+        return;
+    }
+    sc_mutex_lock(&tap->mutex);
+    if (!tap->active || !tap->active_recorder) {
+        sc_mutex_unlock(&tap->mutex);
+        return;
+    }
+    struct sc_recorder *rec = tap->active_recorder;
+    tap->active = false;
+    tap->active_recorder = NULL;
+    sc_mutex_unlock(&tap->mutex);
+
+    sc_recorder_stop(rec);
+    sc_recorder_join(rec);
+    sc_recorder_destroy(rec);
+    free(rec);
+}
+
+bool
+sc_live_recorder_tap_is_active(struct sc_live_recorder_tap *tap) {
+    if (!tap) {
+        return false;
+    }
+    sc_mutex_lock(&tap->mutex);
+    bool active = tap->active;
+    sc_mutex_unlock(&tap->mutex);
+    return active;
+}
+
+bool
+sc_live_recorder_tap_had_media(struct sc_live_recorder_tap *tap) {
+    if (!tap) {
+        return false;
+    }
+    sc_mutex_lock(&tap->mutex);
+    bool had_media = tap->has_media_packets;
+    sc_mutex_unlock(&tap->mutex);
+    return had_media;
+}
+
+const char *
+sc_live_recorder_tap_filename(const struct sc_live_recorder_tap *tap) {
+    return tap ? tap->current_filename : NULL;
 }

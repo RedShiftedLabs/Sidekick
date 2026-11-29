@@ -278,6 +278,7 @@ case "$CMD" in
         chmod 700 "$LOCAL_DIR"
 
         # 1. Mac client EC P-256 keypair (permissions 0600; Touch ID gates session unlock via LAContext)
+        echo "[STEP 1/4] Generating mTLS 1.3 ECDSA P-256 keys and certificates..."
         openssl ecparam -name prime256v1 -genkey -noout -out "$TMPDIR_WORK/client-plain.key"
         openssl req -new -x509 -key "$TMPDIR_WORK/client-plain.key" \
             -out "$LOCAL_DIR/client.crt" -days 3650 \
@@ -312,6 +313,7 @@ case "$CMD" in
         printf '1\n' > "$TMPDIR_WORK/armed"
 
         # 3. Push over USB into chmod 700/600 shell-owned directory on device
+        echo "[STEP 2/4] Pushing pinned server and credentials over USB..."
         adb_cmd shell "mkdir -p '$REMOTE_DIR' && chmod 700 '$REMOTE_DIR'"
         adb_cmd push "$SERVER_BIN" "$REMOTE_DIR/scrcpy-server.jar" >/dev/null
         adb_cmd push "$TMPDIR_WORK/server.p12" "$REMOTE_DIR/server.p12" >/dev/null
@@ -327,6 +329,7 @@ case "$CMD" in
         adb_cmd shell "printf '%s\n' '$SERVER_FP' > '$REMOTE_DIR/server.spki' 2>/dev/null && chmod 644 '$REMOTE_DIR/server.spki' 2>/dev/null || true"
 
         # 4. Generate fresh 256-bit BLE P2P key & write Mac client config (mdns_name populated by start_daemon)
+        echo "[STEP 3/4] Starting persistent TLS 1.3 daemon and BLE wake key..."
         openssl rand -hex 32 > "$LOCAL_DIR/ble.key"
         chmod 600 "$LOCAL_DIR/ble.key"
         printf '0\n' > "$LOCAL_DIR/ble.counter"
@@ -349,6 +352,7 @@ EOF
 
         # 5. Start persistent daemon & install/link companion app
         start_daemon
+        echo "[STEP 4/4] Installing and linking MirrorGuard companion app..."
         provision_companion_app
 
         MDNS_NAME_OUT="$(adb_cmd shell "cat '$REMOTE_DIR/mdns_name' 2>/dev/null" | tr -d '\r\n')"

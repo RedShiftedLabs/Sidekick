@@ -16,6 +16,7 @@
 #include "util/thread.h"
 
 #ifdef __APPLE__
+#include "macos/ui/ui_app_launcher.h"
 #include "macos/ui/ui_macos.h"
 #include "macos/ui/ui_phone_files.h"
 #endif
@@ -477,6 +478,20 @@ process_msg(struct sc_receiver *receiver, struct sc_device_msg *msg) {
 #ifdef __APPLE__
             ui_macos_on_device_vibrate(msg->vibrate.active);
 #endif
+            break;
+        case DEVICE_MSG_TYPE_APP_LIST:
+#ifdef __APPLE__
+            ui_macos_on_app_list_received(msg->app_list.request_id, msg->app_list.json);
+#endif
+            sc_device_msg_destroy(msg);
+            break;
+        case DEVICE_MSG_TYPE_FILE_THUMB:
+#ifdef __APPLE__
+            ui_macos_on_file_thumb_received(msg->file_thumb.request_id,
+                                            msg->file_thumb.data,
+                                            msg->file_thumb.size);
+#endif
+            sc_device_msg_destroy(msg);
             break;
     }
 }

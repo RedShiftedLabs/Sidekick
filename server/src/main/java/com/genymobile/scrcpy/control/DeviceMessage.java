@@ -10,6 +10,8 @@ public final class DeviceMessage {
     public static final int TYPE_FILE_END = 5;
     public static final int TYPE_FILE_LIST = 6;
     public static final int TYPE_VIBRATE = 7;
+    public static final int TYPE_APP_LIST = 8;
+    public static final int TYPE_FILE_THUMB = 9;
 
     private int type;
     private String text;
@@ -80,6 +82,22 @@ public final class DeviceMessage {
         DeviceMessage event = new DeviceMessage();
         event.type = TYPE_VIBRATE;
         event.flag = active;
+        return event;
+    }
+
+    public static DeviceMessage createAppList(int requestId, String json) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_APP_LIST;
+        event.id = requestId;
+        event.text = json;
+        return event;
+    }
+
+    public static DeviceMessage createFileThumb(int requestId, byte[] data) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_FILE_THUMB;
+        event.id = requestId;
+        event.data = data;
         return event;
     }
 

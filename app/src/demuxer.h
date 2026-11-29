@@ -3,7 +3,9 @@
 
 #include "common.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "trait/packet_source.h"
 #include "util/net.h"
@@ -17,6 +19,7 @@ struct sc_demuxer {
 
     sc_socket socket;
     sc_thread thread;
+    atomic_uint_fast64_t bytes_received;
 
     const struct sc_demuxer_callbacks *cbs;
     void *cbs_userdata;
@@ -44,5 +47,8 @@ sc_demuxer_start(struct sc_demuxer *demuxer);
 
 void
 sc_demuxer_join(struct sc_demuxer *demuxer);
+
+uint64_t
+sc_demuxer_get_bytes_received(const struct sc_demuxer *demuxer);
 
 #endif

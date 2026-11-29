@@ -5,12 +5,14 @@ import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -19,7 +21,14 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -31,12 +40,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 
@@ -51,6 +67,11 @@ object RelayMotionSpecs {
         stiffness = Spring.StiffnessMediumLow,
     )
 
+    private val tabSlideSpring = spring<IntOffset>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMedium,
+    )
+
     fun expandEnter(reducedMotion: Boolean): EnterTransition =
         if (reducedMotion) {
             fadeIn(tween(0))
@@ -63,6 +84,97 @@ object RelayMotionSpecs {
             fadeOut(tween(0))
         } else {
             fadeOut(tween(150)) + shrinkVertically(animationSpec = contentSizeSpring)
+        }
+
+    /**
+     * Directional horizontal slide + fade transition for peer top-level tabs.
+     */
+    fun directionalTabTransform(
+        forward: Boolean,
+        reducedMotion: Boolean,
+        slideOffsetPx: Int,
+    ): ContentTransform = if (reducedMotion) {
+        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+    } else {
+        val enter = slideInHorizontally(
+            animationSpec = tabSlideSpring,
+            initialOffsetX = { if (forward) slideOffsetPx else -slideOffsetPx },
+        ) + fadeIn(tween(220))
+        val exit = slideOutHorizontally(
+            animationSpec = tween(160),
+            targetOffsetX = { if (forward) -slideOffsetPx / 2 else slideOffsetPx / 2 },
+        ) + fadeOut(tween(140))
+        enter togetherWith exit
+    }
+
+    fun crossfadeTransform(reducedMotion: Boolean): ContentTransform =
+        if (reducedMotion) {
+            fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+        } else {
+            fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+        }
+}
+
+/**
+ * Tactile spring press-scale micro-interaction isolated to the graphics layer so animations never
+ * trigger recomposition or steal click/scroll pointer events from the target control.
+ */
+fun Modifier.pressScale(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.97f,
+    reducedMotion: Boolean? = null,
+    interactionSource: InteractionSource? = null,
+): Modifier = composed {
+    val effectiveReduced = reducedMotion ?: rememberReducedMotion()
+    if (!enabled || effectiveReduced) {
+        return@composed this
+    }
+
+    var pointerPressed by remember { mutableStateOf(false) }
+    val interactionPressed = interactionSource?.collectIsPressedAsState()?.value == true
+    val isPressed = if (interactionSource != null) interactionPressed else pointerPressed
+
+    val scaleState = animateFloatAsState(
+        targetValue = if (isPressed) pressedScale else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "press_scale",
+    )
+
+    val pointerMod = if (interactionSource == null) {
+        Modifier.pointerInput(enabled) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                pointerPressed = true
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Final)
+                        val allUp = event.changes.none { it.pressed }
+                        val exited = event.type == PointerEventType.Exit
+                        val scrollConsumed = event.changes.any {
+                            it.isConsumed && it.positionChange() != Offset.Zero
+                        }
+                        if (allUp || exited || scrollConsumed) {
+                            break
+                        }
+                    }
+                } finally {
+                    pointerPressed = false
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    this
+        .then(pointerMod)
+        .graphicsLayer {
+            val s = scaleState.value
+            scaleX = s
+            scaleY = s
         }
 }
 

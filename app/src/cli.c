@@ -121,6 +121,9 @@ enum {
   OPT_TLS_PIN,
   OPT_TLS_CERT,
   OPT_TLS_KEY,
+  OPT_NO_STATUS_ITEM,
+  OPT_IPC_FD,
+  OPT_NO_TURN_SCREEN_OFF,
 };
 
 struct sc_option {
@@ -457,6 +460,12 @@ static const struct sc_option options[] = {
                 "It may help to force a value for --min-size-alignment.",
     },
     {
+        .longopt_id = OPT_IPC_FD,
+        .longopt = "ipc-fd",
+        .argdesc = "fd",
+        .text = "File descriptor for bidirectional NDJSON IPC pipe.",
+    },
+    {
         .shortopt = 'K',
         .text = "Same as --keyboard=uhid, or --keyboard=aoa if --otg is set.",
     },
@@ -684,9 +693,19 @@ static const struct sc_option options[] = {
         .text = "Do not power on the device on start.",
     },
     {
+        .longopt_id = OPT_NO_STATUS_ITEM,
+        .longopt = "no-status-item",
+        .text = "Do not create the macOS menu bar status item.",
+    },
+    {
         .longopt_id = OPT_NO_TERMINAL_TITLE,
         .longopt = "no-terminal-title",
         .text = "Disable terminal title updates.",
+    },
+    {
+        .longopt_id = OPT_NO_TURN_SCREEN_OFF,
+        .longopt = "no-turn-screen-off",
+        .text = "Keep the physical device screen on when starting.",
     },
     {
         .longopt_id = OPT_NO_VD_DESTROY_CONTENT,
@@ -2996,6 +3015,20 @@ static bool parse_args_with_getopt(struct scrcpy_cli_args *args, int argc,
       break;
     case OPT_TLS_KEY:
       opts->tls_key = optarg;
+      break;
+    case OPT_NO_STATUS_ITEM:
+      opts->no_status_item = true;
+      break;
+    case OPT_IPC_FD: {
+      long ipc_fd_val = -1;
+      if (!parse_integer_arg(optarg, &ipc_fd_val, false, 0, INT_MAX, "ipc-fd")) {
+        return false;
+      }
+      opts->ipc_fd = (int)ipc_fd_val;
+      break;
+    }
+    case OPT_NO_TURN_SCREEN_OFF:
+      opts->turn_screen_off = false;
       break;
     default:
       // getopt prints the error message on stderr

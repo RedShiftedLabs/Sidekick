@@ -77,9 +77,9 @@ class AdminClient(private val config: AdminConfig) {
             ?: throw IOException("Invalid REVOKE response")
     }
 
-    fun authorizeClient(fingerprintHex: String, label: String = "cloud-synced-client"): Boolean {
+    fun authorizeClient(fingerprintHex: String, label: String = "local-client"): Boolean {
         val clean = fingerprintHex.replace(":", "").lowercase()
-        val cleanLabel = label.trim().ifEmpty { "cloud-synced-client" }
+        val cleanLabel = label.trim().ifEmpty { "local-client" }
         val line = sendCommand("AUTHORIZE $clean $cleanLabel")
         return AdminProtocol.parseBooleanField(line, "authorized")
             ?: throw IOException("Invalid AUTHORIZE response")
@@ -97,7 +97,12 @@ class AdminClient(private val config: AdminConfig) {
     /**
      * Streams a file from Android to the active Mac session via the loopback AdminServer.
      */
-    fun sendFile(fileName: String, totalSize: Long, input: InputStream): Boolean {
+    fun sendFile(
+        fileName: String,
+        totalSize: Long,
+        input: InputStream,
+        onBytesTransferred: ((Long) -> Unit)? = null,
+    ): Boolean {
         val cleanedName = fileName
             .replace("/", "_")
             .replace("\\", "_")
@@ -132,6 +137,7 @@ class AdminClient(private val config: AdminConfig) {
                     break
                 }
                 remaining -= n
+                onBytesTransferred?.invoke(totalSize - remaining)
             }
             if (writeError == null) {
                 try {

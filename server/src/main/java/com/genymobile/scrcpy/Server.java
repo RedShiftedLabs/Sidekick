@@ -225,7 +225,8 @@ public final class Server {
                 // ignore
             }
 
-            if (daemonMode && options.getVideoSource() != VideoSource.CAMERA) {
+            boolean skipPowerRestore = activeSession != null && activeSession.isHandoverReplaced();
+            if (daemonMode && !skipPowerRestore && options.getVideoSource() != VideoSource.CAMERA) {
                 int targetDisplayId = options.getDisplayId() != Device.DISPLAY_ID_NONE ? options.getDisplayId() : 0;
                 if (Device.isScreenOn(targetDisplayId)) {
                     if (options.getPowerOffScreenOnClose()) {
@@ -283,6 +284,9 @@ public final class Server {
         private final String fingerprint;
         private final String remoteIp;
         private final long startedAtMs;
+        private boolean terminated;
+        private boolean handoverReplaced;
+        private boolean handoverCancelled;
         private volatile Controller controller;
 
         ActiveSession(DesktopConnection connection) {
@@ -301,11 +305,51 @@ public final class Server {
             return controller;
         }
 
+        synchronized void markTerminated() {
+            terminated = true;
+        }
+
+        synchronized boolean isTerminated() {
+            return terminated;
+        }
+
+        synchronized boolean tryBeginHandover() {
+            if (terminated || handoverCancelled || handoverReplaced) {
+                return false;
+            }
+            handoverReplaced = true;
+            terminated = true;
+            return true;
+        }
+
+        synchronized boolean isHandoverReplaced() {
+            return handoverReplaced;
+        }
+
+        synchronized boolean isHandoverCancelled() {
+            return handoverCancelled;
+        }
+
         AdminServer.SessionSnapshot toSnapshot() {
             return new AdminServer.SessionSnapshot(label, AuditLog.abbreviateFingerprint(fingerprint), remoteIp, startedAtMs);
         }
 
+        void cancelHandoverAndTerminate() {
+            synchronized (this) {
+                handoverCancelled = true;
+                terminated = true;
+            }
+            closeConnection();
+        }
+
         void terminate() {
+            synchronized (this) {
+                terminated = true;
+            }
+            closeConnection();
+        }
+
+        private void closeConnection() {
             try {
                 connection.shutdown();
             } catch (IOException ignored) {
@@ -375,7 +419,7 @@ public final class Server {
                 Ln.i("Kill switch terminating active session from \"" + cur.label + "\" (" + cur.remoteIp + ")");
                 auditLog.record(AuditLog.TYPE_SESSION_KILLED, cur.remoteIp, cur.label, cur.fingerprint,
                         "Active session terminated by kill switch");
-                cur.terminate();
+                cur.cancelHandoverAndTerminate();
                 return true;
             }
 
@@ -559,29 +603,81 @@ public final class Server {
     }
 
     @SuppressWarnings("checkstyle:ParameterNumber")
+    private static Thread startHandoverListener(Options options, TlsGate gate, ControlPolicy policy, TlsGate.Log tlsLog,
+                                                ActiveSession session, AtomicReference<DesktopConnection> pendingHandover) {
+        Thread handoverThread = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted() && !session.isTerminated()
+                    && !session.isHandoverCancelled() && !gate.isClosed()) {
+                DesktopConnection next;
+                try {
+                    next = DesktopConnection.openTls(
+                            gate, options.getVideo(), options.getAudio(), options.getControl(),
+                            options.getSendDummyByte(), policy, tlsLog, session.fingerprint);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (IOException e) {
+                    if (!session.isTerminated() && !gate.isClosed()) {
+                        Ln.w("Handover attempt failed, continuing listener: " + e.getMessage());
+                    }
+                    continue;
+                }
+                if (next == null) {
+                    continue;
+                }
+                if (!gate.isArmed() || session.fingerprint.isEmpty()
+                        || !gate.getAuthorizedClients().containsKey(session.fingerprint)
+                        || !pendingHandover.compareAndSet(null, next)) {
+                    closeQuietly(next);
+                    break;
+                }
+                if (!session.tryBeginHandover()) {
+                    if (pendingHandover.compareAndSet(next, null)) {
+                        closeQuietly(next);
+                    }
+                    break;
+                }
+                Ln.i("Handover connection assembled from \"" + session.label + "\", switching transport");
+                session.terminate();
+                break;
+            }
+        }, "tls-handover");
+        handoverThread.setDaemon(true);
+        handoverThread.start();
+        return handoverThread;
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
     private static void runTlsDaemonLoop(Options options, TlsGate gate, ControlPolicy policy, TlsGate.Log tlsLog,
                                          AuditLog auditLog, AtomicReference<ActiveSession> activeSessionRef,
                                          AdminServer adminServer, MdnsAdvertiser mdns, Thread watchdog) {
+        AtomicReference<DesktopConnection> pendingHandover = new AtomicReference<>();
         try {
             while (!Thread.currentThread().isInterrupted()) {
-                DesktopConnection connection = null;
+                DesktopConnection connection = pendingHandover.getAndSet(null);
                 ActiveSession session = null;
+                Thread handoverThread = null;
                 try {
-                    connection = DesktopConnection.openTls(gate, options.getVideo(), options.getAudio(), options.getControl(),
-                            options.getSendDummyByte(), policy, tlsLog);
+                    if (connection == null) {
+                        connection = DesktopConnection.openTls(gate, options.getVideo(), options.getAudio(), options.getControl(),
+                                options.getSendDummyByte(), policy, tlsLog);
+                    }
                     if (connection == null) {
                         continue;
                     }
                     session = new ActiveSession(connection);
                     activeSessionRef.set(session);
-                    if (!gate.isArmed()) {
-                        // Disarmed concurrently right as session assembly completed
+                    if (!gate.isArmed() || session.fingerprint.isEmpty()
+                            || !gate.getAuthorizedClients().containsKey(session.fingerprint)) {
+                        // Disarmed or revoked concurrently right as session assembly completed
                         if (activeSessionRef.compareAndSet(session, null)) {
                             session.terminate();
                         }
                         session = null;
                         continue;
                     }
+                    gate.beginSession(session.fingerprint);
+                    handoverThread = startHandoverListener(options, gate, policy, tlsLog, session, pendingHandover);
                     auditLog.record(AuditLog.TYPE_SESSION_START, session.remoteIp, session.label, session.fingerprint,
                             "Mirroring session started");
                     if (adminServer != null) {
@@ -603,20 +699,39 @@ public final class Server {
                         }
                     }
                 } finally {
+                    gate.setAccepting(false);
+                    if (session != null) {
+                        session.markTerminated();
+                    }
+                    if (handoverThread != null) {
+                        handoverThread.interrupt();
+                        try {
+                            handoverThread.join();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                     if (session != null) {
                         boolean endedNormally = activeSessionRef.compareAndSet(session, null);
                         if (endedNormally) {
                             auditLog.record(AuditLog.TYPE_SESSION_END, session.remoteIp, session.label, session.fingerprint,
-                                    "Mirroring session ended");
+                                    session.isHandoverReplaced() ? "Mirroring session switched via handover" : "Mirroring session ended");
                         }
                         if (adminServer != null) {
                             adminServer.notifyStateChanged();
                         }
+                        if (session.isHandoverCancelled() || !gate.isArmed()
+                                || session.fingerprint.isEmpty() || !gate.getAuthorizedClients().containsKey(session.fingerprint)) {
+                            closeQuietly(pendingHandover.getAndSet(null));
+                        }
+                    } else {
+                        closeQuietly(pendingHandover.getAndSet(null));
                     }
-                    gate.setAccepting(true);
+                    gate.endSession(pendingHandover.get() == null);
                 }
             }
         } finally {
+            closeQuietly(pendingHandover.getAndSet(null));
             watchdog.interrupt();
             closeQuietly(adminServer);
             closeQuietly(mdns);

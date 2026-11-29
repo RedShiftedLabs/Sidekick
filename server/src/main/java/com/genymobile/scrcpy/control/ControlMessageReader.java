@@ -58,6 +58,8 @@ public class ControlMessageReader {
             case ControlMessage.TYPE_CAMERA_ZOOM_OUT:
             case ControlMessage.TYPE_DISMISS_KEYGUARD:
                 return ControlMessage.createEmpty(type);
+            case ControlMessage.TYPE_LIST_APPS:
+                return ControlMessage.createListApps(dis.readInt());
             case ControlMessage.TYPE_UHID_CREATE:
                 return parseUhidCreate();
             case ControlMessage.TYPE_UHID_INPUT:
@@ -82,6 +84,8 @@ public class ControlMessageReader {
                 return parseFileList();
             case ControlMessage.TYPE_FILE_PULL:
                 return parseFilePull();
+            case ControlMessage.TYPE_GET_FILE_THUMB:
+                return parseGetFileThumb();
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }
@@ -254,6 +258,15 @@ public class ControlMessageReader {
             throw new ControlProtocolException("Invalid file pull path");
         }
         return ControlMessage.createFilePull(transferId, path);
+    }
+
+    private ControlMessage parseGetFileThumb() throws IOException {
+        int requestId = dis.readInt();
+        String path = parseString(4, ControlPolicy.FILE_PATH_MAX_BYTES);
+        if (path.isEmpty() || path.indexOf('\0') != -1 || !path.startsWith("/")) {
+            throw new ControlProtocolException("Invalid file thumb path");
+        }
+        return ControlMessage.createGetFileThumb(requestId, path);
     }
 
     private Position parsePosition() throws IOException {

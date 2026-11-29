@@ -115,9 +115,11 @@ public final class TlsGate implements Closeable {
     private final Thread acceptThread;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ConcurrentHashMap<String, IpThrottle> throttles = new ConcurrentHashMap<>();
+    private final Object stateLock = new Object();
 
     private volatile boolean accepting = true;
-    private volatile String assemblyFingerprint;
+    private String activeSessionFingerprint;
+    private String assemblyFingerprint;
     private volatile String serverSpkiSha256 = "";
     private volatile Map<String, byte[]> pinnedFingerprints = Collections.emptyMap();
     private volatile Map<String, String> pinnedLabels = Collections.emptyMap();
@@ -189,14 +191,70 @@ public final class TlsGate implements Closeable {
     }
 
     public void setAccepting(boolean accepting) {
-        this.accepting = accepting;
-        if (!accepting) {
-            drainReadyQueue();
+        synchronized (stateLock) {
+            this.accepting = accepting;
+            if (!accepting) {
+                drainReadyQueue();
+            }
+        }
+    }
+
+    public boolean isAccepting() {
+        synchronized (stateLock) {
+            return accepting;
+        }
+    }
+
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    public void setActiveSessionFingerprint(String fingerprint) {
+        synchronized (stateLock) {
+            this.activeSessionFingerprint = fingerprint;
         }
     }
 
     public void setAssemblyFingerprint(String fingerprint) {
-        this.assemblyFingerprint = fingerprint;
+        synchronized (stateLock) {
+            this.assemblyFingerprint = fingerprint;
+        }
+    }
+
+    /**
+     * Atomically lock session acceptance to {@code fingerprint}, discard any stale queued sockets,
+     * and enable accepting handover connections from that same client.
+     */
+    public void beginSession(String fingerprint) {
+        synchronized (stateLock) {
+            this.activeSessionFingerprint = fingerprint;
+            this.assemblyFingerprint = null;
+            drainReadyQueue();
+            this.accepting = true;
+        }
+    }
+
+    /**
+     * Atomically clear session state and drain any queued sockets; optionally re-enable accepting
+     * when returning to idle.
+     */
+    public void endSession(boolean rearmAccepting) {
+        synchronized (stateLock) {
+            this.accepting = rearmAccepting;
+            this.activeSessionFingerprint = null;
+            this.assemblyFingerprint = null;
+            drainReadyQueue();
+        }
+    }
+
+    /**
+     * Clear assembly lock and stale queued sockets without re-enabling accepting.
+     */
+    public void clearAssembly() {
+        synchronized (stateLock) {
+            this.assemblyFingerprint = null;
+            drainReadyQueue();
+        }
     }
 
     /**
@@ -205,9 +263,11 @@ public final class TlsGate implements Closeable {
      * and re-enables accepting new connections.
      */
     public void resetAssembly() {
-        this.assemblyFingerprint = null;
-        drainReadyQueue();
-        this.accepting = true;
+        synchronized (stateLock) {
+            this.assemblyFingerprint = null;
+            drainReadyQueue();
+            this.accepting = true;
+        }
     }
 
     public Peer poll(long timeoutMs) throws InterruptedException {
@@ -435,7 +495,9 @@ public final class TlsGate implements Closeable {
         }
         writeFileAtomically(armedFile, Collections.singletonList(armed ? "1" : "0"));
         if (!armed) {
-            drainReadyQueue();
+            synchronized (stateLock) {
+                drainReadyQueue();
+            }
         }
         recordAudit(armed ? AuditLog.TYPE_ARMED : AuditLog.TYPE_DISARMED, "local", "", "",
                 armed ? "Daemon armed" : "Kill switch engaged");
@@ -521,6 +583,16 @@ public final class TlsGate implements Closeable {
         }
     }
 
+    private boolean isAcceptingForFingerprint(String fpHex) {
+        synchronized (stateLock) {
+            return !closed.get()
+                    && accepting
+                    && isArmed()
+                    && (activeSessionFingerprint == null || activeSessionFingerprint.equals(fpHex))
+                    && (assemblyFingerprint == null || assemblyFingerprint.equals(fpHex));
+        }
+    }
+
     private void handleHandshake(SSLSocket socket, String ip) {
         try {
             socket.setTcpNoDelay(true);
@@ -540,8 +612,7 @@ public final class TlsGate implements Closeable {
             }
 
             String fpHex = toHex(spkiSha256((X509Certificate) peerCerts[0]));
-            String expectedAssembly = assemblyFingerprint;
-            if (!accepting || !isArmed() || (expectedAssembly != null && !expectedAssembly.equals(fpHex))) {
+            if (!isAcceptingForFingerprint(fpHex)) {
                 closeQuietly(socket);
                 return;
             }
@@ -565,8 +636,18 @@ public final class TlsGate implements Closeable {
                 label = "paired-client";
             }
             Peer peer = new Peer(socket, role, fpHex, label, ip);
-            if (!accepting || !isArmed() || !readyQueue.offer(peer)) {
+            boolean offered;
+            synchronized (stateLock) {
+                offered = !closed.get()
+                        && accepting
+                        && isArmed()
+                        && (activeSessionFingerprint == null || activeSessionFingerprint.equals(fpHex))
+                        && (assemblyFingerprint == null || assemblyFingerprint.equals(fpHex))
+                        && readyQueue.offer(peer);
+            }
+            if (!offered) {
                 closeQuietly(socket);
+                return;
             }
         } catch (IOException | GeneralSecurityException e) {
             recordFailure(ip);
@@ -671,10 +752,15 @@ public final class TlsGate implements Closeable {
     @Override
     public void close() throws IOException {
         if (closed.compareAndSet(false, true)) {
-            accepting = false;
+            synchronized (stateLock) {
+                accepting = false;
+                drainReadyQueue();
+            }
             closeQuietly(serverSocket);
             handshakePool.shutdownNow();
-            drainReadyQueue();
+            synchronized (stateLock) {
+                drainReadyQueue();
+            }
             acceptThread.interrupt();
         }
     }

@@ -59,6 +59,8 @@ enum sc_control_msg_type {
     SC_CONTROL_MSG_TYPE_FILE_END,
     SC_CONTROL_MSG_TYPE_FILE_LIST,
     SC_CONTROL_MSG_TYPE_FILE_PULL,
+    SC_CONTROL_MSG_TYPE_LIST_APPS,
+    SC_CONTROL_MSG_TYPE_GET_FILE_THUMB,
 };
 
 enum sc_copy_key {
@@ -159,6 +161,13 @@ struct sc_control_msg {
             uint32_t transfer_id;
             char *path; // owned, to be freed by free()
         } file_pull;
+        struct {
+            uint32_t request_id;
+        } list_apps;
+        struct {
+            uint32_t request_id;
+            char *path; // owned, to be freed by free()
+        } get_file_thumb;
     };
 };
 

@@ -5,6 +5,9 @@ build/
 /release-*/
 .idea/
 .gradle/
+.kotlin/
+.pytest_cache/
+.agents/
 /x/
 local.properties
 /scrcpy-server
@@ -14,6 +17,8 @@ sidekick/.build/
 MirrorGuard.app/
 Pixel 6a.app/
 Sidekick.app/
+*.app
 *.app/
 .vscode/
 .DS_Store
+**/.DS_Store

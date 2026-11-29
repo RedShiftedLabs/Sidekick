@@ -33,6 +33,9 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 static char *
@@ -606,6 +609,7 @@ sc_server_init(struct sc_server *server, const struct sc_server_params *params,
     server->video_socket = SC_SOCKET_NONE;
     server->audio_socket = SC_SOCKET_NONE;
     server->control_socket = SC_SOCKET_NONE;
+    server->handover_proxy = NULL;
 
     sc_adb_tunnel_init(&server->tunnel);
 
@@ -1495,12 +1499,17 @@ run_server_tls(struct sc_server *server) {
     server->audio_socket = audio_socket;
     server->control_socket = control_socket;
 
+    sc_mutex_lock(&server->mutex);
+    server->handover_proxy = proxy;
+    sc_mutex_unlock(&server->mutex);
+
     server->cbs->on_connected(server, server->cbs_userdata);
 
     sc_mutex_lock(&server->mutex);
     while (!server->stopped) {
         sc_cond_wait(&server->cond_stopped, &server->mutex);
     }
+    server->handover_proxy = NULL;
     sc_mutex_unlock(&server->mutex);
 
     handover_proxy_stop(proxy);
@@ -1833,3 +1842,45 @@ sc_server_destroy(struct sc_server *server) {
 
     sc_adb_destroy();
 }
+
+#ifdef __APPLE__
+bool
+sc_server_get_telemetry(struct sc_server *server,
+                        enum handover_tier *out_tier,
+                        double *out_rtt_ms) {
+    if (!server) {
+        return false;
+    }
+    enum handover_tier tier = HANDOVER_TIER_NONE;
+    double rtt_ms = -1.0;
+
+    sc_mutex_lock(&server->mutex);
+    struct handover_proxy *hp = server->handover_proxy;
+    if (hp) {
+        tier = handover_proxy_get_current_tier(hp);
+        rtt_ms = handover_proxy_get_rtt_ms(hp);
+    } else if (server->video_socket != SC_SOCKET_NONE) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+        sc_raw_socket raw = server->video_socket->socket;
+#else
+        sc_raw_socket raw = server->video_socket;
+#endif
+        if (raw != SC_RAW_SOCKET_NONE) {
+            struct tcp_connection_info info;
+            socklen_t len = sizeof(info);
+            if (getsockopt(raw, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) == 0) {
+                rtt_ms = (info.tcpi_srtt > 0) ? (double) info.tcpi_srtt : 1.0;
+            }
+        }
+    }
+    sc_mutex_unlock(&server->mutex);
+
+    if (out_tier) {
+        *out_tier = tier;
+    }
+    if (out_rtt_ms) {
+        *out_rtt_ms = rtt_ms;
+    }
+    return true;
+}
+#endif

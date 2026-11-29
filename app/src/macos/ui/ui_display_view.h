@@ -20,5 +20,7 @@
 - (void)updateContentRect:(NSRect)rect;
 - (void)updateContentRect:(NSRect)rect orientation:(int)orientation;
 - (void)clearDisplay;
+- (BOOL)captureScreenshotToPath:(NSString * _Nullable)optionalPath
+                   outSavedPath:(NSString * _Nullable * _Nullable)outSavedPath;
 
 @end

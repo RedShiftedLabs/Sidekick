@@ -2,6 +2,8 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -361,11 +363,41 @@ test_tls_config_mdns_load(void) {
     unlink(tmpfile);
 }
 
+static void
+test_net_interrupt_preserves_fd_on_closed_peer(void) {
+    uint16_t port = 0;
+    int lfd = listen_loopback(&port);
+
+    sc_socket sock = net_socket();
+    assert(sock != SC_SOCKET_NONE);
+    assert(net_connect_timeout(sock, IPV4_LOCALHOST, port, 1000));
+
+    int cfd = accept(lfd, NULL, NULL);
+    assert(cfd >= 0);
+    close(cfd); // Peer closed: shutdown(SHUT_RDWR) on macOS returns ENOTCONN
+    usleep(20000);
+
+    (void) net_interrupt(sock);
+
+    // Underlying raw fd must STILL be open until net_close(sock) (not closed prematurely!)
+    int fd = sock->socket;
+    assert(fcntl(fd, F_GETFD) != -1);
+
+    // Subsequent net_recv / net_connect_timeout must honor interrupted flag cleanly
+    uint8_t b = 0;
+    assert(net_recv(sock, &b, 1) == -1);
+    assert(net_recv_all(sock, &b, 1) == -1);
+
+    net_close(sock);
+    close(lfd);
+}
+
 int
 main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_parse_fingerprint();
     test_tls_config_mdns_load();
     test_tls_pinning_and_roundtrip();
+    test_net_interrupt_preserves_fd_on_closed_peer();
     return 0;
 }

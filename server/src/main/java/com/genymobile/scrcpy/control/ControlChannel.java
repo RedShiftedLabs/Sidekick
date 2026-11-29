@@ -8,10 +8,16 @@ public final class ControlChannel {
 
     private final ControlMessageReader reader;
     private final DeviceMessageWriter writer;
+    private final ControlPolicy policy;
 
     public ControlChannel(InputStream in, OutputStream out, ControlPolicy policy) {
         reader = new ControlMessageReader(in, policy);
         writer = new DeviceMessageWriter(out);
+        this.policy = policy;
+    }
+
+    public ControlPolicy getPolicy() {
+        return policy;
     }
 
     public ControlMessage recv() throws IOException {

@@ -22,7 +22,9 @@ typedef struct sc_socket_wrapper {
   sc_raw_socket socket;
   atomic_flag closed;
   pthread_mutex_t tls_lock;
-  bool interrupted;
+  atomic_bool interrupted;
+  atomic_bool listening;
+  atomic_bool blocking_connect;
   _Atomic(struct sc_tls_conn *) tls;
 } *sc_socket;
 #else
@@ -70,6 +72,11 @@ net_send_all(sc_socket socket, const void *buf, size_t len);
 // recv() are interrupted.
 bool
 net_interrupt(sc_socket socket);
+
+// Shutdown a connected socket without closing its underlying descriptor.
+// Useful when multiple threads may still hold references until net_close().
+bool
+net_shutdown(sc_socket socket);
 
 // Close the socket.
 // A socket must always be closed, even if net_interrupt() has been called.

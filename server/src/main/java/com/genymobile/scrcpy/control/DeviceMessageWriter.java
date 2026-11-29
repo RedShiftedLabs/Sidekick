@@ -49,6 +49,12 @@ public class DeviceMessageWriter {
             case DeviceMessage.TYPE_VIBRATE:
                 dos.writeBoolean(msg.getFlag());
                 break;
+            case DeviceMessage.TYPE_APP_LIST:
+                writeAppList(msg);
+                break;
+            case DeviceMessage.TYPE_FILE_THUMB:
+                writeFileThumb(msg);
+                break;
             default:
                 throw new ControlProtocolException("Unknown event type: " + type);
         }
@@ -94,5 +100,27 @@ public class DeviceMessageWriter {
         int jsonLen = StringUtils.getUtf8TruncationIndex(rawJson, maxJsonLen);
         dos.writeInt(jsonLen);
         dos.write(rawJson, 0, jsonLen);
+    }
+
+    private void writeAppList(DeviceMessage msg) throws IOException {
+        dos.writeInt(msg.getId());
+        String json = msg.getText() != null ? msg.getText() : "[]";
+        byte[] rawJson = json.getBytes(StandardCharsets.UTF_8);
+        int maxJsonLen = MESSAGE_MAX_SIZE - 9; // type(1) + request_id(4) + length(4)
+        int jsonLen = StringUtils.getUtf8TruncationIndex(rawJson, maxJsonLen);
+        dos.writeInt(jsonLen);
+        dos.write(rawJson, 0, jsonLen);
+    }
+
+    private void writeFileThumb(DeviceMessage msg) throws IOException {
+        dos.writeInt(msg.getId());
+        byte[] data = msg.getData();
+        if (data == null) {
+            dos.writeInt(0);
+        } else {
+            int dataLen = Math.min(data.length, ControlPolicy.FILE_THUMB_MAX_BYTES);
+            dos.writeInt(dataLen);
+            dos.write(data, 0, dataLen);
+        }
     }
 }

@@ -26,6 +26,9 @@ sc_audio_player_stream_callback(void *userdata, SDL_AudioStream *stream,
         uint32_t out_samples = chunk_size / ap->audioreg.sample_size;
         sc_audio_regulator_pull(&ap->audioreg, ap->aout_buffer,
                                 out_samples);
+        if (atomic_load_explicit(&ap->muted, memory_order_relaxed)) {
+            memset(ap->aout_buffer, 0, chunk_size);
+        }
 
         assert(chunk_size <= len);
         len -= chunk_size;
@@ -149,6 +152,7 @@ sc_audio_player_init(struct sc_audio_player *ap, sc_tick target_buffering,
                      sc_tick output_buffer_duration) {
     ap->target_buffering_delay = target_buffering;
     ap->output_buffer_duration = output_buffer_duration;
+    atomic_init(&ap->muted, false);
 
     static const struct sc_frame_sink_ops ops = {
         .open = sc_audio_player_frame_sink_open,
@@ -157,4 +161,20 @@ sc_audio_player_init(struct sc_audio_player *ap, sc_tick target_buffering,
     };
 
     ap->frame_sink.ops = &ops;
+}
+
+void
+sc_audio_player_set_muted(struct sc_audio_player *ap, bool muted) {
+    if (!ap) {
+        return;
+    }
+    atomic_store_explicit(&ap->muted, muted, memory_order_relaxed);
+}
+
+bool
+sc_audio_player_is_muted(const struct sc_audio_player *ap) {
+    if (!ap) {
+        return false;
+    }
+    return atomic_load_explicit(&ap->muted, memory_order_relaxed);
 }

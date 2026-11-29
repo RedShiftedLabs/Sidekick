@@ -1,4 +1,4 @@
-# MirrorGuard / scrcpy-TLS: Audio/Video & Network Optimization Report
+# Sidekick / scrcpy-TLS: Audio/Video & Network Optimization Report
 
 **Target Device:** Google Pixel 6a (Android 14/15, RSDB Dual-Radio)  
 **Host System:** Apple Silicon Mac (macOS 15+, Wi-Fi 6 802.11ax)  
@@ -21,7 +21,7 @@ This document records the root-cause analysis, code changes, and empirical 10-mi
 | **Negotiated Link Rate** | 480 Mbps / 5 Gbps | 32 – 48 Mbps (High contention) | **1,200 Mbps (1.2 Gbps PHY rate)** |
 | **Ping Latency (RTT)** | < 0.8 ms (Flat, 0% loss) | 8.2 ms avg (Spikes up to 45 ms) | **3.6 ms avg (Flat, 0% loss)** |
 | **Radio Jitter Variance** | 0.0 ms | ± 15 – 35 ms | **< 1.0 ms** |
-| **Mac Internet Source** | Campus WLAN (`IISERB WLAN`) | Phone Mobile Data (LTE/5G) | **Campus WLAN via Phone RSDB Bridge** |
+| **Mac Internet Source** | Campus WLAN | Phone Mobile Data (LTE/5G) | **Campus WLAN via Phone RSDB Bridge** |
 | **Frame Delivery Rate** | 100.0% (0 frames skipped) | 99.63% (136 frames skipped) | **99.16% (305 frames skipped)** |
 | **Average Frame Rate** | 60.0 FPS | 54.8 FPS | **48.1 FPS** *(Throttles to ~14 FPS on static UI)* |
 | **Active Music Glitches** | **0 chirps / 0 pitch warping** | **0 chirps / 0 pitch warping** | **0 chirps / 0 pitch warping** |
@@ -34,7 +34,7 @@ This document records the root-cause analysis, code changes, and empirical 10-mi
 ### Why USB is the Gold Standard
 When the Pixel is connected via USB for development mode:
 * **Zero RF Interference:** Transmission occurs over physical copper/shielded differential pairs, completely immune to 2.4 GHz microwave, Bluetooth, or neighboring Wi-Fi congestion.
-* **Dual-Network Freedom:** The Mac maintains its active connection to campus Wi-Fi (`en0` on `IISERB WLAN`), while all mirroring and audio traffic flows privately over the USB bus (`localhost:27183` via ADB forward or USB NCM).
+* **Dual-Network Freedom:** The Mac maintains its active connection to campus Wi-Fi (`en0`), while all mirroring and audio traffic flows privately over the USB bus (`localhost:27183` via ADB forward or USB NCM).
 * **Deterministic Timing:** Audio packet delivery jitter is effectively zero (< 1 ms), requiring no clock compensation or resampler stretching.
 
 ```
@@ -61,7 +61,7 @@ When the Pixel is connected via USB for development mode:
 * **Root Cause 4 (Inter-Track Clipping):** When YouTube or music players switch songs, silence (>500 ms) causes underflow. When the next track started abruptly, the buffer had no pre-roll cushion, clipping the initial transient.
 
 #### Code Modifications:
-1. **Target Buffering Raised:** Configured `--audio-buffer=80` (80 ms) and `--audio-output-buffer=20` (20 ms) across `MirrorGuardApp/Sources/MirrorGuard/Services/ScrcpyLauncher.swift`, `app/src/cli.c`, and `app/src/options.c`.
+1. **Target Buffering Raised:** Configured `--audio-buffer=80` (80 ms) and `--audio-output-buffer=20` (20 ms) across `app/src/cli.c` and `app/src/options.c`.
 2. **Clock Drift Deadband Widened (`app/src/audio_regulator.c`):**
    * Resampler compensation is disabled for drift below $10\text{ ms}$.
    * Clock adjustment activates only when average drift exceeds $25\text{ ms}$, operating at a gentle $\pm 0.5\%$ rate.
@@ -90,7 +90,7 @@ When the Pixel is connected via USB for development mode:
 ---
 
 ### Problem C: Wi-Fi Band Congestion & Campus AP Isolation
-* **Root Cause 1 (Enterprise AP / Client Isolation):** University networks (`IISERB WLAN`) block station-to-station (peer-to-peer) traffic at Layer 2/3. Direct connections over campus Wi-Fi are dropped by enterprise switch policies.
+* **Root Cause 1 (Enterprise AP / Client Isolation):** Enterprise/campus networks often block station-to-station (peer-to-peer) traffic at Layer 2/3. Direct connections over campus Wi-Fi are dropped by enterprise switch policies.
 * **Root Cause 2 (Single Mac Wi-Fi Radio):** macOS has only one Wi-Fi physical radio (`en0`). It cannot associate with campus Wi-Fi and a phone hotspot simultaneously on different channels.
 * **Root Cause 3 (Android Regional 2.4 GHz Fallback):** In India (`CountryCode=IN`), Android's SoftAP defaults dual-band hotspots to 2.4 GHz (`2442 MHz`, Channel 7) due to DFS radar restrictions, resulting in a congested link with 61% packet collision retry rates.
 
@@ -109,7 +109,7 @@ When the Pixel is connected via USB for development mode:
 +-------------------------------------------------------------+
 |                      Pixel 6a (Phone)                       |
 |                                                             |
-|  Radio 1 (Client STA): 2.4 GHz Ch 11 <--- IISERB WLAN (Web) |
+|  Radio 1 (Client STA): 2.4 GHz Ch 11 <--- Campus WLAN (Web)   |
 |  Radio 2 (SoftAP GO):  5.0 GHz Ch 161 ---> Mac Client       |
 +-------------------------------------------------------------+
                               ||
@@ -152,7 +152,7 @@ When the Pixel is connected via USB for development mode:
 ## 5. Operational Guide & Quick Reference
 
 ### Scenario 1: USB Cable Connected (Recommended for Dev / Stationary Use)
-* The Mac stays on campus Wi-Fi (`IISERB WLAN`) for internet.
+* The Mac stays on campus Wi-Fi for internet.
 * All mirroring and audio streams run over USB with zero wireless jitter:
   ```bash
   adb forward tcp:27183 tcp:27183
@@ -165,7 +165,7 @@ When the Pixel is connected via USB for development mode:
 * Mac gets internet bridged through the phone (from campus Wi-Fi or cellular data).
 * Launch mirroring via `Sidekick.app` or CLI:
   ```bash
-  open /Users/redshifted/sidekick/Sidekick.app
+  open ./Sidekick.app
   # or CLI:
   ./build/app/scrcpy --tls --audio-buffer=80 --video-buffer=25
   ```

@@ -12,7 +12,7 @@ import java.io.IOException;
  */
 public abstract class SurfaceCapture {
 
-    private CaptureControl captureControl;
+    private volatile CaptureControl captureControl;
 
     /**
      * Called once before the first capture starts.

@@ -24,6 +24,8 @@ import com.genymobile.scrcpy.wrappers.ServiceManager;
 import com.genymobile.scrcpy.wrappers.VibratorManager;
 
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IVibratorStateListener;
@@ -40,6 +42,7 @@ import android.view.MotionEvent;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -155,6 +158,8 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private final AtomicInteger latestFileListRequestId = new AtomicInteger(0);
     private ExecutorService fileTransferExecutor;
     private ExecutorService fileListExecutor;
+    private ExecutorService listAppsExecutor;
+    private ExecutorService fileThumbExecutor;
 
     public Controller(ControlChannel controlChannel, CleanUp cleanUp, Options options) {
         this.camera = options.getVideoSource() == VideoSource.CAMERA;
@@ -437,6 +442,12 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         if (fileListExecutor != null) {
             fileListExecutor.shutdownNow();
         }
+        if (listAppsExecutor != null) {
+            listAppsExecutor.shutdownNow();
+        }
+        if (fileThumbExecutor != null) {
+            fileThumbExecutor.shutdownNow();
+        }
         if (keepActiveThread != null) {
             keepActiveThread.interrupt();
         }
@@ -578,6 +589,12 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                     return true;
                 case ControlMessage.TYPE_FILE_PULL:
                     handleFilePullAsync(msg.getId(), msg.getText());
+                    return true;
+                case ControlMessage.TYPE_LIST_APPS:
+                    handleListAppsAsync(msg.getId());
+                    return true;
+                case ControlMessage.TYPE_GET_FILE_THUMB:
+                    handleGetFileThumbAsync(msg.getId(), msg.getText());
                     return true;
                 default:
                     // fall through
@@ -1028,6 +1045,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private void setDisplayPower(boolean on) {
         // Change the power of the main display when mirroring a virtual display
         int targetDisplayId = displayId != Device.DISPLAY_ID_NONE ? displayId : 0;
+        if (on && !Device.isScreenOn(targetDisplayId)) {
+            Device.pressReleaseKeycode(KeyEvent.KEYCODE_WAKEUP, targetDisplayId, Device.INJECT_MODE_ASYNC);
+        }
         boolean setDisplayPowerOk = Device.setDisplayPower(targetDisplayId, on);
         if (setDisplayPowerOk) {
             // Do not keep display power off for virtual displays: MOD+p must wake up the physical device
@@ -1042,8 +1062,13 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     private void resetVideo() {
         if (surfaceCapture != null) {
-            Ln.i("Video capture reset");
-            surfaceCapture.getCaptureControl().reset(CaptureControl.RESET_REASON_CLIENT_RESET);
+            CaptureControl captureControl = surfaceCapture.getCaptureControl();
+            if (captureControl != null) {
+                Ln.i("Video capture reset");
+                captureControl.reset(CaptureControl.RESET_REASON_CLIENT_RESET);
+            } else {
+                Ln.w("Ignoring video capture reset: capture control not ready");
+            }
         }
     }
 
@@ -1214,6 +1239,28 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             });
         }
         return fileListExecutor;
+    }
+
+    private synchronized ExecutorService getListAppsExecutor() {
+        if (listAppsExecutor == null) {
+            listAppsExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "list-apps");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return listAppsExecutor;
+    }
+
+    private synchronized ExecutorService getFileThumbExecutor() {
+        if (fileThumbExecutor == null) {
+            fileThumbExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "file-thumb");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return fileThumbExecutor;
     }
 
     private static final class ListedFile {
@@ -1440,5 +1487,119 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             }
             return ok;
         }
+    }
+
+    private void handleListAppsAsync(int requestId) {
+        if (sender == null) {
+            return;
+        }
+        ControlPolicy policy = controlChannel.getPolicy();
+        if (policy != null && !policy.allowListAppsRequest()) {
+            Ln.w("Rejected list_apps request: cooldown active");
+            return;
+        }
+        getListAppsExecutor().submit(() -> {
+            List<DeviceApp> apps = Device.listApps();
+            StringBuilder json = new StringBuilder(Math.max(256, apps.size() * 80));
+            json.append('[');
+            int totalBytes = 2; // '[' and ']'
+            final int maxBytes = ControlPolicy.MESSAGE_MAX_SIZE - 9; // 256 KiB minus 9-byte DeviceMessage header
+            boolean wroteAny = false;
+            for (DeviceApp app : apps) {
+                String pkg = app.getPackageName() != null ? app.getPackageName() : "";
+                String name = app.getName() != null ? app.getName() : "";
+                String entry = "{\"package\":\"" + escapeJsonString(pkg)
+                        + "\",\"name\":\"" + escapeJsonString(name)
+                        + "\",\"system\":" + app.isSystem()
+                        + '}';
+                int entryBytes = entry.getBytes(StandardCharsets.UTF_8).length + (wroteAny ? 1 : 0);
+                if (totalBytes + entryBytes > maxBytes) {
+                    break;
+                }
+                if (wroteAny) {
+                    json.append(',');
+                }
+                json.append(entry);
+                totalBytes += entryBytes;
+                wroteAny = true;
+            }
+            json.append(']');
+            try {
+                sender.sendBlocking(DeviceMessage.createAppList(requestId, json.toString()));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private void handleGetFileThumbAsync(int requestId, String requestedPath) {
+        if (sender == null) {
+            return;
+        }
+        getFileThumbExecutor().submit(() -> {
+            String canonical = ControlPolicy.validateFileThumbPath(requestedPath);
+            byte[] jpeg = canonical != null ? decodeFileThumbnail(canonical) : null;
+            if (canonical == null) {
+                Ln.w("Rejected get_file_thumb path: " + requestedPath);
+            }
+            try {
+                sender.sendBlocking(DeviceMessage.createFileThumb(requestId, jpeg != null ? jpeg : new byte[0]));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private static byte[] decodeFileThumbnail(String canonicalPath) {
+        File file = new File(canonicalPath);
+        if (!file.isFile()) {
+            return null;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(canonicalPath, opts);
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            return null;
+        }
+
+        final int targetSize = 96;
+        int inSampleSize = 1;
+        int halfW = opts.outWidth / 2;
+        int halfH = opts.outHeight / 2;
+        while ((halfW / inSampleSize) >= targetSize && (halfH / inSampleSize) >= targetSize) {
+            inSampleSize *= 2;
+        }
+        opts.inJustDecodeBounds = false;
+        opts.inSampleSize = inSampleSize;
+        Bitmap decoded = BitmapFactory.decodeFile(canonicalPath, opts);
+        if (decoded == null) {
+            return null;
+        }
+
+        Bitmap thumb = decoded;
+        int w = decoded.getWidth();
+        int h = decoded.getHeight();
+        if (w > targetSize || h > targetSize) {
+            float scale = Math.min((float) targetSize / w, (float) targetSize / h);
+            int dstW = Math.max(1, Math.round(w * scale));
+            int dstH = Math.max(1, Math.round(h * scale));
+            thumb = Bitmap.createScaledBitmap(decoded, dstW, dstH, true);
+            if (thumb != decoded) {
+                decoded.recycle();
+            }
+        }
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] jpeg = null;
+        for (int quality = 80; quality >= 20; quality -= 20) {
+            baos.reset();
+            thumb.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+            if (baos.size() <= ControlPolicy.FILE_THUMB_MAX_BYTES) {
+                jpeg = baos.toByteArray();
+                break;
+            }
+        }
+        thumb.recycle();
+        return jpeg;
     }
 }

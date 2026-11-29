@@ -128,4 +128,33 @@ public class DeviceMessageWriterTest {
     };
     Assert.assertArrayEquals(expected, bos.toByteArray());
   }
+
+  @Test
+  public void testSerializeAppListAndFileThumb() throws IOException {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    DeviceMessageWriter writer = new DeviceMessageWriter(bos);
+
+    String appsJson = "[{\"package\":\"com.example\",\"name\":\"Example\",\"system\":false}]";
+    byte[] thumbData = new byte[] {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9};
+
+    writer.write(DeviceMessage.createAppList(7, appsJson));
+    writer.write(DeviceMessage.createFileThumb(42, thumbData));
+
+    java.io.DataInputStream dis = new java.io.DataInputStream(new java.io.ByteArrayInputStream(bos.toByteArray()));
+
+    Assert.assertEquals(DeviceMessage.TYPE_APP_LIST, dis.readUnsignedByte());
+    Assert.assertEquals(7, dis.readInt());
+    int jsonLen = dis.readInt();
+    byte[] jsonBuf = new byte[jsonLen];
+    dis.readFully(jsonBuf);
+    Assert.assertEquals(appsJson, new String(jsonBuf, StandardCharsets.UTF_8));
+
+    Assert.assertEquals(DeviceMessage.TYPE_FILE_THUMB, dis.readUnsignedByte());
+    Assert.assertEquals(42, dis.readInt());
+    int dataLen = dis.readInt();
+    byte[] dataBuf = new byte[dataLen];
+    dis.readFully(dataBuf);
+    Assert.assertArrayEquals(thumbData, dataBuf);
+    Assert.assertEquals(-1, dis.read());
+  }
 }

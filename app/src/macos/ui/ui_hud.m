@@ -1,11 +1,14 @@
 #import "ui_hud.h"
 #import "ui_status_item.h"
+#import "ui_spring.h"
 #include "util/log.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
 static const char kOverlayControllerKey = 'c';
 static const char kTransferHudViewKey = 't';
+static const char kTelemetryPillViewKey = 'p';
+static enum handover_tier s_lastPresentedTier = HANDOVER_TIER_NONE;
 
 @interface NSObject (MirrorGuardOverlayAccessor)
 - (MirrorGuardStatusItemController *)statusItemController;
@@ -26,7 +29,9 @@ static const char kTransferHudViewKey = 't';
   self = [super initWithFrame:frameRect];
   if (self) {
     self.wantsLayer = YES;
-    self.material = NSVisualEffectMaterialHUDWindow;
+    self.material = sc_prefers_reduced_transparency()
+                        ? NSVisualEffectMaterialWindowBackground
+                        : NSVisualEffectMaterialHUDWindow;
     self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     self.state = NSVisualEffectStateActive;
     self.layer.cornerRadius = 14.0;
@@ -97,7 +102,7 @@ static const char kTransferHudViewKey = 't';
   _savedFilePath = [savedPath copy];
 
   BOOL showReveal = (savedPath.length > 0 && status == SC_TRANSFER_HUD_SUCCESS);
-  CGFloat maxWidth = MAX(200.0, MIN(parentBounds.size.width - 36.0, 300.0));
+  CGFloat maxWidth = MAX(200.0, MIN(parentBounds.size.width - 36.0, 320.0));
   CGFloat height = (status == SC_TRANSFER_HUD_PROGRESS) ? 44.0 : 34.0;
   CGFloat x = (parentBounds.size.width - maxWidth) * 0.5;
   CGFloat y = 24.0;
@@ -130,6 +135,52 @@ static const char kTransferHudViewKey = 't';
                            ? [NSColor systemRedColor]
                            : [NSColor whiteColor];
   }
+}
+
+@end
+
+@interface MirrorTelemetryPillView : NSVisualEffectView
+@property(nonatomic, strong) NSTextField *label;
+@property(nonatomic, assign) BOOL visible;
+@end
+
+@implementation MirrorTelemetryPillView
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    self.wantsLayer = YES;
+    self.material = sc_prefers_reduced_transparency()
+                        ? NSVisualEffectMaterialWindowBackground
+                        : NSVisualEffectMaterialHUDWindow;
+    self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    self.state = NSVisualEffectStateActive;
+    self.layer.cornerRadius = 11.0;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.masksToBounds = YES;
+    self.layer.borderWidth = 0.75;
+    self.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.alphaValue = 0.0;
+
+    _label = [NSTextField labelWithString:@"-- fps • -- Mbps • -- ms"];
+    _label.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _label.textColor = [NSColor colorWithWhite:0.94 alpha:0.95];
+    _label.alignment = NSTextAlignmentCenter;
+    [self addSubview:_label];
+  }
+  return self;
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+  (void)point;
+  return nil;
+}
+
+- (void)layoutInParentBounds:(NSRect)bounds {
+  CGFloat width = MIN(290.0, MAX(150.0, bounds.size.width - 28.0));
+  CGFloat height = 24.0;
+  self.frame = NSMakeRect(14.0, 14.0, width, height);
+  _label.frame = NSMakeRect(8.0, 4.0, width - 16.0, 16.0);
 }
 
 @end
@@ -179,10 +230,14 @@ static void present_transfer_hud(NSString *message, float progress,
              savedPath:savedPath
           parentBounds:contentView.bounds];
 
-      [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.14;
-        hud.animator.alphaValue = 1.0;
-      }];
+      if (sc_prefers_reduced_motion()) {
+        hud.alphaValue = 1.0;
+      } else {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+          ctx.duration = 0.14;
+          hud.animator.alphaValue = 1.0;
+        }];
+      }
 
       if (status != SC_TRANSFER_HUD_PROGRESS && dismissDelaySec > 0.0) {
         __weak MirrorTransferHudView *weakHud = hud;
@@ -230,6 +285,14 @@ void show_handover_hud(enum handover_tier tier, NSWindow *targetWindow) {
           [statusItem updateTier:tier];
         }
       }
+
+      if (tier != s_lastPresentedTier) {
+        s_lastPresentedTier = tier;
+        NSString *msg = (tier == HANDOVER_TIER_1_USB)
+                            ? @"Wired USB (Tier 1)"
+                            : @"5 GHz Hotspot (Tier 2)";
+        present_transfer_hud(msg, 1.0f, SC_TRANSFER_HUD_SUCCESS, nil, 1.8, win);
+      }
     }
   });
 }
@@ -264,4 +327,84 @@ void show_received_file_hud(NSString *savedPath, NSWindow *targetWindow) {
   });
   present_transfer_hud(message, 1.0f, SC_TRANSFER_HUD_SUCCESS, savedPath, 4.5,
                        targetWindow);
+}
+
+void show_clipboard_hud(BOOL fromPhone, NSWindow *targetWindow) {
+  NSString *msg = fromPhone ? @"Clipboard synced from Phone" : @"Clipboard sent to Phone";
+  present_transfer_hud(msg, 1.0f, SC_TRANSFER_HUD_SUCCESS, nil, 1.4, targetWindow);
+}
+
+void show_status_toast_hud(NSString *message, NSWindow *targetWindow) {
+  if (!message || message.length == 0) {
+    return;
+  }
+  present_transfer_hud(message, 1.0f, SC_TRANSFER_HUD_SUCCESS, nil, 1.8, targetWindow);
+}
+
+void show_error_toast_hud(NSString *message, NSWindow *targetWindow) {
+  if (!message || message.length == 0) {
+    return;
+  }
+  present_transfer_hud(message, 0.0f, SC_TRANSFER_HUD_ERROR, nil, 2.2, targetWindow);
+}
+
+void toggle_telemetry_overlay(NSWindow *targetWindow) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      NSWindow *win = resolve_target_window(targetWindow);
+      NSView *contentView = win.contentView;
+      if (!win || !contentView) {
+        return;
+      }
+      MirrorTelemetryPillView *pill = objc_getAssociatedObject(win, &kTelemetryPillViewKey);
+      if (!pill) {
+        pill = [[MirrorTelemetryPillView alloc] initWithFrame:NSZeroRect];
+        objc_setAssociatedObject(win, &kTelemetryPillViewKey, pill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      }
+      pill.visible = !pill.visible;
+      if (pill.visible) {
+        [pill layoutInParentBounds:contentView.bounds];
+        [contentView addSubview:pill positioned:NSWindowAbove relativeTo:nil];
+        sc_spring_animate_layer(pill.layer, @"opacity", @1.0, ScSpringPresetDefault, nil);
+        pill.alphaValue = 1.0;
+      } else {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+          ctx.duration = 0.16;
+          pill.animator.alphaValue = 0.0;
+        } completionHandler:^{
+          if (!pill.visible) {
+            [pill removeFromSuperview];
+          }
+        }];
+      }
+    }
+  });
+}
+
+void update_telemetry_overlay(double fps, double bitrateKbps, double rttMs,
+                              NSString *tierLabel, NSWindow *targetWindow) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      NSWindow *win = resolve_target_window(targetWindow);
+      if (!win) {
+        return;
+      }
+      MirrorTelemetryPillView *pill = objc_getAssociatedObject(win, &kTelemetryPillViewKey);
+      if (!pill || !pill.visible) {
+        return;
+      }
+      NSString *mbpsStr = (bitrateKbps >= 0.0)
+                              ? [NSString stringWithFormat:@"%.1f Mbps", bitrateKbps / 1000.0]
+                              : @"-- Mbps";
+      NSString *fpsStr = (fps >= 0.0) ? [NSString stringWithFormat:@"%.0f fps", fps] : @"-- fps";
+      NSString *rttStr = (rttMs > 0.0) ? [NSString stringWithFormat:@"%.0f ms", rttMs] : @"-- ms";
+      NSString *text = tierLabel.length > 0
+                           ? [NSString stringWithFormat:@"%@ • %@ • %@ • %@", tierLabel, fpsStr, mbpsStr, rttStr]
+                           : [NSString stringWithFormat:@"%@ • %@ • %@", fpsStr, mbpsStr, rttStr];
+      pill.label.stringValue = text;
+      if (win.contentView) {
+        [pill layoutInParentBounds:win.contentView.bounds];
+      }
+    }
+  });
 }

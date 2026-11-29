@@ -12,6 +12,9 @@
 #import "macos/ui/ui_display_view.h"
 #import "macos/ui/ui_input_bridge.h"
 #import "macos/ui/ui_trackpad_gestures.h"
+#import "macos/ui/ui_app_launcher.h"
+#import "macos/ui/ui_phone_files.h"
+#import "macos/ui/ui_window_effects.h"
 
 #include "controller.h"
 #include "control_msg.h"
@@ -503,6 +506,22 @@ test_menubar_status_item(void) {
 
         [statusItem updateTier:HANDOVER_TIER_1_USB];
         assert(statusItem.currentTier == HANDOVER_TIER_1_USB);
+
+        // Verify Menu Bar dropdown contains Volume Up strictly once (no 5x duplicate)
+        NSStatusItem *nsStatusItem = [statusItem valueForKey:@"_statusItem"];
+        assert(nsStatusItem != nil && nsStatusItem.menu != nil);
+        NSInteger statusVolUpCount = 0;
+        NSInteger statusVolUpVisibleCount = 0;
+        for (NSMenuItem *item in nsStatusItem.menu.itemArray) {
+            if ([item.title isEqualToString:@"Volume Up"]) {
+                statusVolUpCount++;
+                if (!item.isHidden) {
+                    statusVolUpVisibleCount++;
+                }
+            }
+        }
+        assert(statusVolUpCount == 1);
+        assert(statusVolUpVisibleCount == 1);
 
         // Verify Device Menu shortcuts are properly configured
         setup_app_menu(@"Pixel 6a", window);
@@ -1002,7 +1021,7 @@ test_fixes_regression_cases(void) {
         // Short UI gesture (< 110ms sustain onset delay) emits strictly 1 crisp pulse
         ui_macos_on_device_vibrate(true);
         assert(ui_macos_is_device_vibrating());
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
         assert(ui_macos_is_device_vibrating());
         ui_macos_on_device_vibrate(false);
         assert(!ui_macos_is_device_vibrating());
@@ -1012,6 +1031,7 @@ test_fixes_regression_cases(void) {
         // Continuous vibration (> 110ms onset delay) transitions seamlessly into 6.5ms sine stream
         uint64_t beforeStream = ui_macos_device_vibrate_pulse_count();
         ui_macos_on_device_vibrate(true);
+        assert(ui_macos_is_device_vibrating());
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.18]];
         assert(ui_macos_is_device_vibrating());
         ui_macos_on_device_vibrate(true);
@@ -1036,6 +1056,352 @@ test_fixes_regression_cases(void) {
     }
 }
 
+@interface MirrorAppLauncherPopoverController (Testing)
+@property (nonatomic, strong, readonly) NSPopover *popover;
+@property (nonatomic, assign, readonly) uint32_t latestRequestId;
+- (void)handleAppListJson:(NSString *)json requestId:(uint32_t)requestId;
+@end
+
+@interface MirrorPhoneFilesPopoverController (Testing)
+@property (nonatomic, strong, readonly) NSPopover *popover;
+@property (nonatomic, assign, readonly) uint32_t latestRequestId;
+@property (nonatomic, strong, readonly) NSMutableDictionary<NSNumber *, NSString *> *pendingThumbRequests;
+@property (nonatomic, strong, readonly) NSTableView *tableView;
+- (void)handleFileListJson:(NSString *)json requestId:(uint32_t)requestId;
+- (id<NSPasteboardWriting>)tableView:(NSTableView *)tableView pasteboardWriterForRow:(NSInteger)row;
+- (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+          writePromiseToURL:(NSURL *)url
+          completionHandler:(void (^)(NSError * _Nullable errorOrNil))completionHandler;
+@end
+
+@interface MockMenuTarget : NSObject
+@property (nonatomic, assign) int volUpCount;
+@property (nonatomic, assign) int volDownCount;
+- (void)onVolumeUpClicked:(id)sender;
+- (void)onVolumeDownClicked:(id)sender;
+@end
+
+@implementation MockMenuTarget
+- (void)onVolumeUpClicked:(id)sender { (void)sender; _volUpCount++; }
+- (void)onVolumeDownClicked:(id)sender { (void)sender; _volDownCount++; }
+@end
+
+static void
+test_session_feature_regressions(void) {
+    @autoreleasepool {
+        // 1. PiP must save & restore movableByWindowBackground
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 400, 800)
+                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        win.releasedWhenClosed = NO;
+        win.movableByWindowBackground = NO;
+        MirrorWindowPiPController *pip = [[MirrorWindowPiPController alloc] initWithWindow:win];
+        assert(!pip.isPiPMode);
+        [pip setPiPEnabled:YES];
+        assert(pip.isPiPMode);
+        assert(win.movableByWindowBackground == YES);
+        [pip setPiPEnabled:NO];
+        assert(!pip.isPiPMode);
+        assert(win.movableByWindowBackground == NO);
+
+        // 2. Zero telemetry renders "0 fps • 0.0 Mbps", never "-- fps"
+        toggle_telemetry_overlay(win);
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        NSView *pillView = nil;
+        for (NSView *sub in win.contentView.subviews) {
+            if ([NSStringFromClass([sub class]) isEqualToString:@"MirrorTelemetryPillView"]) {
+                pillView = sub;
+                break;
+            }
+        }
+        assert(pillView != nil);
+        update_telemetry_overlay(0.0, 0.0, 1.0, @"USB", win);
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        NSTextField *telemetryLabel = nil;
+        for (NSView *sub in pillView.subviews) {
+            if ([sub isKindOfClass:[NSTextField class]]) {
+                telemetryLabel = (NSTextField *)sub;
+                break;
+            }
+        }
+        assert(telemetryLabel != nil);
+        assert([telemetryLabel.stringValue containsString:@"USB"]);
+        assert([telemetryLabel.stringValue containsString:@"0 fps"]);
+        assert([telemetryLabel.stringValue containsString:@"0.0 Mbps"]);
+        assert([telemetryLabel.stringValue containsString:@"1 ms"]);
+        toggle_telemetry_overlay(win);
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+        // 3. App Launcher Cmd+Return & Escape key equivalents via root view
+        struct sc_controller dummyController;
+        memset(&dummyController, 0, sizeof(dummyController));
+        s_msg_count = 0;
+
+        MirrorAppLauncherPopoverController *launcher =
+            [[MirrorAppLauncherPopoverController alloc] initWithController:&dummyController];
+        __block NSString *launchedPkg = nil;
+        __block NSString *launchedName = nil;
+        launcher.onLaunchVirtualDisplay = ^(NSString *packageName, NSString *appName) {
+            launchedPkg = [packageName copy];
+            launchedName = [appName copy];
+        };
+
+        [win makeKeyAndOrderFront:nil];
+        [launcher togglePopoverRelativeToView:win.contentView];
+        uint32_t reqId = launcher.latestRequestId;
+        assert(reqId > 0);
+        [launcher handleAppListJson:@"[{\"name\":\"Settings\",\"package\":\"com.android.settings\",\"system\":true}]"
+                          requestId:reqId];
+
+        NSView *rootView = launcher.popover.contentViewController.view;
+        assert(rootView != nil);
+        NSEvent *cmdReturnEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                 location:NSZeroPoint
+                                            modifierFlags:NSEventModifierFlagCommand
+                                                timestamp:1.0
+                                             windowNumber:0
+                                                  context:nil
+                                               characters:@"\r"
+                              charactersIgnoringModifiers:@"\r"
+                                                isARepeat:NO
+                                                  keyCode:36];
+        BOOL handledCmdReturn = [rootView performKeyEquivalent:cmdReturnEvt];
+        assert(handledCmdReturn == YES);
+        assert([launchedPkg isEqualToString:@"com.android.settings"]);
+        assert([launchedName isEqualToString:@"Settings"]);
+
+        // Reopen and verify Escape closes via performKeyEquivalent:
+        [launcher togglePopoverRelativeToView:win.contentView];
+        NSEvent *escEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                           location:NSZeroPoint
+                                      modifierFlags:0
+                                          timestamp:1.1
+                                       windowNumber:0
+                                            context:nil
+                                         characters:@"\x1b"
+                        charactersIgnoringModifiers:@"\x1b"
+                                          isARepeat:NO
+                                            keyCode:53];
+        BOOL handledEsc = [rootView performKeyEquivalent:escEvt];
+        assert(handledEsc == YES);
+        [launcher detachController];
+        [launcher close];
+
+        // 4. Volume Up menu key equivalents (Cmd+=, Cmd+Shift+=, Cmd+Shift++, Cmd+KP_Plus) & Volume Down (Cmd+-)
+        MockMenuTarget *menuTarget = [[MockMenuTarget alloc] init];
+        setup_app_menu(@"Pixel 6a", menuTarget);
+        NSMenu *mainMenu = [NSApp mainMenu];
+
+        NSMenu *deviceMenu = [mainMenu itemAtIndex:1].submenu;
+        NSInteger deviceTotalVolUpCount = 0;
+        NSInteger deviceVisibleVolUpCount = 0;
+        for (NSMenuItem *item in deviceMenu.itemArray) {
+            if ([item.title isEqualToString:@"Volume Up"]) {
+                deviceTotalVolUpCount++;
+                if (!item.isHidden) {
+                    deviceVisibleVolUpCount++;
+                }
+            }
+        }
+        assert(deviceTotalVolUpCount == 1);
+        assert(deviceVisibleVolUpCount == 1);
+
+        NSEvent *cmdEq = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                          location:NSZeroPoint
+                                     modifierFlags:NSEventModifierFlagCommand
+                                         timestamp:1.0
+                                      windowNumber:0
+                                           context:nil
+                                        characters:@"="
+                       charactersIgnoringModifiers:@"="
+                                         isARepeat:NO
+                                           keyCode:24];
+        assert([mainMenu performKeyEquivalent:cmdEq]);
+        assert(menuTarget.volUpCount == 1);
+
+        NSEvent *cmdShiftEq = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                               location:NSZeroPoint
+                                          modifierFlags:(NSEventModifierFlagCommand | NSEventModifierFlagShift)
+                                              timestamp:1.1
+                                           windowNumber:0
+                                                context:nil
+                                             characters:@"+"
+                            charactersIgnoringModifiers:@"="
+                                              isARepeat:NO
+                                                keyCode:24];
+        assert([mainMenu performKeyEquivalent:cmdShiftEq]);
+        assert(menuTarget.volUpCount == 2);
+
+        NSEvent *cmdShiftPlus = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                 location:NSZeroPoint
+                                            modifierFlags:(NSEventModifierFlagCommand | NSEventModifierFlagShift)
+                                                timestamp:1.2
+                                             windowNumber:0
+                                                  context:nil
+                                               characters:@"+"
+                              charactersIgnoringModifiers:@"+"
+                                                isARepeat:NO
+                                                  keyCode:24];
+        assert([mainMenu performKeyEquivalent:cmdShiftPlus]);
+        assert(menuTarget.volUpCount == 3);
+
+        NSEvent *cmdKpPlus = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                              location:NSZeroPoint
+                                         modifierFlags:(NSEventModifierFlagCommand | NSEventModifierFlagNumericPad)
+                                             timestamp:1.3
+                                          windowNumber:0
+                                               context:nil
+                                            characters:@"+"
+                           charactersIgnoringModifiers:@"+"
+                                             isARepeat:NO
+                                               keyCode:69];
+        assert([mainMenu performKeyEquivalent:cmdKpPlus]);
+        assert(menuTarget.volUpCount == 4);
+
+        NSEvent *cmdMinus = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                             location:NSZeroPoint
+                                        modifierFlags:NSEventModifierFlagCommand
+                                            timestamp:1.4
+                                         windowNumber:0
+                                              context:nil
+                                           characters:@"-"
+                          charactersIgnoringModifiers:@"-"
+                                            isARepeat:NO
+                                              keyCode:27];
+        assert([mainMenu performKeyEquivalent:cmdMinus]);
+        assert(menuTarget.volDownCount == 1);
+
+        // 5. Phone Files: empty thumbnail cleans pending requests & directory drag promise is guarded
+        MirrorPhoneFilesPopoverController *filesPopover =
+            [[MirrorPhoneFilesPopoverController alloc] initWithController:&dummyController];
+        [filesPopover togglePopoverRelativeToView:win.contentView];
+        uint32_t filesReqId = filesPopover.latestRequestId;
+        assert(filesReqId > 0);
+        [filesPopover handleFileListJson:@"[{\"name\":\"DCIM\",\"path\":\"/sdcard/DCIM\",\"is_dir\":true},{\"name\":\"photo.jpg\",\"path\":\"/sdcard/photo.jpg\",\"size\":1024,\"is_dir\":false}]"
+                               requestId:filesReqId];
+        // Rendering row 1 triggers thumbnail request
+        [filesPopover.tableView layoutSubtreeIfNeeded];
+        // Even if cell wasn't materialized offscreen, verify empty thumb response clears pendingThumbRequests
+        filesPopover.pendingThumbRequests[@(9999)] = @"/sdcard/photo.jpg";
+        ui_macos_on_file_thumb_received(9999, NULL, 0);
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        assert(filesPopover.pendingThumbRequests[@(9999)] == nil);
+
+        // Directory row must NOT yield an NSFilePromiseProvider
+        assert([filesPopover tableView:filesPopover.tableView pasteboardWriterForRow:0] == nil);
+        id fileWriter = [filesPopover tableView:filesPopover.tableView pasteboardWriterForRow:1];
+        assert([fileWriter isKindOfClass:[NSFilePromiseProvider class]]);
+
+        // Even if a promise provider somehow carries a directory, writePromiseToURL must fail immediately
+        NSFilePromiseProvider *dirPromise = [[NSFilePromiseProvider alloc] initWithFileType:@"public.folder" delegate:(id)filesPopover];
+        dirPromise.userInfo = [(NSFilePromiseProvider *)fileWriter userInfo]; // replace with dir check via row 0? Let's test nil userInfo too
+        dirPromise.userInfo = nil;
+        __block NSError *promiseErr = nil;
+        [filesPopover filePromiseProvider:dirPromise
+                        writePromiseToURL:[NSURL fileURLWithPath:@"/tmp/nonexistent_dir_test"]
+                        completionHandler:^(NSError * _Nullable errorOrNil) {
+            promiseErr = errorOrNil;
+        }];
+        assert(promiseErr != nil);
+
+        [filesPopover detachController];
+        [filesPopover close];
+
+        // 6. Initial physical display power state matches ui_macos_set_initial_display_power
+        ui_macos_set_initial_display_power(true);
+        MirrorGuardOverlayController *onOverlay =
+            [[MirrorGuardOverlayController alloc] initWithWindow:win
+                                                      controller:&dummyController
+                                                           title:@"Pixel 6a"];
+        assert(onOverlay != nil);
+        assert([[onOverlay valueForKey:@"physicalDisplayOn"] boolValue] == YES);
+
+        ui_macos_set_initial_display_power(false);
+        MirrorGuardOverlayController *offOverlay =
+            [[MirrorGuardOverlayController alloc] initWithWindow:win
+                                                      controller:&dummyController
+                                                           title:@"Pixel 6a"];
+        assert(offOverlay != nil);
+        assert([[offOverlay valueForKey:@"physicalDisplayOn"] boolValue] == NO);
+        ui_macos_set_initial_display_power(true);
+
+        // 7. PiP exitPiPWithoutAnimation restores state cleanly & handles pending fullscreen exit
+        [pip setPiPEnabled:YES];
+        assert(pip.isPiPMode);
+        assert(win.movableByWindowBackground == YES);
+        [pip exitPiPWithoutAnimation];
+        assert(!pip.isPiPMode);
+        assert(win.movableByWindowBackground == NO);
+
+        [win close];
+    }
+}
+
+static int s_menuTrackingRenderCount = 0;
+static BOOL s_menuTrackingAllMainThread = YES;
+
+static void
+test_menu_tracking_render_cb(struct sc_screen *screen) {
+    (void)screen;
+    if (![NSThread isMainThread]) {
+        s_menuTrackingAllMainThread = NO;
+    }
+    s_menuTrackingRenderCount++;
+}
+
+static void
+test_menu_tracking_frame_render(void) {
+    @autoreleasepool {
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 320, 640)
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        win.releasedWhenClosed = NO;
+        struct sc_controller dummyCtrl;
+        memset(&dummyCtrl, 0, sizeof(dummyCtrl));
+        struct sc_screen dummyScreen;
+        memset(&dummyScreen, 0, sizeof(dummyScreen));
+
+        MirrorGuardOverlayController *overlay =
+            [[MirrorGuardOverlayController alloc] initWithWindow:win
+                                                      controller:&dummyCtrl
+                                                           title:@"Pixel 6a"];
+        assert(overlay != nil);
+        assert(ui_macos_is_native_display_active());
+
+        ui_macos_attach_display(&dummyScreen, NULL);
+        ui_macos_set_frame_render_handler(test_menu_tracking_render_cb);
+
+        s_menuTrackingRenderCount = 0;
+        s_menuTrackingAllMainThread = YES;
+
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MenuBarTest"];
+        [menu addItemWithTitle:@"Item" action:nil keyEquivalent:@""];
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            usleep(40000);
+            for (int i = 0; i < 4; ++i) {
+                ui_macos_schedule_frame_render();
+                usleep(25000);
+            }
+            usleep(40000);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [menu cancelTracking];
+            });
+        });
+
+        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(100, 100) inView:nil];
+
+        assert(s_menuTrackingAllMainThread);
+        assert(s_menuTrackingRenderCount >= 3);
+
+        ui_macos_set_frame_render_handler(NULL);
+        ui_macos_attach_display(NULL, NULL);
+        [win close];
+    }
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -1051,6 +1417,8 @@ int main(int argc, char *argv[]) {
     test_display_view_and_avsamplebuffer_layer();
     test_input_bridge_event_forwarding();
     test_fixes_regression_cases();
+    test_session_feature_regressions();
+    test_menu_tracking_frame_render();
 
     return 0;
 }

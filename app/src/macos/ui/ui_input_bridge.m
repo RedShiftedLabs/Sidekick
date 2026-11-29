@@ -805,6 +805,20 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
 
 #pragma mark - Drag and Drop
 
+- (void)dispatchDropFilePath:(const char *)path {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    SDL_Event dropEvent;
+    memset(&dropEvent, 0, sizeof(dropEvent));
+    dropEvent.type = SDL_EVENT_DROP_FILE;
+    dropEvent.drop.type = SDL_EVENT_DROP_FILE;
+    dropEvent.drop.data = path;
+    dropEvent.drop.source = NULL;
+    dropEvent.drop.windowID = (_screen && _screen->window) ? SDL_GetWindowID(_screen->window) : 0;
+    [self dispatchSdlEvent:&dropEvent];
+}
+
 - (BOOL)processDragOperation:(id<NSDraggingInfo>)sender {
     NSPasteboard *pboard = [sender draggingPasteboard];
     NSArray *urls = [pboard readObjectsForClasses:@[[NSURL class]] options:nil];
@@ -812,32 +826,51 @@ static SDL_Keymod sdlModifiersFromMacFlags(NSEventModifierFlags flags) {
         return NO;
     }
 
-    BOOL processedAny = NO;
+    static const NSUInteger kMaxDroppedFiles = 64;
+    static const NSUInteger kMaxDirDepth = 3;
+    NSUInteger dispatchedCount = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+
     for (NSURL *url in urls) {
+        if (dispatchedCount >= kMaxDroppedFiles) {
+            break;
+        }
         if (!url.isFileURL) {
             continue;
         }
-        const char *path = [url.path UTF8String];
-        if (!path) {
-            continue;
+        NSNumber *isDir = nil;
+        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        if (isDir.boolValue) {
+            NSDirectoryEnumerator<NSURL *> *enumerator = [fm enumeratorAtURL:url
+                                                  includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsDirectoryKey]
+                                                                     options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                errorHandler:nil];
+            for (NSURL *childUrl in enumerator) {
+                if (dispatchedCount >= kMaxDroppedFiles) {
+                    break;
+                }
+                if (enumerator.level > kMaxDirDepth) {
+                    [enumerator skipDescendants];
+                    continue;
+                }
+                NSNumber *isReg = nil;
+                [childUrl getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
+                if (isReg.boolValue && childUrl.path.UTF8String) {
+                    [self dispatchDropFilePath:childUrl.path.UTF8String];
+                    dispatchedCount++;
+                }
+            }
+        } else if (url.path.UTF8String) {
+            [self dispatchDropFilePath:url.path.UTF8String];
+            dispatchedCount++;
         }
-
-        SDL_Event dropEvent;
-        memset(&dropEvent, 0, sizeof(dropEvent));
-        dropEvent.type = SDL_EVENT_DROP_FILE;
-        dropEvent.drop.type = SDL_EVENT_DROP_FILE;
-        dropEvent.drop.data = path;
-        dropEvent.drop.source = NULL;
-        dropEvent.drop.windowID = (_screen && _screen->window) ? SDL_GetWindowID(_screen->window) : 0;
-        [self dispatchSdlEvent:&dropEvent];
-        processedAny = YES;
     }
-    if (processedAny) {
+    if (dispatchedCount > 0) {
         [[NSHapticFeedbackManager defaultPerformer]
             performFeedbackPattern:NSHapticFeedbackPatternAlignment
                    performanceTime:NSHapticFeedbackPerformanceTimeNow];
     }
-    return processedAny;
+    return dispatchedCount > 0;
 }
 
 #pragma mark - Dispatch

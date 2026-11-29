@@ -116,6 +116,7 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
 @property (nonatomic, copy) NSString *path;
 @property (nonatomic, assign) int64_t size;
 @property (nonatomic, assign) int64_t mtime;
+@property (nonatomic, assign) BOOL isDirectory;
 @end
 
 @implementation MirrorPhoneFileEntry
@@ -138,6 +139,13 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
 @property (nonatomic, strong) NSArray<MirrorPhoneFileEntry *> *files;
 @property (nonatomic, strong) NSOperationQueue *promiseQueue;
 @property (nonatomic, assign) uint32_t latestRequestId;
+@property (nonatomic, strong) NSMutableArray<NSString *> *navigationStack;
+@property (nonatomic, strong) NSButton *breadcrumbBackButton;
+@property (nonatomic, strong) NSTextField *breadcrumbLabel;
+@property (nonatomic, strong) NSCache<NSString *, NSImage *> *thumbnailCache;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *pendingThumbRequests;
+@property (nonatomic, strong) NSMutableSet<NSString *> *failedThumbPaths;
+@property (nonatomic, assign) BOOL isLoading;
 @end
 
 @implementation MirrorPhoneFilesPopoverController
@@ -155,6 +163,11 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
         _promiseQueue = [[NSOperationQueue alloc] init];
         _promiseQueue.maxConcurrentOperationCount = 2;
         _promiseQueue.qualityOfService = NSQualityOfServiceUserInitiated;
+        _navigationStack = [NSMutableArray array];
+        _thumbnailCache = [[NSCache alloc] init];
+        _thumbnailCache.countLimit = 128;
+        _pendingThumbRequests = [NSMutableDictionary dictionary];
+        _failedThumbPaths = [NSMutableSet set];
     }
     return self;
 }
@@ -210,13 +223,29 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
     _searchField.sendsSearchStringImmediately = YES;
     [root addSubview:_searchField];
 
+    // Breadcrumb bar for subfolder drill-down
+    _breadcrumbBackButton = [NSButton buttonWithTitle:@"◀ Back" target:self action:@selector(onBreadcrumbBackClicked:)];
+    _breadcrumbBackButton.bezelStyle = NSBezelStyleInline;
+    _breadcrumbBackButton.controlSize = NSControlSizeSmall;
+    _breadcrumbBackButton.frame = NSMakeRect(14, height - 96, 56, 20);
+    _breadcrumbBackButton.hidden = YES;
+    [root addSubview:_breadcrumbBackButton];
+
+    _breadcrumbLabel = [NSTextField labelWithString:@""];
+    _breadcrumbLabel.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _breadcrumbLabel.textColor = [NSColor secondaryLabelColor];
+    _breadcrumbLabel.lineBreakMode = NSLineBreakByTruncatingHead;
+    _breadcrumbLabel.frame = NSMakeRect(76, height - 95, width - 90, 18);
+    _breadcrumbLabel.hidden = YES;
+    [root addSubview:_breadcrumbLabel];
+
     // Subtle top divider
-    NSBox *topDivider = [[NSBox alloc] initWithFrame:NSMakeRect(0, height - 78, width, 1)];
+    NSBox *topDivider = [[NSBox alloc] initWithFrame:NSMakeRect(0, height - 102, width, 1)];
     topDivider.boxType = NSBoxSeparator;
     [root addSubview:topDivider];
 
     // Borderless table view inside translucent popover
-    NSRect scrollFrame = NSMakeRect(0, 36, width, height - 115);
+    NSRect scrollFrame = NSMakeRect(0, 36, width, height - 139);
     _scrollView = [[NSScrollView alloc] initWithFrame:scrollFrame];
     _scrollView.hasVerticalScroller = YES;
     _scrollView.borderType = NSNoBorder;
@@ -231,6 +260,7 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
     _tableView.style = NSTableViewStyleInset;
     _tableView.dataSource = self;
     _tableView.delegate = self;
+    _tableView.allowsMultipleSelection = YES;
     _tableView.target = self;
     _tableView.doubleAction = @selector(onRowDoubleClicked:);
     [_tableView setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
@@ -330,11 +360,34 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
 }
 
 - (NSString *)selectedFolderPath {
+    if (_navigationStack.count > 0) {
+        return _navigationStack.lastObject;
+    }
     switch (_folderSegment.selectedSegment) {
         case 1:  return @"/sdcard/Download";
         case 2:  return @"/sdcard/DCIM/Camera";
         case 3:  return @"/sdcard/Pictures/Screenshots";
         default: return @"";
+    }
+}
+
+- (void)updateBreadcrumbUI {
+    BOOL hasSubfolder = (_navigationStack.count > 0);
+    _breadcrumbBackButton.hidden = !hasSubfolder;
+    _breadcrumbLabel.hidden = !hasSubfolder;
+    if (hasSubfolder) {
+        _breadcrumbLabel.stringValue = [_navigationStack componentsJoinedByString:@" › "];
+    } else {
+        _breadcrumbLabel.stringValue = @"";
+    }
+}
+
+- (void)onBreadcrumbBackClicked:(id)sender {
+    (void)sender;
+    if (_navigationStack.count > 0) {
+        [_navigationStack removeLastObject];
+        [self updateBreadcrumbUI];
+        [self refreshCurrentFolder];
     }
 }
 
@@ -368,6 +421,8 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
 
 - (void)onFolderChanged:(id)sender {
     (void)sender;
+    [_navigationStack removeAllObjects];
+    [self updateBreadcrumbUI];
     [self refreshCurrentFolder];
 }
 
@@ -378,6 +433,7 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
 
 - (void)setLoading:(BOOL)loading status:(NSString *)status {
     const CGFloat width = 380.0;
+    _isLoading = loading;
     if (loading) {
         [_spinner startAnimation:nil];
         _statusLabel.frame = NSMakeRect(36, 10, width - 74, 16);
@@ -436,6 +492,10 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
         return;
     }
     s_activePopover = self;
+    @synchronized (_pendingThumbRequests) {
+        [_pendingThumbRequests removeAllObjects];
+    }
+    [_failedThumbPaths removeAllObjects];
     uint32_t reqId = atomic_fetch_add(&s_nextRequestId, 1);
     _latestRequestId = reqId;
     [self setLoading:YES status:@"Loading phone files…"];
@@ -456,7 +516,17 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
     if (!sc_controller_push_msg(_controller, &msg)) {
         free(pathDup);
         [self setLoading:NO status:@"Failed to request file list"];
+        return;
     }
+
+    __weak MirrorPhoneFilesPopoverController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        MirrorPhoneFilesPopoverController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.latestRequestId == reqId && strongSelf.isLoading) {
+            [strongSelf setLoading:NO status:@"Timed out loading phone files"];
+        }
+    });
 }
 
 - (void)handleFileListJson:(NSString *)json requestId:(uint32_t)requestId {
@@ -490,6 +560,8 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
         entry.path = path;
         entry.size = [dict[@"size"] longLongValue];
         entry.mtime = [dict[@"mtime"] longLongValue];
+        NSString *typeStr = [dict[@"type"] isKindOfClass:[NSString class]] ? dict[@"type"] : nil;
+        entry.isDirectory = [dict[@"is_dir"] boolValue] || [dict[@"isDir"] boolValue] || [typeStr isEqualToString:@"dir"];
         [items addObject:entry];
     }
     _allFiles = items;
@@ -525,11 +597,38 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
     if (row < 0 || row >= (NSInteger)_files.count) {
         return;
     }
-    [self pullEntryToDownloads:_files[(NSUInteger)row]];
+    MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
+    if (entry.isDirectory && entry.path.length > 0) {
+        [_navigationStack addObject:entry.path];
+        [self updateBreadcrumbUI];
+        [self refreshCurrentFolder];
+        return;
+    }
+    NSIndexSet *sel = _tableView.selectedRowIndexes;
+    if (sel.count > 1 && [sel containsIndex:(NSUInteger)row]) {
+        [sel enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            if (idx < self->_files.count && !self->_files[idx].isDirectory) {
+                [self pullEntryToDownloads:self->_files[idx]];
+            }
+        }];
+        return;
+    }
+    [self pullEntryToDownloads:entry];
 }
 
 - (void)onContextSaveClicked:(id)sender {
     (void)sender;
+    NSIndexSet *sel = _tableView.selectedRowIndexes;
+    if (sel.count > 1) {
+        [sel enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            if (idx < self->_files.count && !self->_files[idx].isDirectory) {
+                [self pullEntryToDownloads:self->_files[idx]];
+            }
+        }];
+        return;
+    }
     NSInteger row = _tableView.clickedRow;
     if (row < 0) {
         row = _tableView.selectedRow;
@@ -537,7 +636,10 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
     if (row < 0 || row >= (NSInteger)_files.count) {
         return;
     }
-    [self pullEntryToDownloads:_files[(NSUInteger)row]];
+    MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
+    if (!entry.isDirectory) {
+        [self pullEntryToDownloads:entry];
+    }
 }
 
 - (void)onContextCopyNameClicked:(id)sender {
@@ -617,22 +719,128 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
 
     cell.textField.stringValue = entry.name ?: @"";
     NSTextField *sizeField = [cell viewWithTag:101];
-    sizeField.stringValue = [NSByteCountFormatter stringFromByteCount:entry.size
-                                                           countStyle:NSByteCountFormatterCountStyleFile];
+    sizeField.stringValue = entry.isDirectory
+        ? @"Folder"
+        : [NSByteCountFormatter stringFromByteCount:entry.size
+                                         countStyle:NSByteCountFormatterCountStyleFile];
 
     NSTextField *dateField = [cell viewWithTag:102];
     if (entry.mtime > 0) {
         NSDate *date = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)entry.mtime / 1000.0];
         dateField.stringValue = [_dateFormatter stringFromDate:date] ?: @"";
+    } else if (entry.isDirectory) {
+        dateField.stringValue = @"Double-click to open";
     } else {
         NSString *extLabel = entry.name.pathExtension.uppercaseString;
         dateField.stringValue = extLabel.length > 0 ? [NSString stringWithFormat:@"%@ file", extLabel] : @"File";
     }
 
-    NSString *ext = [entry.name pathExtension];
+    if (entry.isDirectory) {
+        NSImage *dirImg = [NSImage imageWithSystemSymbolName:@"folder.fill" accessibilityDescription:@"Folder"];
+        cell.imageView.image = dirImg ?: [[NSWorkspace sharedWorkspace] iconForContentType:UTTypeFolder];
+        return cell;
+    }
+
+    NSString *ext = [entry.name.pathExtension lowercaseString];
+    BOOL isImage = ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"] ||
+                    [ext isEqualToString:@"png"] || [ext isEqualToString:@"webp"] ||
+                    [ext isEqualToString:@"heic"] || [ext isEqualToString:@"gif"]);
+    if (isImage && entry.path.length > 0) {
+        NSImage *cached = [_thumbnailCache objectForKey:entry.path];
+        if (cached) {
+            cell.imageView.image = cached;
+            return cell;
+        }
+        if (![_failedThumbPaths containsObject:entry.path]) {
+            [self requestThumbnailForPath:entry.path];
+        }
+    }
+
     UTType *ut = (ext.length > 0) ? [UTType typeWithFilenameExtension:ext] : nil;
     cell.imageView.image = [[NSWorkspace sharedWorkspace] iconForContentType:(ut ?: UTTypeData)];
     return cell;
+}
+
+- (void)requestThumbnailForPath:(NSString *)path {
+    if (!_controller || path.length == 0) {
+        return;
+    }
+    @synchronized (_pendingThumbRequests) {
+        for (NSString *pendingPath in _pendingThumbRequests.allValues) {
+            if ([pendingPath isEqualToString:path]) {
+                return;
+            }
+        }
+        if (_pendingThumbRequests.count > 24) {
+            return;
+        }
+    }
+    uint32_t reqId = atomic_fetch_add(&s_nextRequestId, 1);
+    @synchronized (_pendingThumbRequests) {
+        _pendingThumbRequests[@(reqId)] = path;
+    }
+    char *pathDup = path.UTF8String ? strdup(path.UTF8String) : NULL;
+    if (!pathDup) {
+        @synchronized (_pendingThumbRequests) {
+            [_pendingThumbRequests removeObjectForKey:@(reqId)];
+        }
+        return;
+    }
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_GET_FILE_THUMB,
+        .get_file_thumb = {
+            .request_id = reqId,
+            .path = pathDup,
+        },
+    };
+    if (!sc_controller_push_msg(_controller, &msg)) {
+        free(pathDup);
+        @synchronized (_pendingThumbRequests) {
+            [_pendingThumbRequests removeObjectForKey:@(reqId)];
+        }
+        return;
+    }
+
+    __weak MirrorPhoneFilesPopoverController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        MirrorPhoneFilesPopoverController *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        @synchronized (strongSelf.pendingThumbRequests) {
+            [strongSelf.pendingThumbRequests removeObjectForKey:@(reqId)];
+        }
+    });
+}
+
+- (void)handleThumbnailData:(NSData *)data requestId:(uint32_t)requestId {
+    NSString *path = nil;
+    @synchronized (_pendingThumbRequests) {
+        path = _pendingThumbRequests[@(requestId)];
+        [_pendingThumbRequests removeObjectForKey:@(requestId)];
+    }
+    if (!path) {
+        return;
+    }
+    if (data.length == 0) {
+        [_failedThumbPaths addObject:path];
+        return;
+    }
+    NSImage *img = [[NSImage alloc] initWithData:data];
+    if (!img) {
+        [_failedThumbPaths addObject:path];
+        return;
+    }
+    img.size = NSMakeSize(96, 96);
+    [_thumbnailCache setObject:img forKey:path];
+    for (NSUInteger i = 0; i < _files.count; ++i) {
+        if ([_files[i].path isEqualToString:path]) {
+            [_tableView reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:i]
+                                  columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+            break;
+        }
+    }
 }
 
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)tableView pasteboardWriterForRow:(NSInteger)row {
@@ -641,6 +849,9 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
         return nil;
     }
     MirrorPhoneFileEntry *entry = _files[(NSUInteger)row];
+    if (entry.isDirectory) {
+        return nil;
+    }
     NSString *ext = [entry.name pathExtension];
     UTType *ut = (ext.length > 0) ? [UTType typeWithFilenameExtension:ext conformingToType:UTTypeData] : nil;
     if (!ut || ![ut conformsToType:UTTypeData]) {
@@ -670,6 +881,9 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
     @synchronized (self) {
         _controller = NULL;
     }
+    @synchronized (_pendingThumbRequests) {
+        [_pendingThumbRequests removeAllObjects];
+    }
     ensure_pending_pulls_init();
     NSArray<MirrorPendingPull *> *remaining = nil;
     @synchronized (s_pendingPulls) {
@@ -681,13 +895,18 @@ ui_macos_cancel_pending_pull(uint32_t transfer_id) {
             entry.completion(NO);
         }
     }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.isLoading) {
+            [self setLoading:NO status:@"Disconnected"];
+        }
+    });
 }
 
 - (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
           writePromiseToURL:(NSURL *)url
           completionHandler:(void (^)(NSError * _Nullable errorOrNil))completionHandler {
     MirrorPhoneFileEntry *entry = (MirrorPhoneFileEntry *)filePromiseProvider.userInfo;
-    if (!entry || !url.isFileURL) {
+    if (!entry || entry.isDirectory || entry.path.length == 0 || !url.isFileURL) {
         completionHandler([NSError errorWithDomain:@"SidekickFileTransfer" code:1 userInfo:nil]);
         return;
     }
@@ -753,6 +972,23 @@ ui_macos_on_file_list_received(uint32_t request_id, const char *json) {
                 MirrorPhoneFilesPopoverController *popover = s_activePopover;
                 if (popover) {
                     [popover handleFileListJson:jsonCopy requestId:request_id];
+                }
+            }
+        });
+    }
+}
+
+void
+ui_macos_on_file_thumb_received(uint32_t request_id,
+                                const uint8_t *data,
+                                uint32_t size) {
+    @autoreleasepool {
+        NSData *thumbData = (data && size > 0) ? [NSData dataWithBytes:data length:size] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                MirrorPhoneFilesPopoverController *popover = s_activePopover;
+                if (popover) {
+                    [popover handleThumbnailData:thumbData requestId:request_id];
                 }
             }
         });

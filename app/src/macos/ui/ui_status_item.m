@@ -21,9 +21,15 @@
     [self tearDown];
     _onPowerClicked = nil;
     _onUnlockClicked = nil;
+    _onRotateClicked = nil;
     _onVolumeDownClicked = nil;
     _onVolumeUpClicked = nil;
+    _onMuteToggleClicked = nil;
     _onScreenshotClicked = nil;
+    _onRecordToggleClicked = nil;
+    _onPiPToggleClicked = nil;
+    _onTelemetryToggleClicked = nil;
+    _onAppLauncherClicked = nil;
     _onBackClicked = nil;
     _onHomeClicked = nil;
     _onAppSwitchClicked = nil;
@@ -163,33 +169,79 @@
 
         NSEventModifierFlags cmd = NSEventModifierFlagCommand;
         NSEventModifierFlags cmdShift = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        NSEventModifierFlags optCmd = NSEventModifierFlagCommand | NSEventModifierFlagOption;
         NSEventModifierFlags cmdCtrl = NSEventModifierFlagCommand | NSEventModifierFlagControl;
 
-        // 2. Device Quick Controls
+        // 2. Quick Tools & Apps
+        [statusMenu addItem:[self createItemWithTitle:@"App Launcher…"
+                                               action:@selector(onAppLauncherItemClicked:)
+                                        keyEquivalent:@"k"
+                                         modifierMask:cmd
+                                               symbol:@"square.grid.2x2"]];
+
         [statusMenu addItem:[self createItemWithTitle:@"Phone Files…"
                                                action:@selector(onPhoneFilesItemClicked:)
                                         keyEquivalent:@"f"
                                          modifierMask:cmdShift
                                                symbol:@"folder.fill"]];
 
+        [statusMenu addItem:[NSMenuItem separatorItem]];
+
+        // 3. Media & Capture
         [statusMenu addItem:[self createItemWithTitle:@"Take Screenshot"
                                                action:@selector(onScreenshotItemClicked:)
                                         keyEquivalent:@"s"
-                                         modifierMask:cmdShift
+                                         modifierMask:cmd
                                                symbol:@"camera.viewfinder"]];
 
+        NSString *recordTitle = _isRecording ? @"Stop Recording" : @"Record Screen";
+        [statusMenu addItem:[self createItemWithTitle:recordTitle
+                                               action:@selector(onRecordItemClicked:)
+                                        keyEquivalent:@"r"
+                                         modifierMask:cmdShift
+                                               symbol:_isRecording ? @"stop.circle.fill" : @"record.circle"]];
+
+        NSString *muteTitle = _isMuted ? @"Unmute Audio" : @"Mute Audio";
+        [statusMenu addItem:[self createItemWithTitle:muteTitle
+                                               action:@selector(onMuteItemClicked:)
+                                        keyEquivalent:@"m"
+                                         modifierMask:optCmd
+                                               symbol:_isMuted ? @"speaker.slash.fill" : @"speaker.wave.2.fill"]];
+
+        NSString *pipTitle = _isPiP ? @"Exit Floating PiP" : @"Floating PiP";
+        [statusMenu addItem:[self createItemWithTitle:pipTitle
+                                               action:@selector(onPiPItemClicked:)
+                                        keyEquivalent:@"p"
+                                         modifierMask:cmdShift
+                                               symbol:_isPiP ? @"pip.exit" : @"pip.enter"]];
+
+        [statusMenu addItem:[NSMenuItem separatorItem]];
+
+        // 4. Device Controls
         [statusMenu addItem:[self createItemWithTitle:@"Unlock Device (Touch ID)"
                                                action:@selector(onUnlockItemClicked:)
                                         keyEquivalent:@"u"
                                          modifierMask:cmd
-                                               symbol:@"lock.fill"]];
+                                               symbol:@"touchid"]];
 
         NSString *powerTitle = _physicalDisplayOn ? @"Turn Phone Display Off" : @"Turn Phone Display On";
         [statusMenu addItem:[self createItemWithTitle:powerTitle
                                                action:@selector(onPowerItemClicked:)
                                         keyEquivalent:@"o"
                                          modifierMask:_physicalDisplayOn ? cmd : cmdShift
-                                               symbol:@"power"]];
+                                               symbol:@"display"]];
+
+        [statusMenu addItem:[self createItemWithTitle:@"Rotate Screen"
+                                               action:@selector(onRotateItemClicked:)
+                                        keyEquivalent:@"r"
+                                         modifierMask:cmd
+                                               symbol:@"rotate.right"]];
+
+        [statusMenu addItem:[self createItemWithTitle:@"Live Telemetry"
+                                               action:@selector(onTelemetryItemClicked:)
+                                        keyEquivalent:@"i"
+                                         modifierMask:optCmd
+                                               symbol:@"waveform.path.ecg"]];
 
         [statusMenu addItem:[self createItemWithTitle:@"Volume Up"
                                                action:@selector(onVolumeUpItemClicked:)
@@ -205,22 +257,22 @@
 
         [statusMenu addItem:[NSMenuItem separatorItem]];
 
-        // 3. Navigation Controls
-        [statusMenu addItem:[self createItemWithTitle:@"Home"
-                                               action:@selector(onHomeItemClicked:)
-                                        keyEquivalent:@"h"
-                                         modifierMask:cmdShift
-                                               symbol:@"house.fill"]];
-
+        // 5. Navigation Controls
         [statusMenu addItem:[self createItemWithTitle:@"Back"
                                                action:@selector(onBackItemClicked:)
                                         keyEquivalent:@"["
                                          modifierMask:cmd
                                                symbol:@"chevron.backward"]];
 
+        [statusMenu addItem:[self createItemWithTitle:@"Home"
+                                               action:@selector(onHomeItemClicked:)
+                                        keyEquivalent:@"h"
+                                         modifierMask:cmdShift
+                                               symbol:@"house.fill"]];
+
         [statusMenu addItem:[self createItemWithTitle:@"App Switcher (Recents)"
                                                action:@selector(onAppSwitchItemClicked:)
-                                        keyEquivalent:@"r"
+                                        keyEquivalent:@"a"
                                          modifierMask:cmdShift
                                                symbol:@"square.stack.fill"]];
 
@@ -268,6 +320,9 @@
 
 - (void)onBringToFront:(id)sender {
     (void)sender;
+    if (_window.isMiniaturized) {
+        [_window deminiaturize:nil];
+    }
     [NSApp activateIgnoringOtherApps:YES];
     [_window makeKeyAndOrderFront:nil];
 }
@@ -339,6 +394,48 @@
     (void)sender;
     if (self.onPhoneFilesClicked) {
         self.onPhoneFilesClicked();
+    }
+}
+
+- (void)onAppLauncherItemClicked:(id)sender {
+    (void)sender;
+    if (self.onAppLauncherClicked) {
+        self.onAppLauncherClicked();
+    }
+}
+
+- (void)onRecordItemClicked:(id)sender {
+    (void)sender;
+    if (self.onRecordToggleClicked) {
+        self.onRecordToggleClicked();
+    }
+}
+
+- (void)onMuteItemClicked:(id)sender {
+    (void)sender;
+    if (self.onMuteToggleClicked) {
+        self.onMuteToggleClicked();
+    }
+}
+
+- (void)onPiPItemClicked:(id)sender {
+    (void)sender;
+    if (self.onPiPToggleClicked) {
+        self.onPiPToggleClicked();
+    }
+}
+
+- (void)onRotateItemClicked:(id)sender {
+    (void)sender;
+    if (self.onRotateClicked) {
+        self.onRotateClicked();
+    }
+}
+
+- (void)onTelemetryItemClicked:(id)sender {
+    (void)sender;
+    if (self.onTelemetryToggleClicked) {
+        self.onTelemetryToggleClicked();
     }
 }
 

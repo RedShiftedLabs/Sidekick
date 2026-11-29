@@ -4,6 +4,8 @@
 #include "common.h"
 
 #include <SDL3/SDL_audio.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 
 #include "audio_regulator.h"
 #include "trait/frame_sink.h"
@@ -28,10 +30,17 @@ struct sc_audio_player {
     SDL_AudioStream *stream;
     SDL_AudioDeviceID device; // owned by the audio stream
     struct sc_audio_regulator audioreg;
+    atomic_bool muted;
 };
 
 void
 sc_audio_player_init(struct sc_audio_player *ap, sc_tick target_buffering,
                      sc_tick audio_output_buffer);
+
+void
+sc_audio_player_set_muted(struct sc_audio_player *ap, bool muted);
+
+bool
+sc_audio_player_is_muted(const struct sc_audio_player *ap);
 
 #endif

@@ -27,6 +27,11 @@ typedef void (*sc_pull_completion_cb)(bool ok, void *ctx);
 void
 ui_macos_on_file_list_received(uint32_t request_id, const char *json);
 
+void
+ui_macos_on_file_thumb_received(uint32_t request_id,
+                                const uint8_t *data,
+                                uint32_t size);
+
 bool
 ui_macos_take_pending_pull(uint32_t transfer_id,
                            char *out_dest_path,

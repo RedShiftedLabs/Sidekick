@@ -36,12 +36,15 @@ public final class ControlPolicy {
     public static final int UHID_INPUT_MAX_BYTES = 64; // the client sends at most 15 (SC_HID_MAX_SIZE)
     public static final int UHID_MAX_DEVICES = 8;
     public static final int DISPLAY_MAX_DIMENSION = 16384;
+    public static final long LIST_APPS_COOLDOWN_MS = 1500L;
+    public static final int FILE_THUMB_MAX_BYTES = 16 * 1024; // 16 KiB
 
     private static final Pattern PACKAGE_NAME = Pattern.compile("[A-Za-z0-9_.]{1,255}");
     private static final int APP_LABEL_MAX_CHARS = 128;
 
     private final int groups;
     private final boolean camera;
+    private long lastListAppsMs = -1L;
 
     public ControlPolicy(int groups, boolean camera) {
         this.groups = groups;
@@ -134,6 +137,8 @@ public final class ControlPolicy {
             case ControlMessage.TYPE_FILE_END:
             case ControlMessage.TYPE_FILE_LIST:
             case ControlMessage.TYPE_FILE_PULL:
+            case ControlMessage.TYPE_LIST_APPS:
+            case ControlMessage.TYPE_GET_FILE_THUMB:
                 return (groups & GROUP_APP) != 0;
             default:
                 // includes CAMERA_* on a display session, and any type added in the future
@@ -188,12 +193,30 @@ public final class ControlPolicy {
         return validateSharedStoragePath(path, SCAN_FILE_PATH_MAX_BYTES);
     }
 
+    /** Enforce a 1500ms cooldown between LIST_APPS requests. */
+    public boolean allowListAppsRequest() {
+        return allowListAppsRequest(System.currentTimeMillis());
+    }
+
+    synchronized boolean allowListAppsRequest(long nowMs) {
+        if (lastListAppsMs >= 0 && nowMs - lastListAppsMs < LIST_APPS_COOLDOWN_MS) {
+            return false;
+        }
+        lastListAppsMs = nowMs;
+        return true;
+    }
+
     /**
-     * Validate a FILE_LIST / FILE_PULL path using a larger 1024-byte limit while enforcing the
-     * same canonical shared-storage confinement.
+     * Validate a FILE_LIST / FILE_PULL / GET_FILE_THUMB path using a larger 1024-byte limit while
+     * enforcing the same canonical shared-storage confinement.
      */
     public static String validateFilePath(String path) {
         return validateSharedStoragePath(path, FILE_PATH_MAX_BYTES);
+    }
+
+    /** Validate a GET_FILE_THUMB path under shared storage. */
+    public static String validateFileThumbPath(String path) {
+        return validateFilePath(path);
     }
 
     private static String validateSharedStoragePath(String path, int maxChars) {

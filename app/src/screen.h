@@ -3,6 +3,7 @@
 
 #include "common.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <SDL3/SDL.h>
@@ -111,6 +112,9 @@ struct sc_screen {
         sc_tick time; // 0 means none
         struct sc_size size;
     } resize_tracker;
+
+    atomic_uint_fast64_t rendered_frames;
+    atomic_bool new_frame_event_pending;
 };
 
 struct sc_screen_params {
@@ -224,6 +228,11 @@ sc_screen_get_hw_device(struct sc_screen *screen) {
 static inline bool
 sc_screen_disable_hwdec(struct sc_screen *screen) {
     return sc_texture_disable_hwdec(&screen->tex);
+}
+
+static inline uint64_t
+sc_screen_get_rendered_frames(const struct sc_screen *screen) {
+    return atomic_load_explicit(&screen->rendered_frames, memory_order_relaxed);
 }
 
 #endif

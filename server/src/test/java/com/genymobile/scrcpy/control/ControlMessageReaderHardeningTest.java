@@ -156,4 +156,30 @@ public class ControlMessageReaderHardeningTest {
       Assert.assertTrue(e.getMessage().contains("Invalid buffer length"));
     }
   }
+
+  @Test
+  public void testReadsListAppsAndGetFileThumb() throws IOException {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    DataOutputStream dos = new DataOutputStream(bos);
+    dos.writeByte(ControlMessage.TYPE_LIST_APPS);
+    dos.writeInt(7);
+    dos.writeByte(ControlMessage.TYPE_GET_FILE_THUMB);
+    dos.writeInt(42);
+    byte[] pathBytes = "/storage/emulated/0/DCIM/test.jpg".getBytes(StandardCharsets.UTF_8);
+    dos.writeInt(pathBytes.length);
+    dos.write(pathBytes);
+
+    ControlMessageReader reader = new ControlMessageReader(
+      new ByteArrayInputStream(bos.toByteArray()),
+      ControlPolicy.allowAll(false));
+
+    ControlMessage listApps = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_LIST_APPS, listApps.getType());
+    Assert.assertEquals(7, listApps.getId());
+
+    ControlMessage getThumb = reader.read();
+    Assert.assertEquals(ControlMessage.TYPE_GET_FILE_THUMB, getThumb.getType());
+    Assert.assertEquals(42, getThumb.getId());
+    Assert.assertEquals("/storage/emulated/0/DCIM/test.jpg", getThumb.getText());
+  }
 }

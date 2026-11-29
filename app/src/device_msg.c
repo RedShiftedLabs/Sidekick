@@ -165,6 +165,59 @@ sc_device_msg_deserialize(const uint8_t *buf, size_t len,
             msg->vibrate.active = buf[1] != 0;
             return 2;
         }
+        case DEVICE_MSG_TYPE_APP_LIST: {
+            if (len < 9) {
+                return 0;
+            }
+            uint32_t request_id = sc_read32be(&buf[1]);
+            size_t json_len = sc_read32be(&buf[5]);
+            if (json_len > DEVICE_MSG_MAX_SIZE - 9) {
+                LOGW("Device app list exceeds max size: %zu", json_len);
+                return -1;
+            }
+            if (json_len > len - 9) {
+                return 0;
+            }
+            char *json = malloc(json_len + 1);
+            if (!json) {
+                LOG_OOM();
+                return -1;
+            }
+            if (json_len) {
+                memcpy(json, &buf[9], json_len);
+            }
+            json[json_len] = '\0';
+            msg->app_list.request_id = request_id;
+            msg->app_list.json = json;
+            return 9 + json_len;
+        }
+        case DEVICE_MSG_TYPE_FILE_THUMB: {
+            if (len < 9) {
+                return 0;
+            }
+            uint32_t request_id = sc_read32be(&buf[1]);
+            uint32_t data_size = sc_read32be(&buf[5]);
+            if (data_size > DEVICE_MSG_MAX_SIZE - 9) {
+                LOGW("Device file thumb exceeds max size: %" PRIu32, data_size);
+                return -1;
+            }
+            if (data_size > len - 9) {
+                return 0;
+            }
+            uint8_t *data = NULL;
+            if (data_size > 0) {
+                data = malloc(data_size);
+                if (!data) {
+                    LOG_OOM();
+                    return -1;
+                }
+                memcpy(data, &buf[9], data_size);
+            }
+            msg->file_thumb.request_id = request_id;
+            msg->file_thumb.size = data_size;
+            msg->file_thumb.data = data;
+            return 9 + data_size;
+        }
         default:
             LOGW("Unknown device message type: %d", (int) msg->type);
             return -1; // error, we cannot recover
@@ -188,6 +241,12 @@ sc_device_msg_destroy(struct sc_device_msg *msg) {
             break;
         case DEVICE_MSG_TYPE_FILE_LIST:
             free(msg->file_list.json);
+            break;
+        case DEVICE_MSG_TYPE_APP_LIST:
+            free(msg->app_list.json);
+            break;
+        case DEVICE_MSG_TYPE_FILE_THUMB:
+            free(msg->file_thumb.data);
             break;
         default:
             // nothing to do

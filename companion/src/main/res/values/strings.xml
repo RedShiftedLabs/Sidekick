@@ -12,4 +12,6 @@
     <string name="channel_monitor_desc">Low-priority background monitor connected to the local mirroring TLS daemon.</string>
     <string name="channel_alerts_name">Security Alerts</string>
     <string name="channel_alerts_desc">Alerts when an unpaired or blocked client attempts to connect.</string>
+    <string name="channel_transfer_name">File Transfers</string>
+    <string name="channel_transfer_desc">Progress and completion alerts for files shared from Android to Mac.</string>
 </resources>

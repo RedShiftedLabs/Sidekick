@@ -155,6 +155,9 @@ sc_demuxer_recv_packet(struct sc_demuxer *demuxer, const uint8_t *header,
         av_packet_unref(packet);
         return false;
     }
+    atomic_fetch_add_explicit(&demuxer->bytes_received,
+                              (uint64_t) len + SC_PACKET_HEADER_SIZE,
+                              memory_order_relaxed);
 
     if (demuxer->set_recv_date) {
         sc_tick recv_date = sc_tick_now();
@@ -375,11 +378,17 @@ sc_demuxer_init(struct sc_demuxer *demuxer, const char *name, sc_socket socket,
     sc_packet_source_init(&demuxer->packet_source);
 
     demuxer->set_recv_date = set_recv_date;
+    atomic_init(&demuxer->bytes_received, 0);
 
     assert(cbs && cbs->on_ended);
 
     demuxer->cbs = cbs;
     demuxer->cbs_userdata = cbs_userdata;
+}
+
+uint64_t
+sc_demuxer_get_bytes_received(const struct sc_demuxer *demuxer) {
+    return atomic_load_explicit(&demuxer->bytes_received, memory_order_relaxed);
 }
 
 bool

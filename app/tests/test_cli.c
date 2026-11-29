@@ -241,6 +241,16 @@ static void test_tls_options(void) {
         char *argv[] = {"scrcpy", "--tls-p2p", "-s", "33161JEGR13964"};
         assert(!scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
     }
+
+    // 9. --no-turn-screen-off clears turn_screen_off
+    {
+        struct scrcpy_cli_args args = { .opts = scrcpy_options_default };
+        char *argv[] = {"scrcpy", "--select-usb", "--new-display", "--no-turn-screen-off"};
+        assert(scrcpy_parse_args(&args, ARRAY_LEN(argv), argv));
+        assert(args.opts.select_usb);
+        assert(args.opts.new_display != NULL);
+        assert(!args.opts.turn_screen_off);
+    }
 }
 
 int main(int argc, char *argv[]) {

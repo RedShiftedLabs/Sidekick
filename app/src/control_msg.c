@@ -209,6 +209,15 @@ size_t sc_control_msg_serialize(const struct sc_control_msg *msg,
   case SC_CONTROL_MSG_TYPE_FILE_PULL: {
     sc_write32be(&buf[1], msg->file_pull.transfer_id);
     size_t len = write_string(&buf[5], msg->file_pull.path,
+                              SC_CONTROL_MSG_TYPE_FILE_PULL ? SC_CONTROL_MSG_FILE_PATH_MAX_LENGTH : 0);
+    return 5 + len;
+  }
+  case SC_CONTROL_MSG_TYPE_LIST_APPS:
+    sc_write32be(&buf[1], msg->list_apps.request_id);
+    return 5;
+  case SC_CONTROL_MSG_TYPE_GET_FILE_THUMB: {
+    sc_write32be(&buf[1], msg->get_file_thumb.request_id);
+    size_t len = write_string(&buf[5], msg->get_file_thumb.path,
                               SC_CONTROL_MSG_FILE_PATH_MAX_LENGTH);
     return 5 + len;
   }
@@ -377,6 +386,14 @@ void sc_control_msg_log(const struct sc_control_msg *msg) {
     LOG_CMSG("file pull [#%" PRIu32 "] \"%s\"", msg->file_pull.transfer_id,
              msg->file_pull.path ? msg->file_pull.path : "");
     break;
+  case SC_CONTROL_MSG_TYPE_LIST_APPS:
+    LOG_CMSG("list apps [#%" PRIu32 "]", msg->list_apps.request_id);
+    break;
+  case SC_CONTROL_MSG_TYPE_GET_FILE_THUMB:
+    LOG_CMSG("get file thumb [#%" PRIu32 "] \"%s\"",
+             msg->get_file_thumb.request_id,
+             msg->get_file_thumb.path ? msg->get_file_thumb.path : "");
+    break;
   default:
     LOG_CMSG("unknown type: %u", (unsigned)msg->type);
     break;
@@ -392,7 +409,9 @@ bool sc_control_msg_is_droppable(const struct sc_control_msg *msg) {
          msg->type != SC_CONTROL_MSG_TYPE_FILE_CHUNK &&
          msg->type != SC_CONTROL_MSG_TYPE_FILE_END &&
          msg->type != SC_CONTROL_MSG_TYPE_FILE_LIST &&
-         msg->type != SC_CONTROL_MSG_TYPE_FILE_PULL;
+         msg->type != SC_CONTROL_MSG_TYPE_FILE_PULL &&
+         msg->type != SC_CONTROL_MSG_TYPE_LIST_APPS &&
+         msg->type != SC_CONTROL_MSG_TYPE_GET_FILE_THUMB;
 }
 
 void sc_control_msg_destroy(struct sc_control_msg *msg) {
@@ -420,6 +439,9 @@ void sc_control_msg_destroy(struct sc_control_msg *msg) {
     break;
   case SC_CONTROL_MSG_TYPE_FILE_PULL:
     free(msg->file_pull.path);
+    break;
+  case SC_CONTROL_MSG_TYPE_GET_FILE_THUMB:
+    free(msg->get_file_thumb.path);
     break;
   default:
     // do nothing

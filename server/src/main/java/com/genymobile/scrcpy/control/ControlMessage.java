@@ -36,6 +36,8 @@ public final class ControlMessage {
     public static final int TYPE_FILE_END = 26;
     public static final int TYPE_FILE_LIST = 27;
     public static final int TYPE_FILE_PULL = 28;
+    public static final int TYPE_LIST_APPS = 29;
+    public static final int TYPE_GET_FILE_THUMB = 30;
 
     public static final long SEQUENCE_INVALID = 0;
 
@@ -238,6 +240,21 @@ public final class ControlMessage {
         ControlMessage msg = new ControlMessage();
         msg.type = TYPE_FILE_PULL;
         msg.id = transferId;
+        msg.text = path;
+        return msg;
+    }
+
+    public static ControlMessage createListApps(int requestId) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_LIST_APPS;
+        msg.id = requestId;
+        return msg;
+    }
+
+    public static ControlMessage createGetFileThumb(int requestId, String path) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = TYPE_GET_FILE_THUMB;
+        msg.id = requestId;
         msg.text = path;
         return msg;
     }

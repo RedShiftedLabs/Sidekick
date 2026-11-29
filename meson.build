@@ -8,7 +8,7 @@ project('scrcpy', 'c', 'objc',
         ])
 
 if host_machine.system() != 'darwin'
-    error('ProjectMirror client only supports macOS (darwin)')
+    error('Sidekick client only supports macOS (darwin)')
 endif
 
 add_project_arguments('-Wmissing-prototypes', language: 'c')

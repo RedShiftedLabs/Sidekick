@@ -233,19 +233,30 @@ public final class DesktopConnection implements Closeable {
      */
     public static DesktopConnection openTls(TlsGate gate, boolean video, boolean audio, boolean control, boolean sendDummyByte,
             ControlPolicy policy, TlsGate.Log log) throws IOException, InterruptedException {
+        return openTls(gate, video, audio, control, sendDummyByte, policy, log, null);
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public static DesktopConnection openTls(TlsGate gate, boolean video, boolean audio, boolean control, boolean sendDummyByte,
+            ControlPolicy policy, TlsGate.Log log, String requiredFingerprint) throws IOException, InterruptedException {
         Socket[] sockets = new Socket[3]; // indexed by role
         boolean[] wanted = new boolean[] {video, audio, control};
         int remaining = (video ? 1 : 0) + (audio ? 1 : 0) + (control ? 1 : 0);
 
-        String fingerprint = null;
+        String fingerprint = requiredFingerprint;
         String label = null;
         String address = null;
         long deadline = 0;
+        boolean hasFirstSocket = false;
         boolean assembled = false;
+        boolean interrupted = false;
+        if (requiredFingerprint != null) {
+            gate.setAssemblyFingerprint(requiredFingerprint);
+        }
         try {
             while (remaining > 0) {
                 TlsGate.Peer peer;
-                if (fingerprint == null) {
+                if (!hasFirstSocket) {
                     // idle: wait as long as needed for the first socket (wakes up regularly to honor interruption)
                     do {
                         peer = gate.poll(1000);
@@ -268,16 +279,20 @@ public final class DesktopConnection implements Closeable {
 
                 if (fingerprint == null) {
                     fingerprint = peer.fingerprint;
-                    label = peer.label;
-                    address = peer.address;
-                    deadline = System.currentTimeMillis() + SESSION_ASSEMBLY_TIMEOUT_MS;
                     // Lock session assembly to this pinned key while remaining sockets connect
                     gate.setAssemblyFingerprint(fingerprint);
-                    log.info("Client \"" + peer.label + "\" connected from " + peer.address);
                 } else if (!fingerprint.equals(peer.fingerprint)) {
                     log.warn("Socket from a different key during session assembly, dropped");
                     closeQuietly(peer.socket);
                     continue;
+                }
+
+                if (!hasFirstSocket) {
+                    hasFirstSocket = true;
+                    label = peer.label;
+                    address = peer.address;
+                    deadline = System.currentTimeMillis() + SESSION_ASSEMBLY_TIMEOUT_MS;
+                    log.info("Client \"" + peer.label + "\" connected from " + peer.address);
                 }
 
                 if (!wanted[peer.role] || sockets[peer.role] != null) {
@@ -289,16 +304,24 @@ public final class DesktopConnection implements Closeable {
                 --remaining;
             }
 
-            // All session sockets arrived: reject any new connections until this session ends
+            // All session sockets arrived: pause new accepts during session transition
             gate.setAccepting(false);
             gate.setAssemblyFingerprint(null);
             assembled = true;
-        } catch (InterruptedException | RuntimeException e) {
+        } catch (InterruptedException e) {
+            interrupted = true;
+            closeAll(sockets);
+            throw e;
+        } catch (RuntimeException e) {
             closeAll(sockets);
             throw e;
         } finally {
             if (!assembled) {
-                gate.resetAssembly();
+                if (interrupted || Thread.currentThread().isInterrupted()) {
+                    gate.clearAssembly();
+                } else {
+                    gate.resetAssembly();
+                }
             }
         }
 

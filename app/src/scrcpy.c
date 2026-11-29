@@ -41,6 +41,15 @@
 
 #include "video_regulator.h"
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "macos/ui/ui_ipc_bridge.h"
+#include "macos/ui/ui_macos.h"
+#endif
+
 #define SC_BACKPRESSURE_THRESHOLD 8 // in-flight frames in video regulator
 
 struct scrcpy {
@@ -53,6 +62,10 @@ struct scrcpy {
   struct sc_decoder audio_decoder;
   struct sc_hwdec hwdec;
   struct sc_recorder recorder;
+  struct sc_live_recorder_tap live_recorder_tap;
+  bool audio_player_initialized;
+  bool live_recorder_tap_initialized;
+  const struct scrcpy_options *options;
   struct sc_video_regulator video_regulator;
   struct sc_controller controller;
   struct sc_file_pusher file_pusher;
@@ -172,6 +185,111 @@ static void sc_recorder_on_ended(struct sc_recorder *recorder, bool success,
     sc_push_event(SC_EVENT_RECORDER_ERROR);
   }
 }
+
+#ifdef __APPLE__
+static void sc_live_recorder_on_ended(struct sc_recorder *recorder, bool success,
+                                      void *userdata) {
+  (void)recorder;
+  char *path = userdata;
+  if (!success) {
+    LOGE("Live recording failed%s%s", path ? ": " : "", path ? path : "");
+    if (path) {
+      unlink(path);
+    }
+  }
+  free(path);
+}
+
+static void host_set_audio_muted(bool muted, void *userdata) {
+  struct scrcpy *s = userdata;
+  if (s && s->audio_player_initialized) {
+    sc_audio_player_set_muted(&s->audio_player, muted);
+  }
+}
+
+static bool host_is_audio_muted(void *userdata) {
+  struct scrcpy *s = userdata;
+  if (s && s->audio_player_initialized) {
+    return sc_audio_player_is_muted(&s->audio_player);
+  }
+  return false;
+}
+
+static bool host_is_recording(void *userdata) {
+  struct scrcpy *s = userdata;
+  if (!s || !s->live_recorder_tap_initialized) {
+    return false;
+  }
+  return sc_live_recorder_tap_is_active(&s->live_recorder_tap);
+}
+
+static bool host_toggle_recording(char *out_path_buf, size_t out_path_cap,
+                                  void *userdata) {
+  struct scrcpy *s = userdata;
+  if (!s || !s->live_recorder_tap_initialized) {
+    return false;
+  }
+  if (sc_live_recorder_tap_is_active(&s->live_recorder_tap)) {
+    const char *cur = sc_live_recorder_tap_filename(&s->live_recorder_tap);
+    char stopped_path[512] = {0};
+    if (cur) {
+      snprintf(stopped_path, sizeof(stopped_path), "%s", cur);
+    }
+    sc_live_recorder_tap_stop(&s->live_recorder_tap);
+    bool had_media = sc_live_recorder_tap_had_media(&s->live_recorder_tap);
+    if (!had_media && stopped_path[0] != '\0') {
+      unlink(stopped_path);
+    }
+    struct stat st;
+    if (out_path_buf && out_path_cap > 0) {
+      if (had_media && stopped_path[0] != '\0' &&
+          stat(stopped_path, &st) == 0 && st.st_size > 0) {
+        snprintf(out_path_buf, out_path_cap, "%s", stopped_path);
+      } else {
+        out_path_buf[0] = '\0';
+      }
+    }
+    return false;
+  }
+
+  const char *home = getenv("HOME");
+  if (!home) {
+    return false;
+  }
+  char movies_dir[512];
+  snprintf(movies_dir, sizeof(movies_dir), "%s/Movies", home);
+  mkdir(movies_dir, 0755);
+
+  char dir[512];
+  snprintf(dir, sizeof(dir), "%s/Movies/Sidekick", home);
+  mkdir(dir, 0755);
+
+  time_t now = time(NULL);
+  struct tm tm_now;
+  localtime_r(&now, &tm_now);
+  char path[600];
+  snprintf(path, sizeof(path), "%s/Sidekick_%04d-%02d-%02d_%02d-%02d-%02d.mp4",
+           dir, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+           tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+
+  static const struct sc_recorder_callbacks live_rec_cbs = {
+      .on_ended = sc_live_recorder_on_ended,
+  };
+  enum sc_orientation orient =
+      s->options ? s->options->record_orientation : SC_ORIENTATION_0;
+  char *path_copy = strdup(path);
+  if (!sc_live_recorder_tap_start(&s->live_recorder_tap, path,
+                                  SC_RECORD_FORMAT_MP4, orient, &live_rec_cbs,
+                                  path_copy)) {
+    free(path_copy);
+    return false;
+  }
+  if (out_path_buf && out_path_cap > 0) {
+    snprintf(out_path_buf, out_path_cap, "%s", path);
+  }
+  return true;
+}
+#endif
 
 static void sc_video_demuxer_on_ended(struct sc_demuxer *demuxer,
                                       enum sc_demuxer_status status,
@@ -352,6 +470,9 @@ enum scrcpy_exit_code scrcpy(struct scrcpy_options *options) {
   bool file_pusher_initialized = false;
   bool recorder_initialized = false;
   bool recorder_started = false;
+  s->options = options;
+  s->audio_player_initialized = false;
+  s->live_recorder_tap_initialized = false;
   bool video_regulator_initialized = false;
   bool video_demuxer_started = false;
   bool audio_demuxer_started = false;
@@ -760,6 +881,11 @@ enum scrcpy_exit_code scrcpy(struct scrcpy_options *options) {
   // There is a controller if and only if control is enabled
   assert(options->control == !!controller);
 
+#ifdef __APPLE__
+  ui_macos_set_no_status_item(options->no_status_item);
+  ui_macos_set_initial_display_power(!options->turn_screen_off);
+#endif
+
   if (options->window) {
     struct sc_screen_params screen_params = {
         .video = options->video_playback,
@@ -863,8 +989,24 @@ enum scrcpy_exit_code scrcpy(struct scrcpy_options *options) {
   if (options->audio_playback) {
     sc_audio_player_init(&s->audio_player, options->audio_buffer,
                          options->audio_output_buffer);
+    s->audio_player_initialized = true;
     sc_frame_source_add_sink(&s->audio_decoder.frame_source,
                              &s->audio_player.frame_sink);
+  }
+
+  if (!options->record_filename && (options->video || options->audio)) {
+    if (sc_live_recorder_tap_init(&s->live_recorder_tap, controller,
+                                  options->video, options->audio)) {
+      s->live_recorder_tap_initialized = true;
+      if (options->video) {
+        sc_packet_source_add_sink(&s->video_demuxer.packet_source,
+                                  &s->live_recorder_tap.video_sink);
+      }
+      if (options->audio) {
+        sc_packet_source_add_sink(&s->audio_demuxer.packet_source,
+                                  &s->live_recorder_tap.audio_sink);
+      }
+    }
   }
 
   // Now that the header values have been consumed, the socket(s) will
@@ -941,7 +1083,94 @@ enum scrcpy_exit_code scrcpy(struct scrcpy_options *options) {
     }
   }
 
+#ifdef __APPLE__
+  struct sc_macos_host_callbacks host_cbs = {
+      .set_audio_muted = host_set_audio_muted,
+      .is_audio_muted = host_is_audio_muted,
+      .toggle_recording = host_toggle_recording,
+      .is_recording = host_is_recording,
+      .userdata = s,
+  };
+  ui_macos_set_host_callbacks(&host_cbs);
+  ui_ipc_bridge_start(options->ipc_fd, controller, &host_cbs);
+
+  dispatch_queue_t telemetry_queue =
+      dispatch_queue_create("com.sidekick.mac.telemetry", DISPATCH_QUEUE_SERIAL);
+  dispatch_source_t telemetry_timer = NULL;
+  if (telemetry_queue) {
+    telemetry_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                             telemetry_queue);
+    if (telemetry_timer) {
+      __block uint64_t prev_frames =
+          options->video_playback ? sc_screen_get_rendered_frames(&s->screen) : 0;
+      __block uint64_t prev_bytes =
+          (options->video ? sc_demuxer_get_bytes_received(&s->video_demuxer) : 0) +
+          (options->audio ? sc_demuxer_get_bytes_received(&s->audio_demuxer) : 0);
+      __block sc_tick prev_tick = sc_tick_now();
+      dispatch_source_set_timer(telemetry_timer,
+                                dispatch_time(DISPATCH_TIME_NOW, 1000ULL * NSEC_PER_MSEC),
+                                1000ULL * NSEC_PER_MSEC,
+                                100ULL * NSEC_PER_MSEC);
+      dispatch_source_set_event_handler(telemetry_timer, ^{
+        sc_tick now = sc_tick_now();
+        int64_t dt_ms = SC_TICK_TO_MS(now - prev_tick);
+        if (dt_ms <= 0) {
+          dt_ms = 1000;
+        }
+        double dt_sec = (double)dt_ms / 1000.0;
+
+        uint64_t cur_frames =
+            options->video_playback ? sc_screen_get_rendered_frames(&s->screen) : 0;
+        uint64_t cur_bytes =
+            (options->video ? sc_demuxer_get_bytes_received(&s->video_demuxer) : 0) +
+            (options->audio ? sc_demuxer_get_bytes_received(&s->audio_demuxer) : 0);
+
+        double fps = (cur_frames >= prev_frames)
+                         ? ((double)(cur_frames - prev_frames) / dt_sec)
+                         : 0.0;
+        double kbps = (cur_bytes >= prev_bytes)
+                          ? (((double)(cur_bytes - prev_bytes) * 8.0) / (dt_sec * 1000.0))
+                          : 0.0;
+
+        prev_frames = cur_frames;
+        prev_bytes = cur_bytes;
+        prev_tick = now;
+
+        enum handover_tier tier = HANDOVER_TIER_NONE;
+        double rtt_ms = -1.0;
+        sc_server_get_telemetry(&s->server, &tier, &rtt_ms);
+        const char *tier_label = NULL;
+        if (tier == HANDOVER_TIER_1_USB) {
+          tier_label = "USB";
+        } else if (tier == HANDOVER_TIER_2_HOTSPOT) {
+          tier_label = "Hotspot";
+        } else if (!options->tls && s->server.serial) {
+          tier_label = strchr(s->server.serial, ':') ? "ADB Wi-Fi" : "ADB USB";
+        }
+
+        ui_macos_update_telemetry(fps, kbps, rtt_ms, tier_label);
+        int w = options->window ? (int)s->screen.frame_size.width : 0;
+        int h = options->window ? (int)s->screen.frame_size.height : 0;
+        ui_ipc_bridge_send_stats(fps, kbps, rtt_ms, w, h, 0);
+      });
+      dispatch_resume(telemetry_timer);
+    }
+  }
+#endif
+
   ret = event_loop(s, options->window);
+
+#ifdef __APPLE__
+  if (telemetry_timer) {
+    dispatch_source_cancel(telemetry_timer);
+    telemetry_timer = NULL;
+  }
+  if (telemetry_queue) {
+    dispatch_sync(telemetry_queue, ^{});
+    telemetry_queue = NULL;
+  }
+  ui_ipc_bridge_stop();
+#endif
 
   // Reject all new runnables, and execute the pending ones now
   // (they could access memory that will be cleaned up below)
@@ -1085,6 +1314,9 @@ end:
   }
   if (recorder_initialized) {
     sc_recorder_destroy(&s->recorder);
+  }
+  if (s->live_recorder_tap_initialized) {
+    sc_live_recorder_tap_destroy(&s->live_recorder_tap);
   }
 
   if (file_pusher_initialized) {

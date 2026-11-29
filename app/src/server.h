@@ -12,6 +12,11 @@
 #include "util/net.h"
 #include "util/thread.h"
 #include "util/tick.h"
+#ifdef __APPLE__
+#include "macos/ui/ui_macos.h"
+#endif
+
+struct handover_proxy;
 
 #define SC_DEVICE_NAME_FIELD_LENGTH 64
 struct sc_server_info {
@@ -105,6 +110,7 @@ struct sc_server {
     sc_socket video_socket;
     sc_socket audio_socket;
     sc_socket control_socket;
+    struct handover_proxy *handover_proxy;
 
     const struct sc_server_callbacks *cbs;
     void *cbs_userdata;
@@ -150,5 +156,12 @@ sc_server_join(struct sc_server *server);
 // close and release sockets
 void
 sc_server_destroy(struct sc_server *server);
+
+#ifdef __APPLE__
+bool
+sc_server_get_telemetry(struct sc_server *server,
+                        enum handover_tier *out_tier,
+                        double *out_rtt_ms);
+#endif
 
 #endif

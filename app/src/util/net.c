@@ -13,6 +13,7 @@
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -38,12 +39,24 @@ sc_raw_socket_close(sc_raw_socket raw_sock) {
     return !close(raw_sock);
 }
 
+static void
+set_nosigpipe(sc_raw_socket raw_sock) {
+#ifdef SO_NOSIGPIPE
+    int nosigpipe = 1;
+    setsockopt(raw_sock, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+#else
+    (void) raw_sock;
+#endif
+}
+
 static inline sc_socket
 wrap(sc_raw_socket sock) {
 #ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
     if (sock == SC_RAW_SOCKET_NONE) {
         return SC_SOCKET_NONE;
     }
+
+    set_nosigpipe(sock);
 
     struct sc_socket_wrapper *socket = malloc(sizeof(*socket));
     if (!socket) {
@@ -60,11 +73,16 @@ wrap(sc_raw_socket sock) {
 
     socket->socket = sock;
     socket->closed = (atomic_flag) ATOMIC_FLAG_INIT;
-    socket->interrupted = false;
+    atomic_init(&socket->interrupted, false);
+    atomic_init(&socket->listening, false);
+    atomic_init(&socket->blocking_connect, false);
     atomic_init(&socket->tls, NULL);
 
     return socket;
 #else
+    if (sock != SC_RAW_SOCKET_NONE) {
+        set_nosigpipe(sock);
+    }
     return sock;
 #endif
 }
@@ -100,6 +118,13 @@ net_perror(const char *s) {
     perror(s);
 }
 
+static int64_t
+net_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 sc_socket
 net_socket(void) {
 #ifdef HAVE_SOCK_CLOEXEC
@@ -123,13 +148,33 @@ bool
 net_connect_timeout(sc_socket socket, uint32_t addr, uint16_t port, int timeout_ms) {
     sc_raw_socket raw_sock = unwrap(socket);
 
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+        return false;
+    }
+#endif
+
     SOCKADDR_IN sin;
     sin.sin_family = AF_INET;
     sin.sin_addr.s_addr = htonl(addr);
     sin.sin_port = htons(port);
 
     if (timeout_ms <= 0) {
-        if (connect(raw_sock, (SOCKADDR *) &sin, sizeof(sin)) == SOCKET_ERROR) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+        atomic_store_explicit(&socket->blocking_connect, true, memory_order_release);
+        if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+            atomic_store_explicit(&socket->blocking_connect, false, memory_order_release);
+            return false;
+        }
+#endif
+        int rc = connect(raw_sock, (SOCKADDR *) &sin, sizeof(sin));
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+        atomic_store_explicit(&socket->blocking_connect, false, memory_order_release);
+        if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+            return false;
+        }
+#endif
+        if (rc == SOCKET_ERROR) {
             net_perror("connect");
             return false;
         }
@@ -144,21 +189,49 @@ net_connect_timeout(sc_socket socket, uint32_t addr, uint16_t port, int timeout_
     int res = connect(raw_sock, (SOCKADDR *) &sin, sizeof(sin));
     if (res < 0) {
         if (errno == EINPROGRESS) {
-            struct pollfd pfd = {
-                .fd = raw_sock,
-                .events = POLLOUT,
-                .revents = 0,
-            };
-            int poll_res = poll(&pfd, 1, timeout_ms);
-            if (poll_res > 0 && (pfd.revents & POLLOUT)) {
-                int err = 0;
-                socklen_t len = sizeof(err);
-                if (getsockopt(raw_sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+            int64_t deadline = net_now_ms() + timeout_ms;
+            for (;;) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+                if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
                     if (flags != -1) {
                         fcntl(raw_sock, F_SETFL, flags);
                     }
-                    return true;
+                    return false;
                 }
+#endif
+                int64_t left = deadline - net_now_ms();
+                if (left <= 0) {
+                    break;
+                }
+                int wait_ms = left > 0x7FFFFFFF ? 0x7FFFFFFF : (int) left;
+                struct pollfd pfd = {
+                    .fd = raw_sock,
+                    .events = POLLOUT,
+                    .revents = 0,
+                };
+                int poll_res = poll(&pfd, 1, wait_ms);
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+                if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+                    if (flags != -1) {
+                        fcntl(raw_sock, F_SETFL, flags);
+                    }
+                    return false;
+                }
+#endif
+                if (poll_res < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (poll_res > 0 && (pfd.revents & POLLOUT)) {
+                    int err = 0;
+                    socklen_t len = sizeof(err);
+                    if (getsockopt(raw_sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+                        if (flags != -1) {
+                            fcntl(raw_sock, F_SETFL, flags);
+                        }
+                        return true;
+                    }
+                }
+                break;
             }
         }
         if (flags != -1) {
@@ -170,6 +243,11 @@ net_connect_timeout(sc_socket socket, uint32_t addr, uint16_t port, int timeout_
     if (flags != -1) {
         fcntl(raw_sock, F_SETFL, flags);
     }
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -202,6 +280,10 @@ net_listen(sc_socket server_socket, uint32_t addr, uint16_t port, int backlog) {
         net_perror("listen");
         return false;
     }
+
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    atomic_store_explicit(&server_socket->listening, true, memory_order_release);
+#endif
 
     return true;
 }
@@ -236,6 +318,9 @@ net_recv(sc_socket socket, void *buf, size_t len) {
     if (tls) {
         return sc_tls_recv(tls, buf, len);
     }
+    if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+        return -1;
+    }
 #endif
     sc_raw_socket raw_sock = unwrap(socket);
     return recv(raw_sock, buf, len, 0);
@@ -250,8 +335,31 @@ net_recv_all(sc_socket socket, void *buf, size_t len) {
         return sc_tls_recv_all(tls, buf, len);
     }
 #endif
+    if (len == 0) {
+        return 0;
+    }
     sc_raw_socket raw_sock = unwrap(socket);
-    return recv(raw_sock, buf, len, MSG_WAITALL);
+    size_t received = 0;
+    uint8_t *p = buf;
+    while (received < len) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+        if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+            return received ? (ssize_t) received : -1;
+        }
+#endif
+        ssize_t r = recv(raw_sock, p + received, len - received, 0);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return received ? (ssize_t) received : -1;
+        }
+        if (r == 0) {
+            return (ssize_t) received;
+        }
+        received += (size_t) r;
+    }
+    return (ssize_t) received;
 }
 
 ssize_t
@@ -261,6 +369,9 @@ net_send(sc_socket socket, const void *buf, size_t len) {
         atomic_load_explicit(&socket->tls, memory_order_acquire);
     if (tls) {
         return sc_tls_send(tls, buf, len);
+    }
+    if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+        return -1;
     }
 #endif
     sc_raw_socket raw_sock = unwrap(socket);
@@ -273,6 +384,15 @@ net_send_all(sc_socket socket, const void *buf, size_t len) {
     while (len > 0) {
         ssize_t w = net_send(socket, buf, len);
         if (w <= 0) {
+            if (w < 0 && errno == EINTR) {
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+                if (!atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
+                    continue;
+                }
+#else
+                continue;
+#endif
+            }
             return copied ? (ssize_t) copied : -1;
         }
         len -= (size_t) w;
@@ -290,7 +410,7 @@ net_interrupt(sc_socket socket) {
 
 #ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
     pthread_mutex_lock(&socket->tls_lock);
-    socket->interrupted = true;
+    atomic_store_explicit(&socket->interrupted, true, memory_order_release);
     struct sc_tls_conn *tls =
         atomic_load_explicit(&socket->tls, memory_order_relaxed);
     if (tls) {
@@ -299,13 +419,37 @@ net_interrupt(sc_socket socket) {
         return !shutdown(raw_sock, SHUT_RDWR);
     }
     pthread_mutex_unlock(&socket->tls_lock);
-    if (!atomic_flag_test_and_set(&socket->closed)) {
+    if (shutdown(raw_sock, SHUT_RDWR) == 0) {
+        return true;
+    }
+    if ((atomic_load_explicit(&socket->listening, memory_order_acquire)
+            || atomic_load_explicit(&socket->blocking_connect, memory_order_acquire))
+            && !atomic_flag_test_and_set(&socket->closed)) {
         return sc_raw_socket_close(raw_sock);
     }
-    return true;
+    return false;
 #else
     return !shutdown(raw_sock, SHUT_RDWR);
 #endif
+}
+
+bool
+net_shutdown(sc_socket socket) {
+    assert(socket != SC_SOCKET_NONE);
+
+    sc_raw_socket raw_sock = unwrap(socket);
+
+#ifdef SC_SOCKET_CLOSE_ON_INTERRUPT
+    pthread_mutex_lock(&socket->tls_lock);
+    atomic_store_explicit(&socket->interrupted, true, memory_order_release);
+    struct sc_tls_conn *tls =
+        atomic_load_explicit(&socket->tls, memory_order_relaxed);
+    if (tls) {
+        sc_tls_interrupt(tls);
+    }
+    pthread_mutex_unlock(&socket->tls_lock);
+#endif
+    return !shutdown(raw_sock, SHUT_RDWR);
 }
 
 bool
@@ -409,7 +553,7 @@ net_upgrade_tls(sc_socket socket, struct sc_tls_ctx *ctx, int timeout_ms) {
     }
 
     pthread_mutex_lock(&socket->tls_lock);
-    if (socket->interrupted) {
+    if (atomic_load_explicit(&socket->interrupted, memory_order_acquire)) {
         pthread_mutex_unlock(&socket->tls_lock);
         sc_tls_destroy(tls);
         return false;
@@ -453,6 +597,8 @@ net_socketpair(sc_socket *sv0, sc_socket *sv1) {
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
     setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
     setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+    set_nosigpipe(sv[0]);
+    set_nosigpipe(sv[1]);
 
     *sv0 = wrap(sv[0]);
     *sv1 = wrap(sv[1]);

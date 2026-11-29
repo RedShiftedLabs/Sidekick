@@ -144,4 +144,27 @@ public class ControlPolicyTest {
     Assert.assertNull(ControlPolicy.validateFilePath("/storage/emulated/0/../../data/local/tmp/secret"));
     Assert.assertNull(ControlPolicy.validateFilePath("/data/local/tmp/foo"));
   }
+
+  @Test
+  public void testListAppsAndFileThumbPolicyAndCooldown() {
+    ControlPolicy coreOnly = new ControlPolicy(ControlPolicy.GROUP_CORE, false);
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_LIST_APPS));
+    Assert.assertFalse(coreOnly.isAllowed(ControlMessage.TYPE_GET_FILE_THUMB));
+
+    ControlPolicy cameraAll = ControlPolicy.allowAll(true);
+    Assert.assertFalse(cameraAll.isAllowed(ControlMessage.TYPE_LIST_APPS));
+    Assert.assertFalse(cameraAll.isAllowed(ControlMessage.TYPE_GET_FILE_THUMB));
+
+    ControlPolicy all = ControlPolicy.allowAll(false);
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_LIST_APPS));
+    Assert.assertTrue(all.isAllowed(ControlMessage.TYPE_GET_FILE_THUMB));
+
+    Assert.assertTrue(all.allowListAppsRequest(1000L));
+    Assert.assertFalse(all.allowListAppsRequest(1000L + ControlPolicy.LIST_APPS_COOLDOWN_MS - 1));
+    Assert.assertTrue(all.allowListAppsRequest(1000L + ControlPolicy.LIST_APPS_COOLDOWN_MS));
+
+    Assert.assertEquals("/storage/emulated/0/DCIM/a.jpg",
+        ControlPolicy.validateFileThumbPath("/storage/emulated/0/DCIM/a.jpg"));
+    Assert.assertNull(ControlPolicy.validateFileThumbPath("/data/local/tmp/secret.jpg"));
+  }
 }

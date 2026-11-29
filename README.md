@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="app/data/sidekick-hero.png" alt="Sidekick macOS Client and Relay Android Companion" width="100%">
+</p>
+
 # Sidekick
 
 **Sidekick** is a macOS-native Android screen mirroring, audio streaming, and device control suite — forked from [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy).
@@ -5,6 +9,26 @@
 It pairs a native C/Objective-C macOS client (`Sidekick.app`), a hardened Android server (`server/`), and an Android companion app (**Relay**, `companion/`) over pinned mutual TLS 1.3 so you can mirror, control, and transfer files wirelessly or over USB with native macOS ergonomics.
 
 > **Upstream Attribution:** Sidekick is a fork of [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy), originally developed by Romain Vimont and Genymobile, licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+---
+
+## Screenshots
+
+### Sidekick (macOS Client)
+
+Native AppKit mirroring window with the auto-hiding HUD glass toolbar (`ui_toolbar.m`), live stream telemetry pill (`ui_hud.m`), fuzzy-search App Launcher (`⌘K`), and drag-and-drop Phone Files browser (`ui_phone_files.m`):
+
+<p align="center">
+  <img src="app/data/sidekick-macos.png" alt="Sidekick macOS app mirroring window, floating HUD toolbar, App Launcher, and Phone Files browser" width="100%">
+</p>
+
+### Relay (Android Companion)
+
+Material 3 Jetpack Compose companion (`companion/`) for daemon arming & readiness checks, SPKI-pinned paired client management, wireless ADB revival, and security audit logging:
+
+<p align="center">
+  <img src="app/data/relay-android.png" alt="Relay Android companion app showing Status, Paired Clients, and Audit Log screens" width="100%">
+</p>
 
 ---
 
